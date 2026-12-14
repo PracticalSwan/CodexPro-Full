@@ -2,6 +2,8 @@
 
 ## 0.37.2 (unreleased candidate)
 
+- Prevent NTFS creation-time tunneling from reclaiming a live, unpublished settings lock. Recover only stable records naming a confirmed dead owner, serialize competing recovery claims, retain ambiguous locks for local review, retry transient consistent-read conflicts, and preserve the primary error when cleanup fails.
+
 - Bind detached worker progress, output, checkpoints, owner cleanup and terminal publication to the current execution generation; preserve an already durable terminal across cleanup errors. Gate crash fixtures on executor readiness and verify process exit.
 - Collect independent hosted smoke failures across the canonical suite list without suppressing nonzero exits or changing the local release gate. Correct HTTP and execution fixture teardown; optionally retain the exact isolated-install-tested archive for local release qualification.
 

@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import net from 'node:net';
 import { pathToFileURL } from 'node:url';
-import { createScratch, removeScratch } from '../dist/scratchSafety.js';
+import { assertReceipt, createScratch, removeScratch } from '../dist/scratchSafety.js';
 import { readWorkspaceProfile, saveWorkspaceProfile, profilePathForRoot } from '../dist/profileStore.js';
 import { trustProjectHooks, revokeProjectHooks } from '../dist/projectTrust.js';
 import { startLocalProjectSettings } from './local-project-settings.mjs';
@@ -83,21 +83,107 @@ try {
     });
     assert.deepEqual(readSettingsJson(storageFixture),{value:1000});
   }
-  // A settings lock left behind by a DEAD writer (crashed or killed mid-save,
-  // which previously aborted `codexpro start`) recovers through the designed
-  // dead-holder takeover: the recorded pid is liveness-checked, record-less
-  // locks honor a write grace, the suite's own in-process lock is never
-  // stolen, a live writer's lock keeps failing closed untouched, and a
-  // lock-shaped directory fails closed without being removed.
+  // A lock-free reader racing an atomic replacement must return a consistent
+  // snapshot, without weakening the transaction's stale-edit rejection above.
+  const readRaceFile=path.join(home,'read-race.json');
+  const readRaceStage=path.join(home,'read-race-stage.json');
+  updateSettingsJson(readRaceFile,()=>({value:1}));
+  nativeFs.writeFileSync(readRaceStage,JSON.stringify({value:2}),{flag:'wx'});
+  const openSync=nativeFs.openSync;
+  let readRaceInjected=false;
+  try{
+    nativeFs.openSync=(name,...args)=>{
+      if(name===readRaceFile&&args[0]==='r'&&!readRaceInjected){
+        readRaceInjected=true;
+        nativeFs.renameSync(readRaceStage,readRaceFile);
+      }
+      return openSync(name,...args);
+    };
+    assert.deepEqual(readSettingsJson(readRaceFile),{value:2});
+    assert(readRaceInjected,'atomic replacement race was not exercised');
+  }finally{nativeFs.openSync=openSync;}
+  // Known dead owners remain recoverable. An empty or malformed lock is
+  // ambiguous even when its creation time is old (NTFS name tunneling can
+  // carry an old birthtime to a freshly opened lock).
   const recoveryFixture=path.join(home,'lock-recovery-fixture.json');
   const recoveryLock=recoveryFixture+'.lock';
   updateSettingsJson(recoveryFixture,()=>({round:1}));
-  nativeFs.writeFileSync(recoveryLock,JSON.stringify({pid:999999999,createdAt:'2026-01-01T00:00:00.000Z'}));
+  const deadRecord=JSON.stringify({pid:999999999,createdAt:'2026-01-01T00:00:00.000Z'});
+  nativeFs.writeFileSync(recoveryLock,deadRecord,{flag:'wx'});
   {const started=Date.now();updateSettingsJson(recoveryFixture,()=>({round:2}));const elapsed=Date.now()-started;assert(elapsed<4000,`dead-holder recovery took ${elapsed} ms`);}
   assert.equal(readSettingsJson(recoveryFixture).round,2);
-  nativeFs.writeFileSync(recoveryLock,'');
-  {const started=Date.now();updateSettingsJson(recoveryFixture,()=>({round:3}));const elapsed=Date.now()-started;assert(elapsed>=1800&&elapsed<6000,`record-less lock recovery took ${elapsed} ms (the write grace was expected)`);}
+  const fileIdentity=stat=>[stat.dev,stat.ino,stat.birthtimeNs,stat.nlink].map(String).join(':');
+  async function removeFixtureLock(file,expected){
+    await assertReceipt(scratch);
+    const current=nativeFs.lstatSync(file,{bigint:true});
+    assert(current.isFile()&&!current.isSymbolicLink()&&current.nlink===1n);
+    const relative=path.relative(scratch.root,file);
+    assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep));
+    assert.equal(path.relative(home,path.dirname(file)),'');
+    assert.equal(path.relative(home,nativeFs.realpathSync.native(home)),'');
+    assert.equal(path.relative(file,nativeFs.realpathSync.native(file)),'');
+    assert.equal(fileIdentity(current),fileIdentity(expected),'fixture lock identity changed');
+    nativeFs.unlinkSync(file);
+    assert(!nativeFs.existsSync(file),'fixture lock still exists');
+  }
+  // Allow a prior filename's cached birthtime to age, then keep the new
+  // writer's actual empty descriptor open during contention.
+  await new Promise(resolve=>setTimeout(resolve,2300));
+  const pendingFd=nativeFs.openSync(recoveryLock,'wx',0o600);
+  const pendingStat=nativeFs.fstatSync(pendingFd,{bigint:true});
+  try{
+    assert.throws(()=>updateSettingsJson(recoveryFixture,()=>({round:3})),/settings storage is busy|unverified lock/i);
+    assert.equal(readSettingsJson(recoveryFixture).round,2);
+    assert.equal(fileIdentity(nativeFs.lstatSync(recoveryLock,{bigint:true})),fileIdentity(pendingStat));
+    assert.equal(nativeFs.fstatSync(pendingFd,{bigint:true}).size,0n);
+    console.log('Record-less live lock retained despite old or tunneled creation time');
+  }finally{
+    nativeFs.closeSync(pendingFd);
+    await removeFixtureLock(recoveryLock,pendingStat);
+  }
+  nativeFs.writeFileSync(recoveryLock,'{"pid":',{flag:'wx'});
+  const malformedStat=nativeFs.lstatSync(recoveryLock,{bigint:true});
+  try{
+    assert.throws(()=>updateSettingsJson(recoveryFixture,()=>({round:3})),/settings storage is busy|unverified lock/i);
+    assert.equal(nativeFs.readFileSync(recoveryLock,'utf8'),'{"pid":');
+    assert.equal(readSettingsJson(recoveryFixture).round,2);
+  }finally{await removeFixtureLock(recoveryLock,malformedStat);}
+  // A second recovery attempt must not steal an existing recovery claim.
+  nativeFs.writeFileSync(recoveryLock,deadRecord,{flag:'wx'});
+  const recoveryClaim=recoveryLock+'.recover';
+  const claimBody=JSON.stringify({pid:process.pid,createdAt:new Date().toISOString()});
+  nativeFs.writeFileSync(recoveryClaim,claimBody,{flag:'wx'});
+  const claimStat=nativeFs.lstatSync(recoveryClaim,{bigint:true});
+  try{
+    assert.throws(()=>updateSettingsJson(recoveryFixture,()=>({round:3})),/settings storage is busy|unverified lock/i);
+    assert.equal(nativeFs.readFileSync(recoveryClaim,'utf8'),claimBody);
+    assert.equal(nativeFs.readFileSync(recoveryLock,'utf8'),deadRecord);
+  }finally{await removeFixtureLock(recoveryClaim,claimStat);}
+  updateSettingsJson(recoveryFixture,()=>({round:3}));
   assert.equal(readSettingsJson(recoveryFixture).round,3);
+  // Competing independent recovery processes both preserve the serialized
+  // read-modify-write result, with no orphaned lock or recovery claim.
+  const concurrentFile=path.join(home,'concurrent-recovery.json');
+  const concurrentGate=path.join(home,'concurrent-recovery.ready');
+  updateSettingsJson(concurrentFile,()=>({round:0}));
+  nativeFs.writeFileSync(concurrentFile+'.lock',deadRecord,{flag:'wx'});
+  const recoveryProgram=`import fs from 'node:fs'; import {updateSettingsJson} from ${JSON.stringify(pathToFileURL(path.resolve('scripts/settings-storage.mjs')).href)};
+    const deadline=Date.now()+5000;
+    while(!fs.existsSync(process.argv[2])){if(Date.now()>=deadline)throw new Error('fixture gate timeout');await new Promise(resolve=>setTimeout(resolve,10));}
+    updateSettingsJson(process.argv[1],current=>{Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,150);return {round:current.round+1};});`;
+  const contenders=Array.from({length:2},()=>{
+    const worker=spawn(process.execPath,['--input-type=module','-e',recoveryProgram,concurrentFile,concurrentGate],{windowsHide:true,stdio:['ignore','ignore','pipe'],timeout:15000});
+    let errors='';worker.stderr.on('data',chunk=>{errors+=String(chunk);});
+    return once(worker,'close').then(([code,signal])=>({code,signal,errors}));
+  });
+  nativeFs.writeFileSync(concurrentGate,'ready',{flag:'wx'});
+  const contenderResults=await Promise.allSettled(contenders);
+  for(const outcome of contenderResults){
+    assert.equal(outcome.status,'fulfilled',String(outcome.reason??''));
+    assert.equal(outcome.value.code,0,JSON.stringify(outcome.value));
+  }
+  assert.equal(readSettingsJson(concurrentFile).round,2);
+  assert(!nativeFs.existsSync(concurrentFile+'.lock')&&!nativeFs.existsSync(concurrentFile+'.lock.recover'));
   {
     const holder=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});
     try{
