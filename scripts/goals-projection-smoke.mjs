@@ -17,6 +17,25 @@ const scratch=await createScratch();
 const root=path.join(scratch.root,"source"),goalBase=path.join(scratch.root,"state");
 await fs.mkdir(root); await fs.mkdir(goalBase);
 let projectionFinished=false;
+// Detached worker startup and state-store retries can take longer on hosted Windows.
+// Wait for observed state, never assume completion or remove an active worktree.
+async function awaitReviewBoundary(store,id,label) {
+  const deadline=Date.now()+30000;
+  let record;
+  do {
+    record=await store.require(id);
+    if(["awaiting_review","failed","canceled"].includes(record.state)) break;
+    if(Date.now()>=deadline) break;
+    await new Promise(resolve=>setTimeout(resolve,100));
+  } while(true);
+  assert.equal(record.state,"awaiting_review",`${label}: ${record.error??JSON.stringify({state:record.state,tasks:record.tasks.map(task=>({id:task.id,state:task.state})),schedulerAlive:await store.schedulerOwnerAlive(id)})}`);
+  const releaseDeadline=Date.now()+10000;
+  while(await store.schedulerOwnerAlive(id)) {
+    assert(Date.now()<releaseDeadline,`${label}: scheduler did not release ownership`);
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  return record;
+}
 const operationDir=path.join(goalBase,"operations");
 const git=(args)=>{const r=spawnSync("git",args,{cwd:root,encoding:"utf8"});if(r.status!==0)throw new Error(r.stderr||r.stdout);return r.stdout.trim();};
 try {
@@ -39,15 +58,7 @@ try {
   const proposed=await proposeGoal(store,{workspace,title:"Project change",maxWorkers:1,tasks:[{id:"write",title:"write",kind:"command",command:'node -e "require(\'node:fs\').writeFileSync(\'goal.txt\',\'goal\\n\')"',dependsOn:[]}]},{maxTasks:8,maxWorkers:2});
   await approveGoal(store,proposed.id,proposed.fingerprint);
   await startGoal(config,store,workspace,proposed.id);
-  let record;
-  for(let i=0;i<100;i++){
-    record=await store.require(proposed.id);
-    if(["awaiting_review","failed","canceled"].includes(record.state)) break;
-    await new Promise((resolve)=>setTimeout(resolve,50));
-  }
-  assert.equal(record.state,"awaiting_review",record.error??"Goal did not reach review boundary");
-  for(let i=0;i<100 && await store.schedulerOwnerAlive(record.id);i++) await new Promise(resolve=>setTimeout(resolve,50));
-  assert.equal(await store.schedulerOwnerAlive(record.id),false);
+  const record=await awaitReviewBoundary(store,proposed.id,"projection");
   assert.equal(await fs.readFile(path.join(root,"unrelated.txt"),"utf8"),"user dirty\n");
   await assert.rejects(()=>fs.readFile(path.join(root,"goal.txt")),/ENOENT/);
   const review=await reviewGoal(config,guard,store,workspace,proposed.id);
@@ -91,14 +102,7 @@ try {
     const profileGoal=await proposeGoal(profileStore,{workspace:profileWorkspace,title:`${label} worktree access`,tasks:[{id:"status",title:"status",kind:"command",command:"git status --short",dependsOn:[]}]});
     await approveGoal(profileStore,profileGoal.id,profileGoal.fingerprint);
     await startGoal(profileConfig,profileStore,profileWorkspace,profileGoal.id);
-    let profileRecord;
-    for(let i=0;i<200;i++){
-      profileRecord=await profileStore.require(profileGoal.id);
-      if(["awaiting_review","failed","canceled"].includes(profileRecord.state)) break;
-      await new Promise((resolve)=>setTimeout(resolve,50));
-    }
-    assert.equal(profileRecord.state,"awaiting_review",`${label}: ${profileRecord.error??`task state ${profileRecord.tasks[0].state}`}`);
-    for(let i=0;i<100 && await profileStore.schedulerOwnerAlive(profileGoal.id);i++) await new Promise(resolve=>setTimeout(resolve,50));
+    const profileRecord=await awaitReviewBoundary(profileStore,profileGoal.id,label);
     await cancelGoal(profileStore,profileGoal.id);
     await removeIsolatedExecution(profileWorkspace,profileRecord.isolation,profileConfig);
   }
