@@ -22,6 +22,22 @@ function releaseRootError(actualPath) {
   );
 }
 
+// Public package inventories must never include hidden tool state, even under
+// an explicitly included parent directory. Keep this independent of Git ignore.
+export function assertPublicPackFiles(files) {
+  if (!Array.isArray(files) || files.length === 0) throw new Error("Missing public package inventory.");
+  const paths = files.map(entry => String(entry.path ?? "").replaceAll("\\", "/"));
+  const forbidden = paths.filter(file => {
+    const lower = file.toLowerCase();
+    return !lower || lower.split("/").some(part => part.startsWith(".")) ||
+      lower === "agents.md" || lower.startsWith("docs/agentic/") ||
+      lower.startsWith("docs/superpowers/") || lower.startsWith("profiles/") ||
+      lower.startsWith("runtime/");
+  });
+  if (forbidden.length) throw new Error(`Private or planning files entered the public tarball (${forbidden.length} entries).`);
+  return paths;
+}
+
 export function assertCodexProReleaseEnvironment({ cwd = process.cwd(), env = process.env } = {}) {
   const actualCwd = canonicalPath(cwd);
   if (actualCwd !== CODEXPRO_ROOT) throw releaseRootError(actualCwd);

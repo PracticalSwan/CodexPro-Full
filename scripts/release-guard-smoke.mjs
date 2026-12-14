@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fixtureDir } from "./smoke-fixtures.mjs";
+import { assertPublicPackFiles } from "./release-guard.mjs";
 
 const root = dirname(fileURLToPath(new URL("../package.json", import.meta.url)));
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -48,6 +49,23 @@ try {
   if (prefixInvocation.output.trim()) {
     assert.match(prefixInvocation.output, /Release commands must run from the CodexPro Full root/);
   }
+
+  // Git ignore alone does not exclude nested state from npm's files list.
+  // Reproduce the package boundary with synthetic, non-sensitive fixture data.
+  mkdirSync(join(wrongCwd, "scripts", ".external-review"), { recursive: true });
+  writeFileSync(join(wrongCwd, "package.json"), JSON.stringify({
+    name: "codexpro-pack-boundary-fixture", version: "1.0.0", files: manifest.files
+  }));
+  writeFileSync(join(wrongCwd, "scripts", "local-project-settings.mjs"), "export {};");
+  writeFileSync(join(wrongCwd, "scripts", ".external-review", "state.json"), "{}");
+  const inventory = run(npmCli ? process.execPath : npm,
+    [...(npmCli ? [npmCli] : []), "pack", "--dry-run", "--ignore-scripts", "--json"], { cwd: wrongCwd });
+  assert.equal(inventory.status, 0, inventory.output);
+  const listed = assertPublicPackFiles(JSON.parse(inventory.output)[0].files);
+  assert(listed.includes("scripts/local-project-settings.mjs"));
+  assert(!listed.includes("scripts/.external-review/state.json"));
+  assert.throws(() => assertPublicPackFiles([{ path: "scripts/.external-review/state.json" }]), /Private or planning files/);
+  assert.throws(() => assertPublicPackFiles([{ path: "docs/agentic/private.md" }]), /Private or planning files/);
 
   const packed = run(process.execPath, ["scripts/release-pack.mjs"], { cwd: root });
   assert.equal(packed.status, 0, packed.output);

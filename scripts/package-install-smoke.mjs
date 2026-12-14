@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { join, resolve } from "node:path";
-import { CODEXPRO_PACKAGE, assertCodexProReleaseEnvironment } from "./release-guard.mjs";
+import { CODEXPRO_PACKAGE, assertCodexProReleaseEnvironment, assertPublicPackFiles } from "./release-guard.mjs";
 import { fixtureDir } from "./smoke-fixtures.mjs";
 
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -43,6 +43,7 @@ try {
   const tarball = Array.isArray(packages) ? packages[0] : null;
   assert.equal(tarball?.name, CODEXPRO_PACKAGE);
   assert.equal(tarball?.version, release.version);
+  assertPublicPackFiles(tarball.files);
 
   const tarballPath = join(packDir, tarball.filename);
   assert.equal(tarball.filename, `${CODEXPRO_PACKAGE}-${release.version}.tgz`);
