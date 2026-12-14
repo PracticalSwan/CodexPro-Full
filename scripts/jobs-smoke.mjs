@@ -309,8 +309,7 @@ async function waitForExit(pid, attempts = 240) {
   const crashJob = await store.create({ workspace, kind: 'verification' });
   await store.savePayload(crashJob.id, { mode: 'hold', completed: 1 });
   const crashLaunched = await boundedStep('crash job launch', () => launchStructuredJob(config, store, workspace, crashJob.id), 60_000);
-  await new Promise((resolve) => setTimeout(resolve, 700));
-  assert(await store.readOwner(crashJob.id), 'worker did not attest ownership');
+  assert(await waitForOwner(crashJob.id), 'worker did not attest ownership');
   assert(signalJobProcessTree(crashLaunched.worker.pid));
   await new Promise((resolve) => setTimeout(resolve, 150));
   const interrupted = await boundedStep('crash job reconcile', () => reconcileJob(store, crashJob.id), 60_000);
@@ -325,8 +324,7 @@ async function waitForExit(pid, attempts = 240) {
   const mismatchJob = await store.create({ workspace, kind: 'verification' });
   await store.savePayload(mismatchJob.id, { mode: 'hold', completed: 0 });
   const mismatchLaunched = await boundedStep('mismatch job launch', () => launchStructuredJob(config, store, workspace, mismatchJob.id), 60_000);
-  await new Promise((resolve) => setTimeout(resolve, 700));
-  assert(await store.readOwner(mismatchJob.id), 'mismatch worker did not attest ownership');
+  assert(await waitForOwner(mismatchJob.id), 'mismatch worker did not attest ownership');
   let signaled = false;
   await assert.rejects(
     () => cancelJob(store, mismatchJob.id, { processStartIdentity: () => 'reused-pid-start-key', signalProcess: () => { signaled = true; return true; } }),
@@ -338,8 +336,7 @@ async function waitForExit(pid, attempts = 240) {
   const cancelTarget = await store.create({ workspace, kind: 'verification' });
   await store.savePayload(cancelTarget.id, { mode: 'hold', completed: 0 });
   const cancelLaunched = await boundedStep('cancel job launch', () => launchStructuredJob(config, store, workspace, cancelTarget.id), 60_000);
-  await new Promise((resolve) => setTimeout(resolve, 700));
-  assert(await store.readOwner(cancelTarget.id), 'cancel worker did not attest ownership');
+  assert(await waitForOwner(cancelTarget.id), 'cancel worker did not attest ownership');
   const canceled = await boundedStep('cancel running job', () => cancelJob(store, cancelTarget.id), 60_000);
   assert.equal(canceled.state, 'canceled');
   assert.equal(await store.readOwner(cancelTarget.id), null);

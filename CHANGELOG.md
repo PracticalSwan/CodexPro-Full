@@ -4,7 +4,7 @@
 
 - Restore Safe Bash predicate blocking and reviewed Git argument handling; reject malformed revisions with regression coverage.
 - Update repository, release discovery and website links to the renamed canonical repository. Older installed releases may require a verified manual update.
-- Correct cross-platform release smoke fixtures for listener refusal, process metadata checks and bounded state-record contention. Preserve production safety controls and require artifact attestations for annotated release tags.
+- Correct cross-platform release smoke fixtures for listener refusal, process metadata checks and bounded state-record contention. Wait for observed job ownership and detached Goal review; reserve distinct ports, report competing launcher failures and verify runtime generation and teardown. Preserve production safety controls and require artifact attestations for annotated release tags.
 - Restrict packaged scripts to flat source files; verify required files and exclude private tool state in the actual archive, without duplicate routine dry-runs.
 - Bind managed host-process stops to the original spawn PID and start identity. Correct stream-framing and telemetry-timing fixtures, and use shared canonical fixture creation and validated cleanup for tunnel, batch and HTTP tests. Use a single bounded native Windows process query without WMI; parent PID is null on Windows and existing executable-name filters remain compatible. Test Windows-only PowerShell execution and its explicit refusal on POSIX.
 - Distinguish retained, busy, idle and pending MCP sessions, actual retirement totals and blocked admission; preserve the bounded recovery policy and report interrupted probe responses truthfully.

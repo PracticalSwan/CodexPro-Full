@@ -16,6 +16,7 @@ const run=args=>spawnSync(process.execPath,['scripts/codexpro.mjs',...args],{cwd
 const status=()=>{const r=run(['status','--root',root,'--json']);assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let fakeLauncher, fakeServerPid, fakeServerKey, fakeLauncherKey, fakeClosed;
+let retainReserveScratch=false;
 
 function processStartKey(pid) {
   if (process.platform === 'win32') {
@@ -152,45 +153,85 @@ try {
 
     // The atomic start reservation admits exactly one runtime per workspace.
     const reserveToken='codexpro-reserve-local-token-0123456789abcdef';
-    const freePort=()=>new Promise((resolve,reject)=>{const s=net.createServer();s.on('error',reject);s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(e=>e?reject(e):resolve(p));});});
-    const spawnStart=async(port)=>{const child=spawn(process.execPath,['scripts/codexpro.mjs','start','--root',root,'--no-profile','--headless','--tunnel','none','--port',String(port),'--token',reserveToken,'--no-copy-url'],{cwd:path.resolve('.'),env,stdio:['ignore','pipe','pipe'],windowsHide:true});let output='';child.stdout.on('data',d=>{output+=d});child.stderr.on('data',d=>{output+=d});const closed=new Promise(resolve=>child.once('close',(code)=>resolve({code,output})));return {child,closed};};
-    const portA=await freePort();const portB=await freePort();
-    const startA=await spawnStart(portA);const startB=await spawnStart(portB);
-    const loser=await Promise.race([startA.closed.then(r=>({...r,child:startA.child})),startB.closed.then(r=>({...r,child:startB.child}))]);
-    const winner=loser.child===startA.child?startB:startA;
-    const reserveRecord=JSON.parse(await fs.readFile(runtimePath,'utf8'));
-    if(reserveRecord.pid!==winner.child.pid){
-      console.error('reserve race diagnostics:',JSON.stringify({
-        loserPid:loser.child.pid,loserCode:loser.code,loserSignal:loser.signal,loserOutput:loser.output.slice(-1200),
-        winnerPid:winner.child.pid,winnerExit:winner.child.exitCode,
-        recordPid:reserveRecord.pid,recordPhase:reserveRecord.phase,recordGeneration:reserveRecord.runtimeGenerationId
-      }));
-    }
-    assert.equal(reserveRecord.pid,winner.child.pid,'the reserve loser must not own the runtime record');
-    assert.notEqual(loser.code,0,'the reserve loser must exit nonzero');
-    assert.match(loser.output,/already has an active or unverified runtime/,'the reserve loser must report the running instance');
-    const readyDeadline=Date.now()+20000;
-    while(Date.now()<readyDeadline){
-      const current=await fs.readFile(runtimePath,'utf8').then(JSON.parse,()=>null);
-      if(current&&current.phase==='ready')break;
-      await delay(50);
-    }
-    const readyRecord=JSON.parse(await fs.readFile(runtimePath,'utf8'));
-    assert.equal(readyRecord.phase,'ready','the reserve winner never became ready');
-    const serverPid=readyRecord.runtimePid;assert(Number.isInteger(serverPid),'reserve winner server pid missing');
-    assert.equal(status().state,'running');
-    const stoppedReserve=run(['stop','--root',root,'--json']);
-    assert.equal(stoppedReserve.status,0,stoppedReserve.stderr);
-    assert.equal(JSON.parse(stoppedReserve.stdout).state,'stopped');
-    await fs.access(runtimePath).then(()=>assert.fail('reserve stop retained the runtime record'),e=>assert.equal(e.code,'ENOENT'));
-    await waitGone(winner.child.pid,reserveRecord.pidStartKey);
-    await waitGone(serverPid,readyRecord.runtimePidStartKey);
-    const portCheck=await new Promise((resolve)=>{const s=net.createConnection({host:'127.0.0.1',port:portA});const finish=(v)=>{s.destroy();resolve(v)};s.once('connect',()=>finish('occupied'));s.once('error',e=>finish(e.code==='ECONNREFUSED'?'released':'unknown'));s.setTimeout(500,()=>finish('unknown'));});
-    assert.equal(portCheck,'released','the winner local port must be released with no orphan remaining');
+    const sockets=[];
+    const freePort=()=>new Promise((resolve,reject)=>{const s=net.createServer();sockets.push(s);s.once('error',reject);s.listen(0,'127.0.0.1',()=>resolve(s.address().port));});
+    let portA,portB;
+    try{portA=await freePort();portB=await freePort();}
+    finally{await Promise.all(sockets.filter(s=>s.listening).map(s=>new Promise((resolve,reject)=>s.close(e=>e?reject(e):resolve()))));}
+    assert.notEqual(portA,portB,'reserve fixture requires distinct ports');
+    const launches=[];
+    const spawnStart=port=>{
+      const child=spawn(process.execPath,['scripts/codexpro.mjs','start','--root',root,'--no-profile','--headless','--tunnel','none','--port',String(port),'--token',reserveToken,'--no-copy-url'],{cwd:path.resolve('.'),env,stdio:['ignore','pipe','pipe'],windowsHide:true});
+      const fixture={child,port,output:'',exited:false};
+      child.stdout.on('data',d=>{fixture.output=(fixture.output+d).slice(-6000)});
+      child.stderr.on('data',d=>{fixture.output=(fixture.output+d).slice(-6000)});
+      child.on('error',e=>{fixture.output+=String(e)});
+      fixture.closed=new Promise(resolve=>child.once('close',(code,signal)=>{fixture.exited=true;resolve({code,signal,output:fixture.output,child});}));
+      launches.push(fixture);
+      return fixture;
+    };
+    let reserveTimer;
+    retainReserveScratch=true;
+    try{
+      const startA=spawnStart(portA);const startB=spawnStart(portB);
+      const loser=await Promise.race([startA.closed,startB.closed,new Promise((_,reject)=>{
+        reserveTimer=setTimeout(()=>reject(new Error('competing reserve launchers did not settle within 30 seconds')),30000);
+      })]);
+      clearTimeout(reserveTimer);
+      const winner=loser.child===startA.child?startB:startA;
+      assert.notEqual(loser.code,0,'the reserve loser must exit nonzero');
+      assert.match(loser.output,/already has an active or unverified runtime/,'the reserve loser must report the running instance');
+      const reserveRecord=JSON.parse(await fs.readFile(runtimePath,'utf8'));
+      assert.equal(reserveRecord.pid,winner.child.pid,'the reserve loser must not own the runtime record');
+      const readyDeadline=Date.now()+20000;
+      let readyRecord;
+      while(Date.now()<readyDeadline&&!winner.exited){
+        const current=await fs.readFile(runtimePath,'utf8').then(JSON.parse,()=>null);
+        if(current&&current.phase==='ready'){readyRecord=current;break;}
+        await delay(50);
+      }
+      assert(readyRecord,'the reserve winner never became ready');
+      assert.equal(readyRecord.pid,winner.child.pid,'runtime ownership changed');
+      assert.equal(readyRecord.runtimeGenerationId,reserveRecord.runtimeGenerationId,'runtime generation changed');
+      const serverPid=readyRecord.runtimePid;assert(Number.isInteger(serverPid),'reserve winner server pid missing');
+      assert.equal(status().state,'running');
+      const stoppedReserve=run(['stop','--root',root,'--json']);
+      assert.equal(stoppedReserve.status,0,stoppedReserve.stderr);
+      assert.equal(JSON.parse(stoppedReserve.stdout).state,'stopped');
+      await fs.access(runtimePath).then(()=>assert.fail('reserve stop retained the runtime record'),e=>assert.equal(e.code,'ENOENT'));
+      await waitGone(winner.child.pid,reserveRecord.pidStartKey);
+      await waitGone(serverPid,readyRecord.runtimePidStartKey);
+      for(const port of [portA,portB]){
+        const portCheck=await new Promise((resolve)=>{const s=net.createConnection({host:'127.0.0.1',port});const finish=(v)=>{s.destroy();resolve(v)};s.once('connect',()=>finish('occupied'));s.once('error',e=>finish(e.code==='ECONNREFUSED'?'released':'unknown'));s.setTimeout(500,()=>finish('unknown'));});
+        assert.equal(portCheck,'released','both fixture ports must be released with no orphan remaining');
+      }
+      retainReserveScratch=false;
+    }catch(error){
+      console.error('reserve startup failure:',JSON.stringify(launches.map(({child,port,output})=>({
+        pid:child.pid,port,exitCode:child.exitCode,signal:child.signalCode,output:output.split(reserveToken).join('[fixture token]').slice(-3000)
+      }))));
+      const current=await fs.readFile(runtimePath,'utf8').then(JSON.parse).catch(()=>null);
+      const owner=launches.find(fixture=>fixture.child.pid===current?.pid);
+      try{
+        // Reconcile only an established fixture owner after its competitor exits.
+        if(current?.root===root&&owner&&!owner.exited&&launches.every(fixture=>fixture===owner||fixture.exited)&&current.pidStartKey&&processStartKey(current.pid)===current.pidStartKey){
+          const stopped=run(['stop','--root',root,'--json']);
+          console.error('reserve fixture recovery exit:',stopped.status);
+          if(stopped.status===0){
+            await waitGone(current.pid,current.pidStartKey);
+            if(current.runtimePid&&current.runtimePidStartKey)await waitGone(current.runtimePid,current.runtimePidStartKey);
+          }
+        }
+      }catch(recoveryError){console.error('reserve fixture recovery unverified:',recoveryError.message);}
+      throw error;
+    }finally{clearTimeout(reserveTimer);}
   }
 }finally{
   await stopFixture();
-  const cleaned=await removeScratch(scratch);
-  console.log('owned runtime fixture cleanup',cleaned.entries);
+  if(retainReserveScratch)console.error('retained runtime fixture for reviewed recovery:',scratch.root);
+  else{
+    const cleaned=await removeScratch(scratch);
+    console.log('owned runtime fixture cleanup',cleaned.entries);
+  }
 }
 console.log('runtime lifecycle smoke passed');
