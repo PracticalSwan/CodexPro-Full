@@ -1,12 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, lstatSync, realpathSync, rmSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { runOpenAiKeyCommand } from './openai-key-store.mjs';
+import { fixtureDir as createFixtureDir } from './smoke-fixtures.mjs';
 
 function run(args, env) {
   const result = spawnSync(process.execPath, ['scripts/codexpro.mjs', ...args], {
@@ -36,6 +35,26 @@ function runWithInput(args, env, input) {
     throw new Error(`codexpro ${args.join(' ')} failed\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
   }
   return `${result.stdout}\n${result.stderr}`;
+}
+
+// One bounded shutdown path for owned test launchers, including already-exited
+// children. A closed pipe is expected only after launcher teardown.
+async function settleFixtureLauncher(child, requestQuit = true) {
+  const live = () => child.exitCode === null && child.signalCode === null;
+  if (!live()) return;
+  const closed = new Promise(resolve => child.once('close', resolve));
+  let pipeError;
+  child.stdin?.on('error', error => { pipeError = error; });
+  if (requestQuit && child.stdin?.writable) child.stdin.end('q' + String.fromCharCode(10));
+  const wait = async () => {
+    let timer;
+    try { await Promise.race([closed, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]); }
+    finally { clearTimeout(timer); }
+  };
+  await wait();
+  if (live()) { child.kill('SIGTERM'); await wait(); }
+  if (live()) throw new Error('Owned tunnel fixture launcher did not exit');
+  if (pipeError && pipeError.code !== 'EPIPE' && pipeError.code !== 'ERR_STREAM_DESTROYED') throw pipeError;
 }
 
 async function getFreePort() {
@@ -94,88 +113,14 @@ async function waitForFile(filePath, label, timeoutMs = 15000) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
-const ownedTempRoots = [];
-async function trackedMkdtemp(prefix) {
-  const root = await fs.mkdtemp(prefix);
-  ownedTempRoots.push(root);
-  return root;
-}
-const equalPath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-// Deferred helpers delete only a directory that still carries the dev/ino/
-// birthtimeNs identity recorded at defer time and still resolves to the exact
-// original path; anything else is retained and reported, never deleted.
-const DEFERRED_REMOVAL_HELPER = [
-  "const fs=require('node:fs');const path=require('node:path');",
-  "const root=process.argv[1];const dev=BigInt(process.argv[2]);const ino=BigInt(process.argv[3]);const birth=BigInt(process.argv[4]);const log=process.argv[5];",
-  "const eq=(a,b)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;",
-  "const note=(line)=>{try{fs.appendFileSync(log,line+' '+new Date().toISOString()+'\\n');}catch{}};",
-  "setTimeout(()=>{",
-  "let stat;try{stat=fs.lstatSync(root,{bigint:true});}catch(e){",
-  "if(e&&e.code==='ENOENT'){note(path.basename(root)+' already-absent');process.exit(0);}",
-  "note(path.basename(root)+' RETAINED identity-changed '+String(e));process.exit(0);}",
-  "let canonical=false;try{canonical=eq(fs.realpathSync.native(root),root);}catch{canonical=false;}",
-  "if(!stat.isDirectory()||stat.isSymbolicLink()||stat.ino===0n||stat.dev!==dev||stat.ino!==ino||stat.birthtimeNs!==birth||!canonical){",
-  "note(path.basename(root)+' RETAINED identity-changed');process.exit(0);}",
-  "note(path.basename(root)+' removing');",
-  "try{fs.rmSync(root,{recursive:true,force:true,maxRetries:40,retryDelay:250});note(path.basename(root)+' removed');}",
-  "catch(e){note(path.basename(root)+' FAILED '+String(e));}",
-  "process.exit(0);},750);",
-  "setTimeout(()=>process.exit(0),30000);"
-].join(' ');
-function cleanupOwnedTempRoots() {
-  const removalsLogPath = path.join(os.tmpdir(), 'codexpro-openai-removals.log');
-  const appendRemovalsLog = (line) => { try { appendFileSync(removalsLogPath, line + '\n'); } catch {} };
-  for (const root of [...ownedTempRoots].reverse()) {
-    try {
-      // Windows releases a just-exited child's directory handle asynchronously;
-      // give that release a bounded, patient window instead of failing a green run.
-      rmSync(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
-    } catch (error) {
-      console.error(`OpenAI smoke fixture cleanup failed for ${root}: ${error instanceof Error ? error.message : String(error)}`);
-      // The holder dies with this process (stdin-pipe children exit only when
-      // these handles close), so removal cannot succeed inside the exit hook.
-      // Hand the exact fixture root plus its filesystem identity snapshot to a
-      // detached helper that finishes the removal after this process exits,
-      // re-validates that identity before deleting, and records every step.
-      try {
-        let stat;
-        try {
-          stat = lstatSync(root, { bigint: true });
-        } catch (captureError) {
-          if (captureError?.code === 'ENOENT') {
-            appendRemovalsLog(`${path.basename(root)} already-absent`);
-            continue;
-          }
-          throw captureError;
-        }
-        if (!stat.isDirectory() || stat.isSymbolicLink() || stat.ino === 0n) {
-          throw new Error('deferred root is not a plain directory with a filesystem identity');
-        }
-        if (!equalPath(realpathSync.native(root), root)) {
-          throw new Error('deferred root path is linked or noncanonical');
-        }
-        const helper = spawn(process.execPath, ['-e', DEFERRED_REMOVAL_HELPER, root,
-          String(stat.dev), String(stat.ino), String(stat.birthtimeNs), removalsLogPath],
-          { detached: true, stdio: 'ignore', windowsHide: true });
-        helper.unref();
-        console.error(`fixture removal deferred to detached helper: ${root}`);
-      } catch (deferError) {
-        appendRemovalsLog(`${path.basename(root)} RETAINED identity-unverifiable ${deferError instanceof Error ? deferError.message : String(deferError)}`);
-        console.error(`fixture retained without a deferred helper: ${root}`);
-        process.exitCode = 1;
-      }
-    }
-  }
-}
-process.on('exit', cleanupOwnedTempRoots);
-
-const root = await trackedMkdtemp(path.join(os.tmpdir(), 'codexpro-openai-root-'));
-const duplicateRoot = await trackedMkdtemp(path.join(os.tmpdir(), 'codexpro-openai-duplicate-root-'));
-const home = await trackedMkdtemp(path.join(os.tmpdir(), 'codexpro-openai-home-'));
-const fixtureDir = await trackedMkdtemp(path.join(os.tmpdir(), 'codexpro-openai-fixture-'));
-const env = { ...process.env, CODEXPRO_HOME: home };
-const noProfileRoot = await trackedMkdtemp(path.join(os.tmpdir(), 'codexpro-openai-default-root-'));
-const noProfileHome = await trackedMkdtemp(path.join(os.tmpdir(), 'codexpro-openai-default-home-'));
+const root = await createFixtureDir('codexpro-openai-root-');
+const duplicateRoot = await createFixtureDir('codexpro-openai-duplicate-root-');
+const home = await createFixtureDir('codexpro-openai-home-');
+const fixtureDir = await createFixtureDir('codexpro-openai-fixture-');
+// Confine launcher-owned health scratch to the validated fixture tree.
+const env = { ...process.env, CODEXPRO_HOME: home, TMP: fixtureDir, TEMP: fixtureDir, TMPDIR: fixtureDir };
+const noProfileRoot = await createFixtureDir('codexpro-openai-default-root-');
+const noProfileHome = await createFixtureDir('codexpro-openai-default-home-');
 const defaultFailure = runFail(['start', '--root', noProfileRoot, '--no-profile', '--headless'], {
   ...process.env,
   CODEXPRO_HOME: noProfileHome,
@@ -186,7 +131,7 @@ if (!/--openai-tunnel-id must match tunnel_<32 lowercase hexadecimal/i.test(defa
 ${defaultFailure}`);
 }
 
-const promptHome = await trackedMkdtemp(path.join(os.tmpdir(), 'codexpro-openai-prompt-home-'));
+const promptHome = await createFixtureDir('codexpro-openai-prompt-home-');
 const promptInput = new PassThrough();
 promptInput.isTTY = true;
 promptInput.isRaw = false;
@@ -229,6 +174,8 @@ const duplicateArgsFile = path.join(fixtureDir, 'duplicate-tunnel-client-args.js
 const duplicateEnvFile = path.join(fixtureDir, 'duplicate-tunnel-client-env.json');
 const launchCountFile = path.join(fixtureDir, 'tunnel-client-launch-count.txt');
 const unhealthyTriggerFile = path.join(fixtureDir, 'tunnel-client-unhealthy.trigger');
+const fakeExitTrigger = path.join(fixtureDir, 'cross-stop-fixture.exit');
+const fakePidFile = path.join(fixtureDir, 'cross-stop-fixture.pid');
 
 const fakeTunnelClient = await writeNodeExecutable(path.join(fixtureDir, 'fake-tunnel-client.mjs'), [
   '#!/usr/bin/env node',
@@ -245,6 +192,7 @@ const fakeTunnelClient = await writeNodeExecutable(path.join(fixtureDir, 'fake-t
   "const healthIndex = args.indexOf('--health.url-file');",
   "if (healthIndex < 0 || !args[healthIndex + 1]) process.exit(3);",
   "const healthUrlFile = args[healthIndex + 1];",
+  "if (process.env.CODEXPRO_FAKE_TUNNEL_PID_FILE) fs.writeFileSync(process.env.CODEXPRO_FAKE_TUNNEL_PID_FILE, String(process.pid));",
   "const server = http.createServer((req, res) => {",
   "  const unhealthy = launchCount === 1 && process.env.CODEXPRO_FAKE_TUNNEL_UNHEALTHY_TRIGGER && fs.existsSync(process.env.CODEXPRO_FAKE_TUNNEL_UNHEALTHY_TRIGGER);",
   "  if (req.url === '/readyz' && unhealthy) { res.writeHead(503, { 'content-type': 'text/plain' }); res.end('not ready'); return; }",
@@ -252,7 +200,7 @@ const fakeTunnelClient = await writeNodeExecutable(path.join(fixtureDir, 'fake-t
   "  res.writeHead(200, { 'content-type': 'text/plain' }); res.end(req.url === '/readyz' ? 'ready' : 'live');",
   "});",
   "server.listen(0, '127.0.0.1', () => { const address = server.address(); fs.writeFileSync(healthUrlFile, `http://127.0.0.1:${address.port}`); });",
-  "const healthWatch = setInterval(() => { if (!fs.existsSync(healthUrlFile)) { clearInterval(healthWatch); server.close(() => process.exit(0)); } }, 100);",
+  "const healthWatch = setInterval(() => { if (!fs.existsSync(healthUrlFile) || (process.env.CODEXPRO_FAKE_TUNNEL_EXIT_TRIGGER && fs.existsSync(process.env.CODEXPRO_FAKE_TUNNEL_EXIT_TRIGGER))) { clearInterval(healthWatch); server.close(() => process.exit(0)); } }, 100);",
   "process.on('SIGTERM', () => { clearInterval(healthWatch); server.close(() => process.exit(0)); });",
   ''
 ]);
@@ -353,10 +301,9 @@ async function acceptLease(bytes,label){
   probe.stdin.on('error',()=>{});
   const closed=new Promise(resolve=>probe.once('close',resolve));
   const ready=waitForJson(await runtimeStatusPath(root,home),data=>data.tunnel==='openai'&&data.endpoint===tunnelId,label);
-  const taken=await Promise.race([ready,closed.then(()=>Promise.reject(new Error(`${label} takeover exited early: ${output}`)))]);
-  probe.stdin.end('q\n');
-  await Promise.race([closed,new Promise(resolve=>setTimeout(()=>{probe.kill('SIGTERM');resolve();},5000))]);
-  return taken;
+  try {
+    return await Promise.race([ready,closed.then(()=>Promise.reject(new Error(`${label} takeover exited early: ${output}`)))]);
+  } finally { await settleFixtureLauncher(probe); }
 }
 await acceptLease(JSON.stringify({...staleLease,tunnelPid:null,tunnelPidStartKey:null}),'null-child lease takeover');
 await fs.writeFile(leasePath,JSON.stringify(staleLease));
@@ -467,8 +414,7 @@ try {
     new Promise((resolve) => setTimeout(() => resolve(null), 2500))
   ]);
   if (!duplicateExit) {
-    duplicate.stdin.end('q\n');
-    duplicate.kill('SIGTERM');
+    await settleFixtureLauncher(duplicate);
     throw new Error('second runtime with the same OpenAI tunnel ID was allowed to remain active');
   }
   if (duplicateExit.code === 0 || !/tunnel.*already active|already.*tunnel|tunnel.*in use/i.test(duplicateOutput)) {
@@ -483,8 +429,7 @@ try {
     await waitForJson(await runtimeStatusPath(duplicateRoot, home), (data) => data.tunnel === 'openai' && data.endpoint === alternateTunnelId, 'distinct OpenAI tunnel runtime');
     if (child.exitCode !== null) throw new Error('distinct tunnel runtime disrupted the original runtime');
   } finally {
-    alternate.stdin.end('q\n');
-    await Promise.race([new Promise((resolve) => alternate.once('close', resolve)), new Promise((resolve) => setTimeout(() => { alternate.kill('SIGTERM'); resolve(); }, 5000))]);
+    await settleFixtureLauncher(alternate);
   }
 
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -497,11 +442,7 @@ try {
     throw new Error(`launcher output leaked a secret\n${output}`);
   }
 } finally {
-  child.stdin.end('q\n');
-  await Promise.race([
-    new Promise((resolve) => child.once('close', resolve)),
-    new Promise((resolve) => setTimeout(() => { child.kill('SIGTERM'); resolve(); }, 5000))
-  ]);
+  await settleFixtureLauncher(child);
 }
 
 try {
@@ -525,11 +466,7 @@ const reuse = spawn(process.execPath, [
 try {
   await waitForJson(reuseRuntimePath, (data) => data.tunnel === 'openai' && data.endpoint === tunnelId, 'reused OpenAI tunnel runtime');
 } finally {
-  reuse.stdin.end('q\n');
-  await Promise.race([
-    new Promise((resolve) => reuse.once('close', resolve)),
-    new Promise((resolve) => setTimeout(() => { reuse.kill('SIGTERM'); resolve(); }, 5000))
-  ]);
+  await settleFixtureLauncher(reuse);
 }
 
 // A cross-process stop verifies recorded identity, settles the recorded tunnel
@@ -552,18 +489,20 @@ const stoppable = spawn(process.execPath, [
   '--port', String(stopPort), '--token', token, '--no-copy-url'
 ], {
   cwd: path.resolve('.'),
-  env: { ...env, CODEXPRO_FAKE_TUNNEL_ARGS: duplicateArgsFile, CODEXPRO_FAKE_TUNNEL_ENV: duplicateEnvFile, NO_COLOR: '1' },
+  env: { ...env, CODEXPRO_FAKE_TUNNEL_ARGS: duplicateArgsFile, CODEXPRO_FAKE_TUNNEL_ENV: duplicateEnvFile, CODEXPRO_FAKE_TUNNEL_PID_FILE: fakePidFile, CODEXPRO_FAKE_TUNNEL_EXIT_TRIGGER: fakeExitTrigger, NO_COLOR: '1' },
   stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
 });
 let stopTunnelPid;
 let stopTunnelKey;
-let stopScratchRoot = '';
 try {
   const stopRuntime = await waitForJson(stopRuntimePath, (data) => data.tunnel === 'openai' && data.endpoint === tunnelId, 'stoppable OpenAI runtime');
   stopTunnelPid = stopRuntime.tunnelPid;
   if (!Number.isInteger(stopTunnelPid)) throw new Error(`stoppable runtime tunnel pid missing: ${JSON.stringify(stopRuntime)}`);
   stopTunnelKey = processStartKey(stopTunnelPid);
-  stopScratchRoot = String(stopRuntime.openAiHealthRoot || '');
+  const healthRelative = path.relative(fixtureDir, String(stopRuntime.openAiHealthRoot || ''));
+  if (!healthRelative || path.isAbsolute(healthRelative) || healthRelative === '..' || healthRelative.startsWith('..' + path.sep)) {
+    throw new Error('Launcher health scratch is outside its owned fixture');
+  }
   const stopResult = spawnSync(process.execPath, ['scripts/codexpro.mjs', 'stop', '--root', duplicateRoot], {
     cwd: path.resolve('.'), env: { ...env, CONTROL_PLANE_API_KEY: '', OPENAI_API_KEY: '' }, encoding: 'utf8', timeout: 60000, windowsHide: true
   });
@@ -579,16 +518,25 @@ try {
   }
   if (!tunnelGone) throw new Error('cross-process stop left the recorded tunnel client alive');
 } finally {
-  stoppable.stdin.end('q\n');
-  await Promise.race([
-    new Promise((resolve) => stoppable.once('close', resolve)),
-    new Promise((resolve) => setTimeout(() => { stoppable.kill('SIGTERM'); resolve(); }, 5000))
-  ]);
+  // Cross-process stop may already have closed the pipe. Never send a second quit request.
+  await settleFixtureLauncher(stoppable, false);
   if (Number.isInteger(stopTunnelPid) && stopTunnelKey && processStartKey(stopTunnelPid) === stopTunnelKey && stillAlive(stopTunnelPid)) {
     if (process.platform === 'win32') spawnSync('taskkill.exe', ['/PID', String(stopTunnelPid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
     else { try { process.kill(-stopTunnelPid, 'SIGKILL'); } catch {} try { process.kill(stopTunnelPid, 'SIGKILL'); } catch {} }
   }
-  if (stopScratchRoot) await fs.rm(stopScratchRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+  // A Windows .cmd fixture can leave its synthetic Node child waiting for the
+  // health file even after the recorded wrapper exits. Release that test-only
+  // child via its own marker and observe actual exit before fixture cleanup.
+  await fs.writeFile(fakeExitTrigger, 'exit');
+  const fakePid = Number(await fs.readFile(fakePidFile, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return '';
+    throw error;
+  }));
+  if (Number.isInteger(fakePid) && fakePid > 0) {
+    const deadline = Date.now() + 5000;
+    while (stillAlive(fakePid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+    if (stillAlive(fakePid)) throw new Error('Synthetic tunnel fixture child did not exit');
+  }
 }
 
 const fallbackProfile = await readProfile(root, home);

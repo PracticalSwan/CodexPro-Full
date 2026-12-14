@@ -49,9 +49,9 @@ jobs:
           file="codexpro-full-${GITHUB_REF_NAME#v}.tgz"
           actual="$(npm pack --ignore-scripts --json | node --input-type=module -e '
             import { readFileSync } from "node:fs";
-            import { assertPublicPackFiles } from "./scripts/release-guard.mjs";
+            import { assertReleasePackFiles } from "./scripts/release-guard.mjs";
             const packed = JSON.parse(readFileSync(0, "utf8"))[0];
-            assertPublicPackFiles(packed.files);
+            assertReleasePackFiles(packed.files);
             console.log(packed.filename);
           ')"
           test "$actual" = "$file"

@@ -38,6 +38,20 @@ export function assertPublicPackFiles(files) {
   return paths;
 }
 
+export function assertReleasePackFiles(files) {
+  const packedFiles = assertPublicPackFiles(files);
+  const requiredRuntimeFiles = ["dist/stdio.js", "dist/http.js", "scripts/codexpro.mjs", "scripts/local-project-settings.mjs", "scripts/settings-storage.mjs", "README.md", "LICENSE",
+    // Load-bearing files behind the v0.37.2 candidate: native path validation and
+    // the durable state-record, guarded host-entry and host-process modules.
+    "scripts/native-path.mjs", "scripts/native-path.d.mts", "dist/stateRecord.js", "dist/entryOps.js", "dist/hostProcesses.js", "dist/processIdentity.js",
+    "docs/activity-log.md", "docs/checkpoints.md", "docs/goals.md", "docs/hooks.md", "docs/workspace-policy.md", "docs/testing-labs.md", "docs/usage-workflows.md"];
+  const missingRuntimeFiles = requiredRuntimeFiles.filter((file) => !packedFiles.includes(file));
+  if (missingRuntimeFiles.length) {
+    throw new Error(`Runtime files are missing from the tarball: ${missingRuntimeFiles.join(", ")}.`);
+  }
+  return packedFiles;
+}
+
 export function assertCodexProReleaseEnvironment({ cwd = process.cwd(), env = process.env } = {}) {
   const actualCwd = canonicalPath(cwd);
   if (actualCwd !== CODEXPRO_ROOT) throw releaseRootError(actualCwd);

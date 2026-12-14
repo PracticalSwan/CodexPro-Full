@@ -23,7 +23,7 @@ export function terminateHostProcessTree(child: ChildProcess, signal: NodeJS.Sig
 // Spawn identity per handle child: recorded as soon as the OS exposes it and
 // re-checked before any signal. A stale handle PID must never signal whoever
 // owns that PID now.
-const hostSpawnIdentities = new WeakMap<ChildProcess, { identity?: string | null }>();
+const hostSpawnIdentities = new WeakMap<ChildProcess, { pid: number | undefined; identity?: string | null }>();
 
 export class HostExecutionBackend implements ExecutionBackend {
   readonly kind = "host" as const;
@@ -47,7 +47,7 @@ export class HostExecutionBackend implements ExecutionBackend {
       child.stdin.on("error", () => {});
       child.stdin.end(request.hostInput);
     }
-    const identityState: { identity?: string | null } = {};
+    const identityState: { pid: number | undefined; identity?: string | null } = { pid: child.pid };
     hostSpawnIdentities.set(child, identityState);
     captureStartIdentity(child.pid, identityState);
     return { kind: this.kind, child };
@@ -60,7 +60,11 @@ export class HostExecutionBackend implements ExecutionBackend {
     const pid = handle.child.pid;
     if (!pid) return;
     const state = hostSpawnIdentities.get(handle.child);
-    const recorded = state?.identity;
+    if (!state || state.pid !== pid || handle.child.exitCode !== null || handle.child.signalCode !== null) {
+      handle.cleanupError = `Stop refused: PID ${pid} does not belong to a live recorded spawn.`;
+      return;
+    }
+    const recorded = state.identity;
     if (recorded === undefined) {
       // The background capture never completed (transient probe failures).
       // Whoever holds this PID now cannot be proven to be our spawn, so the

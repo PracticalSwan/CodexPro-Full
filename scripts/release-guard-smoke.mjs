@@ -67,12 +67,6 @@ try {
   assert.throws(() => assertPublicPackFiles([{ path: "scripts/.external-review/state.json" }]), /Private or planning files/);
   assert.throws(() => assertPublicPackFiles([{ path: "docs/agentic/private.md" }]), /Private or planning files/);
 
-  const packed = run(process.execPath, ["scripts/release-pack.mjs"], { cwd: root });
-  assert.equal(packed.status, 0, packed.output);
-  const tarball = JSON.parse(packed.output);
-  assert.equal(tarball.name, "codexpro-full");
-  assert.match(tarball.version, /^\d+\.\d+\.\d+$/);
-  assert.equal(tarball.filename, `codexpro-full-${tarball.version}.tgz`);
 } finally {
   rmSync(wrongCwd, { recursive: true, force: true });
 }

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CODEXPRO_PACKAGE, assertCodexProReleaseEnvironment, assertPublicPackFiles } from "./release-guard.mjs";
+import { CODEXPRO_PACKAGE, assertCodexProReleaseEnvironment, assertReleasePackFiles } from "./release-guard.mjs";
 
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const npmCliCandidate = process.env.npm_execpath ||
@@ -43,16 +43,7 @@ try {
   if (tarball.filename !== `${CODEXPRO_PACKAGE}-${release.version}.tgz`) {
     fail(`Unexpected tarball filename: ${tarball.filename ?? "(missing)"}.`);
   }
-  const packedFiles = assertPublicPackFiles(tarball.files);
-  const requiredRuntimeFiles = ["dist/stdio.js", "dist/http.js", "scripts/codexpro.mjs", "scripts/local-project-settings.mjs", "scripts/settings-storage.mjs", "README.md", "LICENSE",
-    // Load-bearing files behind the v0.37.2 candidate: native path validation and
-    // the durable state-record, guarded host-entry and host-process modules.
-    "scripts/native-path.mjs", "scripts/native-path.d.mts", "dist/stateRecord.js", "dist/entryOps.js", "dist/hostProcesses.js", "dist/processIdentity.js",
-    "docs/activity-log.md", "docs/checkpoints.md", "docs/goals.md", "docs/hooks.md", "docs/workspace-policy.md", "docs/testing-labs.md", "docs/usage-workflows.md"];
-  const missingRuntimeFiles = requiredRuntimeFiles.filter((file) => !packedFiles.includes(file));
-  if (missingRuntimeFiles.length) {
-    fail(`Runtime files are missing from the tarball: ${missingRuntimeFiles.join(", ")}.`);
-  }
+  assertReleasePackFiles(tarball.files);
   console.log(JSON.stringify({
     name: tarball.name,
     version: tarball.version,

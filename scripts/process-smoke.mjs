@@ -83,7 +83,7 @@ try {
   // Interactive owned process: bounded stdin delivery, authority revalidation
   // per call, and refusal for non-interactive or non-running entries.
   const repl = await manager.start({
-    command: 'node -e "console.log(\'repl-ready\');let n=0;process.stdin.on(\'data\',(c)=>{n+=Number(String(c).trim())||0;console.log(\'sum:\'+n);});"',
+    command: "node -e \"console.log('repl-ready');let n=0;require('node:readline').createInterface({input:process.stdin}).on('line',(c)=>{n+=Number(c.trim())||0;console.log('sum:'+n);});\"",
     interactive: true
   });
   assert.equal(manager.status(repl.id).interactive, true, 'interactive flag missing from the record');

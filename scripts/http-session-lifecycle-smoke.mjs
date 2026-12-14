@@ -145,7 +145,17 @@ try{
   assert(pressure.recent_session_or_transport_failures>=3);
   assert.equal(pressure.response_evidence,"local_http_only_not_client_delivery");
   for(let i=0;i<32;i++){const response=await list(nextId);assert.equal(response.status,200);await response.text();}
-  assert.equal((await diagnostics()).state,"healthy");
+  // A consumed HTTP response can reach the client before the server's
+  // finish callback records it. Wait for the bounded telemetry sample, not
+  // a fixed delay or a weaker health expectation.
+  let recoveredHealth;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    recoveredHealth = await diagnostics();
+    if (recoveredHealth.state === "healthy" && recoveredHealth.recent_session_or_transport_failures === 0) break;
+    await delay(50);
+  }
+  assert.equal(recoveredHealth.state, "healthy", JSON.stringify(recoveredHealth));
+  assert.equal(recoveredHealth.recent_session_or_transport_failures, 0);
   // A transport-level rejection happens before dispatch; its admitted request
   // IDs must be released instead of burning the session history.
   const batchIds=Array.from({length:101},(_,i)=>5000+i);
