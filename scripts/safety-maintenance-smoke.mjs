@@ -138,6 +138,60 @@ try {
   assert.equal(await fs.readFile(target,"utf8"),"same bytes");
   assert.equal(await fs.readFile(moved,"utf8"),"same bytes");
 
+  console.log("[safety maintenance] credential and runtime state stay protected in every access profile");
+  // A home-ancestor root must not expose the operator's Codex home, CodexPro state or known
+  // credential locations, whichever profile is selected.
+  const host = await createScratch();
+  const hostRoot = path.join(host.root, "home"), hostState = path.join(hostRoot, ".codexpro"), hostCodex = path.join(hostRoot, ".codex");
+  const stateEnv = { CODEXPRO_HOME: hostState, CODEXPRO_OPERATION_DIR: path.join(hostState, "operations"),
+    CODEXPRO_CHECKPOINT_DIR: path.join(hostState, "checkpoints"), CODEXPRO_ACTIVITY_DIR: path.join(hostState, "activity"),
+    CODEXPRO_TRUST_DIR: path.join(hostState, "trust"), CODEXPRO_JOB_DIR: path.join(hostState, "jobs"),
+    CODEXPRO_BATCH_DIR: path.join(hostState, "batches"), CODEXPRO_GOAL_DIR: path.join(hostState, "goals") };
+  const secretFiles = [".codexpro/user-preferences.json", ".codex/auth.json", ".codex/config.toml", ".npmrc", ".netrc", ".pypirc",
+    "cert.pfx", "cert.p12", ".ssh/id_ed25519",
+    ...["secrets", "profiles", "hooks", "bin", "runtime", "operations", "checkpoints", "activity", "trust", "jobs", "batches", "goals"]
+      .map(name => path.join(".codexpro", name, "fixture.txt")),
+    ...[".aws", ".kube", ".gnupg"].map(name => path.join(name, "fixture.txt"))].map(file => file.split(path.sep).join("/"));
+  for (const file of secretFiles) {
+    await fs.mkdir(path.dirname(path.join(hostRoot, file)), { recursive: true });
+    await fs.writeFile(path.join(hostRoot, file), "credential fixture", { flag: "wx" });
+  }
+  const linkTarget = path.join(hostRoot, "real", "note.txt"), linkAlias = path.join(hostRoot, "alias", "note.txt");
+  await fs.mkdir(path.dirname(linkTarget), { recursive: true });
+  await fs.mkdir(path.dirname(linkAlias), { recursive: true });
+  await fs.writeFile(linkTarget, "linked fixture", { flag: "wx" });
+  await fs.link(linkTarget, linkAlias);
+  const savedStateEnv = Object.fromEntries(Object.keys(stateEnv).map(key => [key, process.env[key]]));
+  Object.assign(process.env, stateEnv);
+  try {
+    for (const [label, expectedProfile, profileArgs] of [
+      ["safe", "safe", ["--access-profile", "safe", "--bash", "off"]],
+      ["legacy-full", "legacy-full", ["--bash", "full", "--write", "workspace"]],
+      ["full", "full", ["--access-profile", "full", "--bash", "full", "--write", "workspace"]],
+      ["unrestricted", "unrestricted", ["--access-profile", "unrestricted", "--bash", "full", "--write", "workspace"]]
+    ]) {
+      const profileConfig = loadConfig(["--root", hostRoot, "--allow-root", hostRoot, "--codex-dir", hostCodex, ...profileArgs]);
+      assert.equal(profileConfig.accessProfile, expectedProfile, label);
+      const manager = new WorkspaceManager(profileConfig);
+      const hostWorkspace = manager.defaultWorkspace();
+      const hostGuard = new PathGuard(profileConfig);
+      assert.equal(hostGuard.resolve(hostWorkspace, "notes.txt").relPath, "notes.txt", label + " still resolves ordinary files");
+      for (const file of secretFiles) {
+        assert.throws(() => hostGuard.resolve(hostWorkspace, file), /blocked by safety rules/i, label + " must not read " + file);
+        assert.throws(() => hostGuard.resolve(hostWorkspace, file, { forWrite: true }), /blocked by safety rules/i, label + " must not write " + file);
+      }
+      assert.throws(() => hostGuard.resolve(hostWorkspace, "alias/note.txt"), /hardlink alias/i, label + " must not read through an unverified hardlink alias");
+      if (expectedProfile !== "full") {
+        assert.throws(() => manager.openWorkspace(path.join(hostState, "secrets")), /Protected runtime state cannot be selected/i,
+          label + " must not select runtime state as a workspace root");
+      }
+    }
+  } finally {
+    for (const [key, value] of Object.entries(savedStateEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await fs.unlink(linkAlias);
+    await removeScratch(host);
+  }
+
   console.log("[safety maintenance] cleanup metadata revalidation");
   const changed = await createScratch();
   const changedFile = path.join(changed.root,"changed.txt");

@@ -27,7 +27,7 @@ export function readGlobalHookSettings(homeDir = globalHookHome()): GlobalHookSe
   let stat: fs.BigIntStats;
   try { stat = fs.lstatSync(filePath, { bigint: true }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, stagedCommitSafety: false }; throw error; }
-  if (!stat.isFile() || stat.nlink !== 1n || stat.size > 4096n) throw new Error("Invalid CodexPro global hook settings file.");
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > 4096n) throw new Error("Invalid CodexPro Full global hook settings file.");
   const descriptor = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   let raw: Record<string, unknown>;
   try {
@@ -47,7 +47,7 @@ export function readGlobalHookSettings(homeDir = globalHookHome()): GlobalHookSe
     raw = JSON.parse(storage.subarray(0, total).toString("utf8")) as Record<string, unknown>;
   } finally { fs.closeSync(descriptor); }
   if (raw.version !== 1 || typeof raw.stagedCommitSafety !== "boolean") {
-    throw new Error("Invalid CodexPro global hook settings file.");
+    throw new Error("Invalid CodexPro Full global hook settings file.");
   }
   return {
     version: 1,

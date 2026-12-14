@@ -14,6 +14,8 @@ export interface BackendStartRequest {
   hostExecutable?: string;
   hostArgs?: string[];
   hostInput?: Buffer;
+  /** Keep the child's stdin open for bounded interactive input delivery. */
+  hostStdin?: boolean;
   hostEnv?: NodeJS.ProcessEnv;
 }
 

@@ -1,33 +1,33 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { Workspace } from "../guard.js";
+import { captureWorkspaceRootIdentity, assertWorkspaceRootIdentity, validateAbsoluteWorkspaceRoot, type Workspace } from "../guard.js";
 import { isBatchKind, type BatchKind, type BatchRecord, type BatchState } from "./types.js";
+import { readStateJson, assertStateRecordKey, withStateRecordLock, writeStateJsonAtomic } from "../stateRecord.js";
 
 const MAX_RECORD_BYTES = 16 * 1024;
 const DEFAULT_MAX_PRIVATE_BYTES = 4 * 1024 * 1024;
 
 function assertId(id: string): void {
-  if (!/^batch_[A-Za-z0-9-]{1,80}$/.test(id)) throw new Error("Invalid batch id.");
+  if (typeof id !== "string" || !/^batch_[A-Za-z0-9-]{1,80}$/.test(id)) throw new Error("Invalid batch id.");
 }
 
 function normalizeRecord(value: unknown): BatchRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Malformed batch record.");
   const record = value as Partial<BatchRecord>;
   if (record.schemaVersion !== 1 || typeof record.id !== "string" || typeof record.workspaceId !== "string" || typeof record.workspaceRoot !== "string") throw new Error("Malformed batch record.");
+  validateAbsoluteWorkspaceRoot(record.workspaceRoot);
+  if (record.workspaceRootIdentity !== undefined && (typeof record.workspaceRootIdentity !== "string" || !/^[a-f0-9]{64}$/.test(record.workspaceRootIdentity))) throw new Error("Batch workspace root identity is invalid.");
   if (!isBatchKind(record.kind) || !["active", "completed", "stale", "canceled"].includes(String(record.state))) throw new Error("Malformed batch record.");
   if (typeof record.requestFingerprint !== "string" || typeof record.sourceFingerprint !== "string" || !/^\w{32,128}$/.test(record.requestFingerprint) || !/^\w{32,128}$/.test(record.sourceFingerprint)) throw new Error("Malformed batch fingerprint.");
   if (!Number.isInteger(record.cursor) || Number(record.cursor) < 0 || !Number.isInteger(record.completedUnits) || Number(record.completedUnits) < 0) throw new Error("Malformed batch cursor.");
   if (typeof record.createdAt !== "string" || typeof record.updatedAt !== "string") throw new Error("Malformed batch timestamps.");
   return record as BatchRecord;
 }
-async function atomicJson(file: string, value: unknown, maxBytes: number): Promise<void> {
-  const text = JSON.stringify(value);
-  if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error("Batch state exceeds its bounded storage limit.");
-  await fsp.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  await fsp.writeFile(tmp, `${text}\n`, { encoding: "utf8", mode: 0o600 });
-  await fsp.rename(tmp, file);
+// Continuation records are shared by concurrent sessions and processes, so every write is an
+// identity-checked atomic replace and every read-modify-write runs under a per-batch claim.
+async function writeJson(file: string, value: unknown, maxBytes: number): Promise<void> {
+  await writeStateJsonAtomic(file, value, maxBytes, async () => {});
 }
 
 export class BatchStore {
@@ -59,15 +59,16 @@ export class BatchStore {
     await this.prune();
     if (!isBatchKind(input.kind)) throw new Error(`Unsupported batch kind: ${String(input.kind)}`);
     const now = new Date().toISOString();
-    const record: BatchRecord = { schemaVersion: 1, id: `batch_${randomUUID()}`, workspaceId: input.workspace.id, workspaceRoot: path.resolve(input.workspace.root), kind: input.kind, requestFingerprint: input.requestFingerprint, sourceFingerprint: input.sourceFingerprint, cursor: 0, completedUnits: 0, state: "active", createdAt: now, updatedAt: now };
-    await atomicJson(this.recordFile(record.id), record, MAX_RECORD_BYTES);
+    const record: BatchRecord = { schemaVersion: 1, id: `batch_${randomUUID()}`, workspaceId: input.workspace.id, workspaceRoot: validateAbsoluteWorkspaceRoot(input.workspace.root), workspaceRootIdentity: captureWorkspaceRootIdentity(input.workspace), kind: input.kind, requestFingerprint: input.requestFingerprint, sourceFingerprint: input.sourceFingerprint, cursor: 0, completedUnits: 0, state: "active", createdAt: now, updatedAt: now };
+    await fsp.mkdir(this.dir(record.id), { recursive: true, mode: 0o700 });
+    await writeJson(this.recordFile(record.id), record, MAX_RECORD_BYTES);
     return record;
   }
   async require(id: string): Promise<BatchRecord> {
     assertId(id);
-    const text = await fsp.readFile(this.recordFile(id), "utf8");
-    if (Buffer.byteLength(text, "utf8") > MAX_RECORD_BYTES) throw new Error("Batch record exceeds its bounded storage limit.");
-    return normalizeRecord(JSON.parse(text));
+    const value = await readStateJson(this.recordFile(id), MAX_RECORD_BYTES + 1);
+    assertStateRecordKey(value, id);
+    return normalizeRecord(value);
   }
 
   async requireForWorkspace(id: string, workspace: Pick<Workspace, "id" | "root">): Promise<BatchRecord> {
@@ -89,25 +90,35 @@ export class BatchStore {
     return records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, this.maxRecords);
   }
 
+  private transaction<T>(id: string, task: (assertOwned: () => Promise<void>) => Promise<T>): Promise<T> {
+    return withStateRecordLock(path.join(this.dir(id), "record.lock"), task);
+  }
+
   async update(id: string, mutate: (record: BatchRecord) => BatchRecord | void): Promise<BatchRecord> {
-    const record = await this.require(id);
-    const next = mutate({ ...record }) ?? record;
-    next.updatedAt = new Date().toISOString();
-    const normalized = normalizeRecord(next);
-    await atomicJson(this.recordFile(id), normalized, MAX_RECORD_BYTES);
-    return normalized;
+    return this.transaction(id, async (assertOwned) => {
+      const record = await this.require(id);
+      // An in-place mutator that returns nothing still publishes its changes to the copy.
+      const copy = { ...record };
+      const next = mutate(copy) ?? copy;
+      next.updatedAt = new Date().toISOString();
+      const normalized = normalizeRecord(next);
+      assertStateRecordKey(normalized, record.id, record.workspaceId);
+      if (normalized.workspaceRoot !== record.workspaceRoot || normalized.workspaceRootIdentity !== record.workspaceRootIdentity) throw new Error("Batch workspace identity cannot change during update.");
+      await writeStateJsonAtomic(this.recordFile(id), normalized, MAX_RECORD_BYTES, assertOwned);
+      return normalized;
+    });
   }
 
   async savePrivate(id: string, value: unknown): Promise<void> {
-    await this.require(id);
-    await atomicJson(this.privateFile(id), value, this.maxPrivateBytes);
+    await this.transaction(id, async (assertOwned) => {
+      await this.require(id);
+      await writeStateJsonAtomic(this.privateFile(id), value, this.maxPrivateBytes, assertOwned);
+    });
   }
 
   async readPrivate<T = Record<string, unknown>>(id: string): Promise<T> {
     await this.require(id);
-    const text = await fsp.readFile(this.privateFile(id), "utf8");
-    if (Buffer.byteLength(text, "utf8") > this.maxPrivateBytes) throw new Error("Batch private state exceeds its bounded storage limit.");
-    return JSON.parse(text) as T;
+    return await readStateJson(this.privateFile(id), this.maxPrivateBytes + 1) as T;
   }
   async complete(id: string): Promise<BatchRecord> { return this.markState(id, "completed"); }
 
@@ -120,6 +131,7 @@ export class BatchStore {
 
   async validateContinuation(id: string, workspace: Pick<Workspace, "id" | "root">, requestFingerprint: string, sourceFingerprint: string): Promise<BatchRecord> {
     const record = await this.requireForWorkspace(id, workspace);
+    assertWorkspaceRootIdentity(workspace, record.workspaceRootIdentity);
     if (record.requestFingerprint !== requestFingerprint || record.sourceFingerprint !== sourceFingerprint) {
       if (record.state === "active") await this.markState(id, "stale");
       throw new Error("Batch continuation is stale because the request or workspace source fingerprint changed. Start a fresh batch.");

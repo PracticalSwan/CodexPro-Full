@@ -14,13 +14,21 @@ export interface ConnectionDiagnostics {
   response_failures: number;
   auth_failures: number;
   http_failure_reasons: Record<string, number>;
+  sessionless_arrivals: number;
+  sessionless_kinds: Record<string, number>;
   last_http_failure_reason?: string;
   active_sessions: number;
+  session_capacity?: number;
+  session_capacity_reached: boolean;
+  recent_http_responses: number;
+  recent_http_failures: number;
+  recent_session_or_transport_failures: number;
+  response_evidence: "local_http_only_not_client_delivery";
   last_request_id?: string;
   last_event_at?: string;
 }
 
-const HTTP_FAILURE_REASONS = ["auth_failure", "auth_rate_limited", "origin_denied", "host_denied", "missing_session", "invalid_session", "unknown_session", "session_expired", "session_evicted", "capacity_rejected", "malformed_request", "payload_too_large", "transport_interrupted", "protocol_rejected", "internal_error"] as const;
+const HTTP_FAILURE_REASONS = ["auth_failure", "auth_rate_limited", "origin_denied", "host_denied", "missing_session", "missing_session_reinitialize", "invalid_session", "unknown_session", "session_expired", "session_evicted", "session_history_exhausted", "capacity_rejected", "malformed_request", "payload_too_large", "transport_interrupted", "protocol_rejected", "internal_error"] as const;
 
 const RUNTIME_TRANSPORT_STATES = new Set(["ready", "unavailable", "unknown"]);
 
@@ -38,7 +46,7 @@ function count(snapshot: TelemetrySnapshot, key: string): number {
   return snapshot.counters[key] ?? 0;
 }
 
-export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSessions = 0): ConnectionDiagnostics {
+export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSessions = 0, sessionCapacity?: number): ConnectionDiagnostics {
   const arrivals = count(snapshot, "stage:request_arrival");
   const dispatches = count(snapshot, "stage:dispatch");
   const completions = count(snapshot, "stage:completion");
@@ -47,18 +55,28 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
   const responseFailures = count(snapshot, "stage:response:error") + count(snapshot, "stage:response:timeout");
   const authFailures = count(snapshot, "event:auth_failure");
   const http_failure_reasons = Object.fromEntries(HTTP_FAILURE_REASONS.map(reason => [reason, count(snapshot, "event:http_" + reason)]));
+  // Sessionless arrivals (protocol-correct 400 answers to probes that carry no
+  // session) are informational, not failures; they are reported separately.
+  const sessionlessKinds = Object.fromEntries(["sessionless_get", "sessionless_notification", "sessionless_discovery_probe"].map(kind => [kind, count(snapshot, "event:sessionless_arrival:" + kind)]));
+  const sessionlessArrivals = Object.values(sessionlessKinds).reduce((total, value) => total + value, 0);
   const lastHttpFailure = [...snapshot.events].reverse().find(event => event.stage === "response" && event.status === "error" && HTTP_FAILURE_REASONS.some(reason => event.reason === reason));
   const latestArrival = [...snapshot.events].reverse().find((event) => event.stage === "request_arrival");
   const latestResponse = [...snapshot.events].reverse().find((event) => event.stage === "response");
   const latestDispatch = [...snapshot.events].reverse().find((event) => event.stage === "dispatch");
   const latestCompletion = [...snapshot.events].reverse().find((event) => event.stage === "completion");
   const failed = (status: string | undefined) => status === "error" || status === "timeout";
+  // This is a bounded sample of retained local HTTP responses, not a delivery rate.
+  const recentHttp = snapshot.events.filter(event => event.stage === "response" && event.backend === "http").slice(-32);
+  const recentFailures = recentHttp.filter(event => failed(event.status));
+  const sessionOrTransport = recentFailures.filter(event => ["missing_session", "missing_session_reinitialize", "unknown_session", "session_expired", "session_evicted", "session_history_exhausted", "capacity_rejected", "transport_interrupted", "internal_error"].includes(event.reason ?? ""));
+  const capacityReached = sessionCapacity !== undefined && activeSessions >= sessionCapacity;
+  const recentDegradation = sessionOrTransport.length >= 3 || (capacityReached && sessionOrTransport.length > 0);
   let state: ConnectionDiagnostics["state"];
   if (!arrivals) state = "no_requests";
   else if (!dispatches) state = "arrived_not_dispatched";
   else if (latestResponse && failed(latestResponse.status)) state = "response_failed";
   else if (latestDispatch && failed(latestDispatch.status) && (!latestCompletion || latestCompletion.sequence < latestDispatch.sequence)) state = "dispatch_failed";
-  else if (latestResponse?.status === "ok") state = "healthy";
+  else if (latestResponse?.status === "ok") state = recentDegradation ? "degraded" : "healthy";
   else if (dispatchFailures || responseFailures) state = "degraded";
   else state = "healthy";
   return {
@@ -71,8 +89,16 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
     response_failures: responseFailures,
     auth_failures: authFailures,
     http_failure_reasons,
+    sessionless_arrivals: sessionlessArrivals,
+    sessionless_kinds: sessionlessKinds,
     ...(lastHttpFailure?.reason ? { last_http_failure_reason: lastHttpFailure.reason } : {}),
     active_sessions: Math.max(0, Math.floor(activeSessions)),
+    ...(sessionCapacity !== undefined ? { session_capacity: sessionCapacity } : {}),
+    session_capacity_reached: capacityReached,
+    recent_http_responses: recentHttp.length,
+    recent_http_failures: recentFailures.length,
+    recent_session_or_transport_failures: sessionOrTransport.length,
+    response_evidence: "local_http_only_not_client_delivery",
     ...(latestArrival?.entityId ? { last_request_id: latestArrival.entityId } : {}),
     ...(snapshot.events.at(-1)?.timestamp ? { last_event_at: snapshot.events.at(-1)!.timestamp } : {})
   };
@@ -158,7 +184,7 @@ export function diagnosticsSnapshot(
 ): Record<string, unknown> {
   return {
     build: buildIdentity(),
-    connection: connectionDiagnostics(telemetry, activeSessions),
+    connection: connectionDiagnostics(telemetry, activeSessions, config.maxHttpSessions),
     operator: {
       active_structured_jobs: Math.max(0, Math.floor(operator.activeStructuredJobs ?? 0)),
       current_runtime: {

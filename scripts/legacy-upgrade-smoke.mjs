@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { runAutoUpdate, selectNewestRelease } from './auto-update.mjs';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const legacyCommit='3a7d5c4087f7120a85b6bf92e6e29704a2d7ff7c';
 const git=(args)=>{
@@ -15,17 +15,19 @@ const git=(args)=>{
 };
 assert.equal(git(['rev-parse','v0.35.3^{commit}']).trim(),legacyCommit);
 const legacy=await import('data:text/javascript;base64,'+Buffer.from(git(['show',legacyCommit+':scripts/auto-update.mjs'])).toString('base64'));
-const makeRelease=version=>{
+const makeRelease=(version, repository="CodexPro-Full")=>{
   const file='codexpro-full-'+version+'.tgz';
-  const url='https://github.com/PracticalSwan/codexpro/releases/download/v'+version+'/'+file;
+  const url='https://github.com/PracticalSwan/'+repository+'/releases/download/v'+version+'/'+file;
   return {tag_name:'v'+version,draft:false,prerelease:false,assets:[{name:file,browser_download_url:url},{name:file+'.sha256',browser_download_url:url+'.sha256'}]};
 };
 const old=makeRelease('0.35.3'),next=makeRelease('0.36.0');
-assert.equal(legacy.selectRelease(old,'0.35.3'),null);
-assert.equal(legacy.selectRelease(next,'0.35.3').version,'0.36.0','old updater cannot enforce the new engine floor');
+const legacyOld=makeRelease('0.35.3','codexpro'),legacyNext=makeRelease('0.36.0','codexpro');
+assert.equal(legacy.selectRelease(legacyOld,'0.35.3'),null);
+assert.equal(legacy.selectRelease(legacyNext,'0.35.3').version,'0.36.0','old updater cannot enforce the new engine floor');
+assert.throws(()=>legacy.selectRelease(next,'0.35.3'),/asset/i,'old immutable updater refuses renamed repository asset URLs');
 assert.equal(selectNewestRelease([old,next],'0.35.3').version,'0.36.0','new updater discovers non-latest stable releases');
 assert.equal(selectNewestRelease([old,{...next,prerelease:true}],'0.35.3'),null,'qualification preview is not auto-installed');
-const root=fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'codexpro-legacy-upgrade-'));
+const root=await fixtureDir('codexpro-legacy-upgrade-');
 const identity=fs.lstatSync(root);
 const prefix=path.join(root,'prefix'),home=path.join(root,'home'),fixture=path.join(root,'package');
 for(const dir of [prefix,home,fixture])fs.mkdirSync(dir);
@@ -56,7 +58,7 @@ try{
   npm(['install','-g','--ignore-scripts',oldArchive]);
   const oldManifest=fs.readFileSync(path.join(packageRoot,'package.json'));
   let calls=0;
-  const legacyResult=await legacy.runAutoUpdate({packageRoot,userHome:home,enabled:true,deps:{busy:()=>false,read:async url=>{calls++;assert(url.endsWith('/releases/latest'));return Buffer.from(JSON.stringify(old));},install:()=>assert.fail('legacy updater must not reinstall its current version')}});
+  const legacyResult=await legacy.runAutoUpdate({packageRoot,userHome:home,enabled:true,deps:{busy:()=>false,read:async url=>{calls++;assert(url.endsWith('/releases/latest'));return Buffer.from(JSON.stringify(legacyOld));},install:()=>assert.fail('legacy updater must not reinstall its current version')}});
   assert.equal(legacyResult.state,'current');assert.equal(calls,1);
   const bytes=fs.readFileSync(nextArchive);
   const file=path.basename(nextArchive),url=next.assets[0].browser_download_url;

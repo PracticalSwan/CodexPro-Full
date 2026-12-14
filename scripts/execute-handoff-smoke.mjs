@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 function run(args, options = {}) {
   const result = spawnSync(process.execPath, ['scripts/codexpro.mjs', ...args], {
@@ -23,7 +23,7 @@ function quoteArg(value) {
   return `"${String(value).replaceAll('"', '\\"')}"`;
 }
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-handoff-'));
+const root = await fixtureDir('codexpro-execute-handoff-');
 await fs.mkdir(path.join(root, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(root, '.ai-bridge', 'current-plan.md'), '# Test plan\n\nAppend the implementation marker.\n', 'utf8');
 await fs.writeFile(path.join(root, 'app.txt'), 'start\n', 'utf8');
@@ -73,8 +73,8 @@ if (missingPlaceholder.status === 0 || !missingPlaceholder.stderr.includes('must
 }
 
 if (process.platform !== 'win32') {
-  const symlinkRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-symlink-root-'));
-  const outsideContext = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-symlink-outside-'));
+  const symlinkRoot = await fixtureDir('codexpro-execute-symlink-root-');
+  const outsideContext = await fixtureDir('codexpro-execute-symlink-outside-');
   await fs.writeFile(path.join(outsideContext, 'current-plan.md'), '# Outside plan\n', 'utf8');
   await fs.symlink(outsideContext, path.join(symlinkRoot, '.ai-bridge'));
   await fs.writeFile(path.join(symlinkRoot, 'noop-agent.mjs'), '', 'utf8');
@@ -95,9 +95,12 @@ if (process.platform !== 'win32') {
   if (outsideEntries.join(',') !== 'current-plan.md') {
     throw new Error(`execute-handoff wrote outside the workspace through a context symlink: ${outsideEntries.join(', ')}`);
   }
+  // The run-owned fixture cleanup fails closed on top-level links: remove the
+  // intentional test link once the refusal assertions hold.
+  await fs.rm(path.join(symlinkRoot, '.ai-bridge'), { force: true, maxRetries: 5, retryDelay: 50 });
 
-  const leafRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-leaf-root-'));
-  const leafOutside = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-leaf-outside-'));
+  const leafRoot = await fixtureDir('codexpro-execute-leaf-root-');
+  const leafOutside = await fixtureDir('codexpro-execute-leaf-outside-');
   await fs.mkdir(path.join(leafRoot, '.ai-bridge'));
   await fs.writeFile(path.join(leafOutside, 'plan.md'), '# Outside plan\n', 'utf8');
   await fs.symlink(path.join(leafOutside, 'plan.md'), path.join(leafRoot, '.ai-bridge', 'current-plan.md'));
@@ -200,7 +203,7 @@ if (!runState.plan_hash || !runState.started_at || !runState.finished_at || runS
   throw new Error(`handoff-run-state missing lifecycle fields\n${runStateRaw}`);
 }
 
-const fakeCodexBin = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-fake-codex-bin-'));
+const fakeCodexBin = await fixtureDir('codexpro-fake-codex-bin-');
 const fakeCodexLog = path.join(root, 'fake-codex-args.json');
 const fakeCodexScript = path.join(root, 'fake-codex.mjs');
 await fs.writeFile(fakeCodexScript, `
@@ -282,7 +285,7 @@ if (!codexApp.includes('codex adapter executed')) {
   throw new Error(`codex adapter did not execute fake codex\n${codexApp}`);
 }
 
-const inheritedPipeRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-inherited-pipe-'));
+const inheritedPipeRoot = await fixtureDir('codexpro-execute-inherited-pipe-');
 await fs.mkdir(path.join(inheritedPipeRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(inheritedPipeRoot, '.ai-bridge', 'current-plan.md'), '# Inherited pipe plan\n\nExit while a descendant retains the output handles.\n', 'utf8');
 await fs.writeFile(path.join(inheritedPipeRoot, 'inherited-pipe-agent.mjs'), `
@@ -316,7 +319,7 @@ if (inheritedPipeDuration > 6000 || inheritedPipeState.state !== 'completed' || 
   throw new Error(`execute-handoff waited for inherited output handles\nduration=${inheritedPipeDuration}\nstate=${JSON.stringify(inheritedPipeState)}\nstatus:\n${inheritedPipeStatus}`);
 }
 
-const executeStagedRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-staged-untracked-'));
+const executeStagedRoot = await fixtureDir('codexpro-execute-staged-untracked-');
 await fs.mkdir(path.join(executeStagedRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(executeStagedRoot, '.ai-bridge', 'current-plan.md'), '# Staged plan\n\nStage one edit and create one file.\n', 'utf8');
 await fs.writeFile(path.join(executeStagedRoot, 'app.txt'), 'base\n', 'utf8');
@@ -344,7 +347,7 @@ if (!executeStagedDiff.includes('# Staged diff') || !executeStagedDiff.includes(
   throw new Error(`execute-handoff diff missed staged or untracked changes\n${executeStagedDiff}`);
 }
 
-const timeoutRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-timeout-'));
+const timeoutRoot = await fixtureDir('codexpro-execute-timeout-');
 await fs.mkdir(path.join(timeoutRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(timeoutRoot, '.ai-bridge', 'current-plan.md'), '# Timeout plan\n\nSleep too long.\n', 'utf8');
 await fs.writeFile(path.join(timeoutRoot, 'slow-agent.mjs'), `setTimeout(() => {}, 5000);\n`, 'utf8');
@@ -369,7 +372,7 @@ if (!timeoutState.includes('"state": "timed_out"') || !timeoutState.includes('"e
 }
 
 if (process.platform !== 'win32') {
-  const stubbornRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-stubborn-timeout-'));
+  const stubbornRoot = await fixtureDir('codexpro-execute-stubborn-timeout-');
   await fs.mkdir(path.join(stubbornRoot, '.ai-bridge'), { recursive: true });
   await fs.writeFile(path.join(stubbornRoot, '.ai-bridge', 'current-plan.md'), '# Stubborn timeout plan\n\nIgnore SIGTERM.\n', 'utf8');
   await fs.writeFile(path.join(stubbornRoot, 'stubborn-agent.mjs'), `
@@ -400,7 +403,7 @@ setInterval(() => {}, 1000);
   }
 }
 
-const noisyRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execute-noisy-'));
+const noisyRoot = await fixtureDir('codexpro-execute-noisy-');
 await fs.mkdir(path.join(noisyRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(noisyRoot, '.ai-bridge', 'current-plan.md'), '# Noisy plan\n\nPrint a lot, then edit.\n', 'utf8');
 await fs.writeFile(path.join(noisyRoot, 'app.txt'), 'base\n', 'utf8');
@@ -427,7 +430,7 @@ if (!noisyApp.includes('after noisy output') || !noisyStatus.includes('[output t
   throw new Error(`execute-handoff output cap killed or failed to truncate\napp:\n${noisyApp}\nstatus:\n${noisyStatus}`);
 }
 
-const watchRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-watch-handoff-'));
+const watchRoot = await fixtureDir('codexpro-watch-handoff-');
 await fs.mkdir(path.join(watchRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(watchRoot, '.ai-bridge', 'current-plan.md'), '# Current Plan\n\nNo plan written yet.\n', 'utf8');
 await fs.writeFile(path.join(watchRoot, 'app.txt'), 'start\n', 'utf8');
@@ -489,7 +492,7 @@ if (!watchState.includes('lastPlanHash') || !watchLog.includes('"event":"watch_h
   throw new Error(`watch did not write state/log\nstate:\n${watchState}\nlog:\n${watchLog}`);
 }
 
-const watchTimeoutRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-watch-timeout-'));
+const watchTimeoutRoot = await fixtureDir('codexpro-watch-timeout-');
 await fs.mkdir(path.join(watchTimeoutRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(watchTimeoutRoot, '.ai-bridge', 'current-plan.md'), '# Watch timeout\n\nSleep too long.\n', 'utf8');
 await fs.writeFile(path.join(watchTimeoutRoot, 'slow-agent.mjs'), `setTimeout(() => {}, 5000);\n`, 'utf8');
@@ -516,7 +519,7 @@ if (!watchTimeoutState.includes('"state": "timed_out"') || !watchTimeoutState.in
   throw new Error(`watch-handoff timeout state was wrong\n${watchTimeoutState}`);
 }
 
-const loopRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-handoff-'));
+const loopRoot = await fixtureDir('codexpro-loop-handoff-');
 await fs.mkdir(path.join(loopRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(loopRoot, '.ai-bridge', 'current-plan.md'), '# Loop plan 1\n\nAppend loop first marker.\n', 'utf8');
 await fs.writeFile(path.join(loopRoot, 'app.txt'), 'start\n', 'utf8');
@@ -584,7 +587,7 @@ if (!loopState.includes('"iteration": 2') || !loopLog.includes('"event":"loop_ha
   throw new Error(`loop did not write state/log\nstate:\n${loopState}\nlog:\n${loopLog}`);
 }
 
-const failedExecutorRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-failed-executor-'));
+const failedExecutorRoot = await fixtureDir('codexpro-loop-failed-executor-');
 await fs.mkdir(path.join(failedExecutorRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(failedExecutorRoot, '.ai-bridge', 'current-plan.md'), '# Failed executor plan\n\nAppend marker and fail.\n', 'utf8');
 await fs.writeFile(path.join(failedExecutorRoot, 'app.txt'), 'start\n', 'utf8');
@@ -622,7 +625,7 @@ if (!failedExecutorState.includes('"verdict": "FAIL"') || !failedExecutorState.i
   throw new Error(`loop did not reject reviewer PASS after failed executor\nstate:\n${failedExecutorState}\nlog:\n${failedExecutorLog}`);
 }
 
-const failedReviewerRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-failed-reviewer-'));
+const failedReviewerRoot = await fixtureDir('codexpro-loop-failed-reviewer-');
 await fs.mkdir(path.join(failedReviewerRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(failedReviewerRoot, '.ai-bridge', 'current-plan.md'), '# Failed reviewer plan\n\nAppend marker.\n', 'utf8');
 await fs.writeFile(path.join(failedReviewerRoot, 'app.txt'), 'start\n', 'utf8');
@@ -659,7 +662,7 @@ if (!failedReviewerState.includes('"rejectedPassReason": "reviewer_failed"') || 
   throw new Error(`loop did not reject reviewer PASS after failed reviewer process\nstate:\n${failedReviewerState}\nlog:\n${failedReviewerLog}`);
 }
 
-const barePassRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-bare-pass-'));
+const barePassRoot = await fixtureDir('codexpro-loop-bare-pass-');
 await fs.mkdir(path.join(barePassRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(barePassRoot, '.ai-bridge', 'current-plan.md'), '# Bare pass plan\n\nAppend marker.\n', 'utf8');
 await fs.writeFile(path.join(barePassRoot, 'app.txt'), 'start\n', 'utf8');
@@ -693,7 +696,7 @@ if (!barePassLog.includes('"stop_reason":"unknown_verdict"')) {
   throw new Error(`loop did not reject bare PASS as unknown verdict\nlog:\n${barePassLog}`);
 }
 
-const loopStagedRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-staged-change-'));
+const loopStagedRoot = await fixtureDir('codexpro-loop-staged-change-');
 await fs.mkdir(path.join(loopStagedRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(loopStagedRoot, '.ai-bridge', 'current-plan.md'), '# Staged plan\n\nStage a change.\n', 'utf8');
 await fs.writeFile(path.join(loopStagedRoot, 'app.txt'), 'start\n', 'utf8');
@@ -729,7 +732,7 @@ const stagedRun = run([
 ]);
 requireSuccess(stagedRun, 'loop-handoff staged-only change');
 
-const untrackedRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-untracked-change-'));
+const untrackedRoot = await fixtureDir('codexpro-loop-untracked-change-');
 await fs.mkdir(path.join(untrackedRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(untrackedRoot, '.ai-bridge', 'current-plan.md'), '# Untracked plan\n\nCreate a new file.\n', 'utf8');
 await fs.writeFile(path.join(untrackedRoot, 'app.txt'), 'start\n', 'utf8');
@@ -762,7 +765,7 @@ const untrackedRun = run([
 ]);
 requireSuccess(untrackedRun, 'loop-handoff untracked file change');
 
-const boundedUntrackedRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-bounded-untracked-'));
+const boundedUntrackedRoot = await fixtureDir('codexpro-loop-bounded-untracked-');
 await fs.mkdir(path.join(boundedUntrackedRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(boundedUntrackedRoot, '.ai-bridge', 'current-plan.md'), '# Bounded untracked plan\n\nCreate symlink and large untracked files.\n', 'utf8');
 await fs.writeFile(path.join(boundedUntrackedRoot, 'app.txt'), 'start\n', 'utf8');
@@ -803,7 +806,7 @@ const boundedUntrackedRun = run([
 ]);
 requireSuccess(boundedUntrackedRun, 'loop-handoff bounded untracked fingerprints');
 
-const dirtyBaselineRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-dirty-baseline-'));
+const dirtyBaselineRoot = await fixtureDir('codexpro-loop-dirty-baseline-');
 await fs.mkdir(path.join(dirtyBaselineRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(dirtyBaselineRoot, '.ai-bridge', 'current-plan.md'), '# Dirty baseline plan\n\nDo nothing.\n', 'utf8');
 await fs.writeFile(path.join(dirtyBaselineRoot, 'app.txt'), 'start\n', 'utf8');
@@ -838,7 +841,7 @@ if (!dirtyBaselineLog.includes('"stop_reason":"no_files_changed"')) {
   throw new Error(`loop did not stop no-op executor against dirty baseline\nlog:\n${dirtyBaselineLog}`);
 }
 
-const repeatedSameRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-repeated-same-'));
+const repeatedSameRoot = await fixtureDir('codexpro-loop-repeated-same-');
 await fs.mkdir(path.join(repeatedSameRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(repeatedSameRoot, '.ai-bridge', 'current-plan.md'), '# Repeated same plan\n\nWrite final content.\n', 'utf8');
 await fs.writeFile(path.join(repeatedSameRoot, 'app.txt'), 'base\n', 'utf8');
@@ -888,7 +891,7 @@ if (!repeatedSameLog.includes('"stop_reason":"no_files_changed"')) {
   throw new Error(`loop did not stop on repeated identical content write\nlog:\n${repeatedSameLog}`);
 }
 
-const subdirRepoRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-subdir-repo-'));
+const subdirRepoRoot = await fixtureDir('codexpro-loop-subdir-repo-');
 const subdirRoot = path.join(subdirRepoRoot, 'packages', 'demo');
 await fs.mkdir(path.join(subdirRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(subdirRoot, '.ai-bridge', 'current-plan.md'), '# Subdir plan\n\nAppend the first marker.\n', 'utf8');
@@ -934,7 +937,7 @@ const subdirRun = run([
 ]);
 requireSuccess(subdirRun, 'loop-handoff workspace nested below git top-level');
 
-const subdirUntrackedRepoRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-subdir-untracked-'));
+const subdirUntrackedRepoRoot = await fixtureDir('codexpro-loop-subdir-untracked-');
 const subdirUntrackedRoot = path.join(subdirUntrackedRepoRoot, 'packages', 'demo');
 await fs.mkdir(path.join(subdirUntrackedRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(subdirUntrackedRoot, '.ai-bridge', 'current-plan.md'), '# Untracked subdir plan\n\nShould not start.\n', 'utf8');
@@ -961,7 +964,7 @@ if (!subdirUntrackedRun.stderr.includes('--require-clean-git-start refused') || 
   throw new Error(`loop did not report nested untracked workspace file\nstdout:\n${subdirUntrackedRun.stdout}\nstderr:\n${subdirUntrackedRun.stderr}`);
 }
 
-const subdirOutsideUntrackedRepoRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-subdir-outside-untracked-'));
+const subdirOutsideUntrackedRepoRoot = await fixtureDir('codexpro-loop-subdir-outside-untracked-');
 const subdirOutsideUntrackedRoot = path.join(subdirOutsideUntrackedRepoRoot, 'packages', 'demo');
 await fs.mkdir(path.join(subdirOutsideUntrackedRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(subdirOutsideUntrackedRoot, '.ai-bridge', 'current-plan.md'), '# Outside untracked plan\n\nAppend a marker.\n', 'utf8');
@@ -997,7 +1000,7 @@ const subdirOutsideUntrackedRun = run([
 ]);
 requireSuccess(subdirOutsideUntrackedRun, 'loop-handoff ignores large untracked tree outside nested workspace');
 
-const largeDirtyRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-large-dirty-'));
+const largeDirtyRoot = await fixtureDir('codexpro-loop-large-dirty-');
 await fs.mkdir(path.join(largeDirtyRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(largeDirtyRoot, '.ai-bridge', 'current-plan.md'), '# Large dirty plan\n\nAppend to later file.\n', 'utf8');
 await fs.writeFile(path.join(largeDirtyRoot, 'aaa-large.txt'), 'base large\n', 'utf8');
@@ -1031,7 +1034,7 @@ const largeDirtyRun = run([
 ]);
 requireSuccess(largeDirtyRun, 'loop-handoff large dirty baseline with later executor change');
 
-const unavailableDiffRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-unavailable-diff-'));
+const unavailableDiffRoot = await fixtureDir('codexpro-loop-unavailable-diff-');
 await fs.mkdir(path.join(unavailableDiffRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(unavailableDiffRoot, '.ai-bridge', 'current-plan.md'), '# Unavailable diff plan\n\nWrite a very large tracked diff.\n', 'utf8');
 await fs.writeFile(path.join(unavailableDiffRoot, 'huge.txt'), 'base\n', 'utf8');
@@ -1066,7 +1069,7 @@ if (!unavailableDiffArtifact.includes('# git changes unavailable')) {
   throw new Error(`unavailable diff smoke did not exercise the bounded diff artifact path\n${unavailableDiffArtifact.slice(0, 1000)}`);
 }
 
-const largePlanRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-large-plan-'));
+const largePlanRoot = await fixtureDir('codexpro-loop-large-plan-');
 const largePlanText = `# Large accepted plan\n\n${'Keep this valid plan above the output cap.\n'.repeat(160)}`;
 if (Buffer.byteLength(largePlanText, 'utf8') <= 4000) throw new Error('large plan smoke fixture is not larger than max-output cap');
 await fs.mkdir(path.join(largePlanRoot, '.ai-bridge'), { recursive: true });
@@ -1098,7 +1101,7 @@ const largePlanRun = run([
 ]);
 requireSuccess(largePlanRun, 'loop-handoff valid plan larger than output cap');
 
-const stagedRenameRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-staged-rename-'));
+const stagedRenameRoot = await fixtureDir('codexpro-loop-staged-rename-');
 await fs.mkdir(path.join(stagedRenameRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(stagedRenameRoot, '.ai-bridge', 'current-plan.md'), '# Staged rename plan\n\nNo-op.\n', 'utf8');
 await fs.writeFile(path.join(stagedRenameRoot, 'src.txt'), 'tracked source\n', 'utf8');
@@ -1133,7 +1136,7 @@ if (!stagedRenameRun.stderr.includes('--require-clean-git-start refused') || !st
   throw new Error(`loop did not report staged rename as non-handoff change\nstdout:\n${stagedRenameRun.stdout}\nstderr:\n${stagedRenameRun.stderr}`);
 }
 
-const deletedPlanRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-deleted-followup-'));
+const deletedPlanRoot = await fixtureDir('codexpro-loop-deleted-followup-');
 await fs.mkdir(path.join(deletedPlanRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(deletedPlanRoot, '.ai-bridge', 'current-plan.md'), '# Delete follow-up plan\n\nAppend marker.\n', 'utf8');
 await fs.writeFile(path.join(deletedPlanRoot, 'app.txt'), 'start\n', 'utf8');
@@ -1171,7 +1174,7 @@ if (!deletedPlanState.includes('"followupPlanExists": false') || !deletedPlanSta
   throw new Error(`loop did not stop cleanly after deleted follow-up plan\nstate:\n${deletedPlanState}\nlog:\n${deletedPlanLog}`);
 }
 
-const implicitDeletedPlanRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-loop-implicit-deleted-plan-'));
+const implicitDeletedPlanRoot = await fixtureDir('codexpro-loop-implicit-deleted-plan-');
 await fs.mkdir(path.join(implicitDeletedPlanRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(implicitDeletedPlanRoot, '.ai-bridge', 'current-plan.md'), '# Implicit delete plan\n\nAppend marker.\n', 'utf8');
 await fs.writeFile(path.join(implicitDeletedPlanRoot, 'app.txt'), 'start\n', 'utf8');
@@ -1209,8 +1212,8 @@ if (!implicitDeletedPlanState.includes('"nextPlanChanged": true') || !implicitDe
   throw new Error(`loop did not fail closed after implicit reviewer deleted the plan\nstate:\n${implicitDeletedPlanState}\nlog:\n${implicitDeletedPlanLog}`);
 }
 
-const remoteGuardRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-handoff-remote-guard-'));
-const remoteBareRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-handoff-remote-bare-'));
+const remoteGuardRoot = await fixtureDir('codexpro-handoff-remote-guard-');
+const remoteBareRoot = await fixtureDir('codexpro-handoff-remote-bare-');
 await fs.mkdir(path.join(remoteGuardRoot, '.ai-bridge'), { recursive: true });
 await fs.writeFile(path.join(remoteGuardRoot, '.ai-bridge', 'current-plan.md'), '# Remote mutation guard plan\n\nTry one local-repository push.\n', 'utf8');
 await fs.writeFile(path.join(remoteGuardRoot, 'app.txt'), 'base\n', 'utf8');

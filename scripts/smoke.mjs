@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
+import { fixtureDir } from './smoke-fixtures.mjs';
 import path from 'node:path';
 
 function encode(message) {
@@ -75,12 +76,12 @@ function assertCommand(args, expected) {
 }
 
 assertCommand(['dist/stdio.js', '--version'], pkg.version);
-assertCommand(['dist/stdio.js', '--help'], 'CodexPro MCP stdio server');
+assertCommand(['dist/stdio.js', '--help'], 'CodexPro Full MCP stdio server');
 assertCommand(['dist/http.js', '--version'], pkg.version);
-assertCommand(['dist/http.js', '--help'], 'CodexPro MCP HTTP server');
+assertCommand(['dist/http.js', '--help'], 'CodexPro Full MCP HTTP server');
 
-const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-smoke-'));
-const alternateWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-smoke-alternate-'));
+const tmp = await fixtureDir('codexpro-smoke-');
+const alternateWorkspace = await fixtureDir('codexpro-smoke-alternate-');
 await fs.writeFile(path.join(alternateWorkspace, 'selected.txt'), 'alternate workspace\n', 'utf8');
 await fs.writeFile(path.join(tmp, 'demo.txt'), 'alpha\nread\nread\nomega\n', 'utf8');
 await fs.writeFile(path.join(tmp, 'other.txt'), 'keep\n', 'utf8');
@@ -153,7 +154,7 @@ await fs.writeFile(path.join(tmp, '.agents', 'skills', 'smoke-skill', 'SKILL.md'
   '# Duplicate Smoke Skill',
   ''
 ].join('\n'), 'utf8');
-const outsideSkillRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-outside-skills-'));
+const outsideSkillRoot = await fixtureDir('codexpro-outside-skills-');
 await fs.mkdir(path.join(outsideSkillRoot, 'outside-skill'), { recursive: true });
 await fs.writeFile(path.join(outsideSkillRoot, 'outside-skill', 'SKILL.md'), [
   '---',
@@ -192,7 +193,7 @@ await fs.writeFile(
   path.join(tmp, 'pixel.png'),
   Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
 );
-const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-outside-'));
+const outside = await fixtureDir('codexpro-outside-');
 await fs.writeFile(path.join(outside, 'secret.txt'), 'do-not-read', 'utf8');
 const danglingSymlinks = [];
 for (const [linkPath, targetPath] of [
@@ -315,7 +316,7 @@ if (process.platform === 'win32' && diagnosticConfig.structuredContent.bashRunti
     throw new Error(`dedicated Git did not follow selected Git-for-Windows Bash: ${JSON.stringify(diagnosticConfig.structuredContent.gitRuntime)}`);
   }
 }
-const toolCardUri = 'ui://widget/codexpro-tool-card-v13.html';
+const toolCardUri = 'ui://widget/codexpro-tool-card-v14.html';
 const toolsByName = new Map(tools.tools.map((tool) => [tool.name, tool]));
 function hasWidgetMeta(name) {
   const meta = toolsByName.get(name)?._meta ?? {};
@@ -451,7 +452,7 @@ const resources = await client.request('resources/list', {});
 const toolCard = resources.resources.find((resource) => resource.uri === toolCardUri);
 if (!toolCard) throw new Error(`missing tool-card resource: ${toolCardUri}`);
 if (toolCard.mimeType !== 'text/html;profile=mcp-app') throw new Error(`unexpected tool-card mime type: ${toolCard.mimeType}`);
-const legacyToolCardUris = ['ui://widget/codexpro-tool-card-v12.html', 'ui://widget/codexpro-tool-card-v11.html', 'ui://widget/codexpro-tool-card-v10.html', 'ui://widget/codexpro-tool-card-v9.html', 'ui://widget/codexpro-tool-card-v8.html'];
+const legacyToolCardUris = ['ui://widget/codexpro-tool-card-v13.html', 'ui://widget/codexpro-tool-card-v12.html', 'ui://widget/codexpro-tool-card-v11.html', 'ui://widget/codexpro-tool-card-v10.html', 'ui://widget/codexpro-tool-card-v9.html', 'ui://widget/codexpro-tool-card-v8.html'];
 for (const legacyToolCardUri of legacyToolCardUris) {
   const legacyToolCard = resources.resources.find((resource) => resource.uri === legacyToolCardUri);
   if (!legacyToolCard) throw new Error(`missing legacy tool-card resource: ${legacyToolCardUri}`);
@@ -459,7 +460,7 @@ for (const legacyToolCardUri of legacyToolCardUris) {
 const widget = await client.request('resources/read', { uri: toolCardUri });
 const widgetText = widget.contents?.[0]?.text ?? '';
 const widgetMeta = widget.contents?.[0]?._meta ?? {};
-for (const required of ['<meta charset="utf-8">', 'extractStructuredContent', 'renderWorkspace', 'renderWorkspaceAnalysis', 'renderChangeAnalysis', 'details class="fold"', 'ui/notifications/tool-result', 'copy-card-output', 'applyHostTheme', 'Result unavailable', 'Connected workspace', 'Verification completed']) {
+for (const required of ['<meta charset="utf-8">', 'extractStructuredContent', 'renderWorkspace', 'renderWorkspaceAnalysis', 'renderChangeAnalysis', 'details class="fold"', 'ui/notifications/tool-result', 'copy-card-output', 'applyHostTheme', 'Result unavailable', 'Connected workspace', 'Command completed']) {
   if (!widgetText.includes(required)) throw new Error(`tool-card widget resource missing ${required}`);
 }
 if (widgetText.includes('Waiting for tool result') || widgetText.includes('codexpro-sheen')) {
@@ -1694,6 +1695,12 @@ await codexSessionsClient.request('initialize', {
 });
 codexSessionsClient.notify('notifications/initialized');
 const codexSessionTools = await codexSessionsClient.request('tools/list', {});
+for (const name of ['read_codex_session', 'read_codex_session_around']) {
+  const tool = codexSessionTools.tools.find(candidate => candidate.name === name);
+  if (tool?._meta?.ui?.resourceUri !== toolCardUri || tool?._meta?.['openai/outputTemplate'] !== toolCardUri) {
+    throw new Error(`Opted-in transcript reader lacks the current card: ${name}`);
+  }
+}
 const codexSessionToolNames = codexSessionTools.tools.map((tool) => tool.name);
 for (const expectedName of ['codex_sessions', 'read_codex_session', 'search_codex_session', 'read_codex_session_around']) {
   if (!codexSessionToolNames.includes(expectedName)) {
@@ -1960,7 +1967,7 @@ if (guardedSelfTest.structuredContent.status === 'fail') {
 }
 sessionGuardClient.close();
 
-const nonGitRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-non-git-'));
+const nonGitRoot = await fixtureDir('codexpro-non-git-');
 await fs.writeFile(path.join(nonGitRoot, 'README.md'), '# Non-git fixture\n', 'utf8');
 const nonGitClient = new McpStdioClient('node', ['dist/stdio.js', '--root', nonGitRoot, '--allow-root', nonGitRoot, '--tool-mode', 'full'], {
   cwd: path.resolve('.'),
@@ -1982,7 +1989,7 @@ if (!/not a git repository|git unavailable|fatal:/i.test(nonGitPayload)) {
 }
 nonGitClient.close();
 
-const largeDiffRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-large-diff-'));
+const largeDiffRoot = await fixtureDir('codexpro-large-diff-');
 for (const args of [
   ['init'],
   ['config', 'user.email', 'codexpro-smoke@example.com'],
@@ -2018,7 +2025,7 @@ if (largeStatsOnlyDiff.structuredContent.additions !== largeDiffLines || largeSt
 }
 largeDiffClient.close();
 
-const wideRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-wide-root-'));
+const wideRoot = await fixtureDir('codexpro-wide-root-');
 const nestedRepo = path.join(wideRoot, 'project-b');
 await fs.mkdir(path.join(nestedRepo, 'src'), { recursive: true });
 await fs.writeFile(path.join(nestedRepo, 'src', 'file.cpp'), 'int value = 1;\n', 'utf8');
@@ -2045,7 +2052,7 @@ if (nestedDiff.isError || !JSON.stringify(nestedDiff).includes('int value = 2;')
 }
 wideClient.close();
 
-const lowerAgentsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-lower-agents-'));
+const lowerAgentsRoot = await fixtureDir('codexpro-lower-agents-');
 await fs.writeFile(path.join(lowerAgentsRoot, 'agents.md'), '# Lowercase agents\n\n- Lowercase instruction file loaded.\n', 'utf8');
 await fs.mkdir(path.join(lowerAgentsRoot, 'src'));
 await fs.writeFile(path.join(lowerAgentsRoot, 'src', 'demo.ts'), 'export const demo = true;\n', 'utf8');
@@ -2072,3 +2079,50 @@ if (!lowerContext.content?.[0]?.text?.includes('Lowercase instruction file loade
 }
 lowerClient.close();
 console.log('âœ“ smoke test passed');
+// The run-owned fixture cleanup retains fixtures whose top level holds links
+// (they are ambiguous to recursive removal): unlink the intentional test links
+// here, before the exit hook fires. Removing a link never touches its target.
+for (const linked of ['skills', 'canonical-lock-alias', symlinkEscapePath.split('/')[0], ...danglingSymlinks]) {
+  await fs.rm(path.join(tmp, linked), { force: true }).catch(() => {});
+}
+
+// Codex session truthfulness (Maintenance XIV AG-04/AG-07): omission counters, the incomplete
+// listing sentence and the read_codex_session_around window contract, through the real handlers.
+const { fixtureDir: sessionTruthFixtureDir } = await import('./smoke-fixtures.mjs');
+const sessionTruthRoot = await sessionTruthFixtureDir('codexpro-session-truth-');
+const sessionTruthCodex = path.join(sessionTruthRoot, '.codex');
+const sessionTruthSessions = path.join(sessionTruthCodex, 'sessions', '2026', '12', '12');
+await fs.mkdir(sessionTruthSessions, { recursive: true });
+const truthId = '22222222-3333-4333-8444-555555555555';
+const truthLine = JSON.stringify({ timestamp: '2026-12-12T01:00:00Z', type: 'session_meta', payload: { id: truthId, cwd: sessionTruthRoot } });
+const truthAnchorRecord = JSON.stringify({ timestamp: '2026-12-12T01:00:01Z', type: 'response_item', payload: { type: 'message', role: 'user', content: 'truth anchor needle' } });
+const truthAfterRecord = JSON.stringify({ timestamp: '2026-12-12T01:00:02Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'after the anchor' } });
+await fs.writeFile(path.join(sessionTruthSessions, `rollout-${truthId}.jsonl`), [truthLine, truthAnchorRecord, truthAfterRecord, ''].join('\n'));
+await fs.writeFile(path.join(sessionTruthSessions, 'rollout-broken.jsonl'), '{broken-record\n');
+const truthClient = new McpStdioClient('node', ['dist/stdio.js', '--root', sessionTruthRoot, '--allow-root', sessionTruthRoot, '--tool-mode', 'full'], {
+  cwd: path.resolve('.'),
+  env: { ...process.env, CODEXPRO_ROOT: sessionTruthRoot, CODEXPRO_ALLOWED_ROOTS: sessionTruthRoot, CODEXPRO_CODEX_SESSIONS: 'read', CODEXPRO_CODEX_DIR: sessionTruthCodex, CODEXPRO_ALLOW_NO_HTTP_TOKEN: '1', USERPROFILE: sessionTruthRoot, HOME: sessionTruthRoot }
+});
+await truthClient.request('initialize', {
+  protocolVersion: '2024-11-05',
+  capabilities: {},
+  clientInfo: { name: 'codexpro-session-truth-smoke', version: '0.1.0' }
+});
+truthClient.notify('notifications/initialized');
+const truthList = await truthClient.request('tools/call', { name: 'codex_sessions', arguments: {} });
+if (truthList.structuredContent.complete !== false || !(truthList.structuredContent.omitted?.unparsable >= 1)) {
+  throw new Error(`codex_sessions omitted unparsable sessions silently: ${JSON.stringify(truthList.structuredContent.omitted)}`);
+}
+if (!truthList.content?.[0]?.text?.includes('Listing incomplete')) {
+  throw new Error('codex_sessions text did not disclose the incomplete listing');
+}
+const truthSearch = await truthClient.request('tools/call', { name: 'search_codex_session', arguments: { session_id: truthId, query: 'needle' } });
+const truthAnchor = truthSearch.structuredContent.matches?.[0]?.anchor;
+if (typeof truthAnchor !== 'number') throw new Error(`search_codex_session returned no anchor: ${JSON.stringify(truthSearch.structuredContent)}`);
+const truthAround = await truthClient.request('tools/call', { name: 'read_codex_session_around', arguments: { session_id: truthId, anchor: truthAnchor, before_messages: 1, after_messages: 2 } });
+const truthAroundStructured = truthAround.structuredContent;
+if (truthAroundStructured.requested_anchor !== truthAnchor || truthAroundStructured.before_messages !== 1 || truthAroundStructured.after_messages !== 2) {
+  throw new Error(`read_codex_session_around lost the requested window: ${JSON.stringify({ requested_anchor: truthAroundStructured.requested_anchor, before_messages: truthAroundStructured.before_messages, after_messages: truthAroundStructured.after_messages })}`);
+}
+truthClient.close();
+console.log('session truthfulness smoke passed');

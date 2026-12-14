@@ -56,6 +56,12 @@ try {
   const privateText = await fs.readFile(path.join(batchDir, contextPart.batch.id, 'state.json'), 'utf8');
   assert(!privateText.includes('export function alpha'), 'batch state persisted source text');
 
+  // Concurrent continuations of one batch must not lose increments.
+  const racing = await store.create({ workspace, kind: 'inspect_workspace', requestFingerprint: 'e'.repeat(64), sourceFingerprint: 'f'.repeat(64) });
+  await Promise.all(Array.from({ length: 12 }, () => store.update(racing.id, record => { record.completedUnits += 1; })));
+  assert.equal((await store.require(racing.id)).completedUnits, 12, 'concurrent batch updates lost increments');
+  assert.deepEqual(await fs.readdir(path.join(batchDir, racing.id)), ['record.json'], 'a finished batch update must leave no transaction residue');
+
   console.log('resumable batch smoke passed');
 } finally {
   await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

@@ -86,8 +86,66 @@ export function updateSettingsJson(file, update) {
   }
   function removeOwned(name,owned){assertOwned(name,owned);fs.unlinkSync(name);}
   let lockFd;
-  try{lockFd=fs.openSync(lock,'wx',0o600);}
-  catch(error){if(error?.code==='EEXIST')throw new SettingsConflictError('Settings storage is busy. Retry after the other save finishes.');throw error;}
+  {
+    // A live writer holds the transaction lock only for milliseconds, but a
+    // loaded host can stretch that hold; bounded waiting matches the
+    // documented five-second sharing-retry contract so concurrent probes get
+    // their truthful post-wait outcome. A lock left behind by a DEAD writer
+    // (crashed or killed mid-save) is recovered: the holder pid recorded in
+    // the lock is checked for liveness, and only a provably dead holder's
+    // lock is removed — never a live writer's, never an in-process nested
+    // acquisition, and only after re-verifying the exact inspected identity.
+    const recoverAbandonedLock=()=>{
+      let before;
+      try{before=fs.lstatSync(lock,{bigint:true});}catch{return;}
+      if(!before.isFile()||before.isSymbolicLink()||before.nlink!==1n||before.ino===0n||before.size>4096)return;
+      // Bounded fd-based read: the fd's own stat is verified so a swap
+      // between the lstat and the read cannot redirect or enlarge it.
+      let body='';
+      try{
+        const fd=fs.openSync(lock,'r');
+        try{
+          const opened=fs.fstatSync(fd,{bigint:true});
+          if(!opened.isFile()||opened.isSymbolicLink()||opened.ino!==before.ino||opened.size>before.size)return;
+          const buffer=Buffer.alloc(4096);
+          const read=fs.readSync(fd,buffer,0,4096,0);
+          body=buffer.toString('utf8',0,read);
+        }finally{fs.closeSync(fd);}
+      }catch{return;}
+      let pid=null;
+      try{
+        const parsed=JSON.parse(body);
+        if(Number.isInteger(parsed?.pid)&&parsed.pid>0)pid=parsed.pid;
+      }catch{}
+      if(pid===null){
+        // The holder may not have written its record yet: honor a short
+        // grace before treating a record-less lock as abandoned.
+        if(Date.now()-Number(before.birthtimeMs)<2000)return;
+      }else if(pid===process.pid){
+        // In-process nesting is a caller defect: fail fast instead of
+        // spinning out the window with a misleading "other save" message.
+        throw new SettingsConflictError('Settings save refused: the same process already holds this settings lock.');
+      }else{
+        try{process.kill(pid,0);return;}
+        catch(error){if((error??{}).code!=='ESRCH')return;} // only a provably dead holder is recoverable; anything else is treated as live
+      }
+      let after;
+      try{after=fs.lstatSync(lock,{bigint:true});}catch{return;}
+      if(after.ino!==before.ino||after.dev!==before.dev||after.birthtimeNs!==before.birthtimeNs||after.size!==before.size)return;
+      try{fs.unlinkSync(lock);}catch{}
+    };
+    const lockDeadline=performance.now()+5000;
+    for(let attempt=0;;attempt++){
+      try{lockFd=fs.openSync(lock,'wx',0o600);break;}
+      catch(error){
+        if(error?.code!=='EEXIST')throw error;
+        const remaining=lockDeadline-performance.now();
+        if(attempt>=29||remaining<=0)throw new SettingsConflictError('Settings storage is busy. Retry after the other save finishes.');
+        recoverAbandonedLock();
+        Atomics.wait(retryWait,0,0,Math.min(250,25*(attempt+1),remaining));
+      }
+    }
+  }
   let lockIdentity,temp,tempIdentity;
   try {
     lockIdentity=identity(fs.fstatSync(lockFd,{bigint:true}));

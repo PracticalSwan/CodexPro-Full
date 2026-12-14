@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fixtureDir } from './smoke-fixtures.mjs';
 import { loadConfig } from '../dist/config.js';
+import { HostExecutionBackend } from '../dist/execution/hostBackend.js';
 import { buildDockerRunArgs, containerWorkdir, probeDockerBackend } from '../dist/execution/dockerBackend.js';
 import { resolveExecutionBackend } from '../dist/execution/index.js';
 import { toolNamesForMode } from '../dist/server.js';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-execution-backend-'));
+const root = await fixtureDir('codexpro-execution-backend-');
 const keys = ['CODEXPRO_ROOT','CODEXPRO_ALLOWED_ROOTS','CODEXPRO_EXECUTION_BACKEND','CODEXPRO_DOCKER_IMAGE','CODEXPRO_ALLOW_NO_HTTP_TOKEN'];
 const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 try {
@@ -60,8 +62,57 @@ try {
   assert.equal(args.at(-3), 'local/test:latest');
   assert.equal(args.at(-2), '-lc');
   assert.equal(args.at(-1), 'printf hello');
+
+  // Workspace process stop must revalidate the recorded OS start identity
+  // before signaling: a stale handle PID must never signal whoever owns it now.
+  const hostBackend = new HostExecutionBackend();
+  const workspace = { id: 'ws_execution_backend', root, openedAt: new Date().toISOString() };
+  const hostStart = (script) => hostBackend.start({
+    config: { ...host, executionBackend: 'host' }, workspace, command: script,
+    cwdAbs: root, cwdRel: '.', hostExecutable: process.execPath, hostArgs: ['-e', script],
+    hostEnv: { ...process.env }
+  });
+  const victimScript = 'setInterval(()=>{},250);';
+  const victim = spawn(process.execPath, ['-e', victimScript], { cwd: root, stdio: 'ignore', windowsHide: true });
+  const fixtureChildren = [victim];
+  try {
+    const settleHandle = hostStart(victimScript);
+    fixtureChildren.push(settleHandle.child);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert(settleHandle.child.exitCode === null && settleHandle.child.signalCode === null, 'host fixture child exited early');
+    await hostBackend.stop(settleHandle, 'SIGTERM');
+    const stopDeadline = Date.now() + 8000;
+    while (settleHandle.child.exitCode === null && settleHandle.child.signalCode === null && Date.now() < stopDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert(settleHandle.child.exitCode !== null || settleHandle.child.signalCode !== null, 'verified stop must still terminate its recorded child');
+    assert.equal(settleHandle.cleanupError, undefined, 'verified stop must not report an identity refusal');
+
+    const staleHandle = hostStart('setTimeout(()=>{},150);');
+    const staleExitDeadline = Date.now() + 8000;
+    while (staleHandle.child.exitCode === null && staleHandle.child.signalCode === null && Date.now() < staleExitDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert(staleHandle.child.exitCode !== null || staleHandle.child.signalCode !== null, 'stale fixture child did not exit');
+    // Simulate a stale handle: the recorded spawn identity belongs to a process
+    // that no longer holds this PID.
+    staleHandle.child.pid = victim.pid;
+    hostBackend.stop(staleHandle, 'SIGTERM');
+    assert.match(String(staleHandle.cleanupError), /refused/i, 'a stale handle identity must be refused before signaling');
+    let victimAlive = true;
+    try { process.kill(victim.pid, 0); } catch (error) { victimAlive = error.code === 'EPERM'; }
+    assert(victimAlive, 'a refused stop must not signal the unrelated process now holding the PID');
+  } finally {
+    for (const child of fixtureChildren) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+    await Promise.all(fixtureChildren.map((child) => new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve();
+      else child.once('close', () => resolve());
+    })));
+  }
 } finally {
   for (const key of keys) saved[key] === undefined ? delete process.env[key] : process.env[key] = saved[key];
-  await fs.rm(root, { recursive: true, force: true });
+  await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
 }
 console.log('execution backend smoke passed');

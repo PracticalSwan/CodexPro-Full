@@ -4,9 +4,9 @@
 
 ## Installation and updates
 
-### Can my ChatGPT account use CodexPro?
+### Can my ChatGPT account use CodexPro Full?
 
-You need custom MCP access in your account and workspace. Check [OpenAI's connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt). CodexPro does not unlock models or bypass limits.
+You need custom MCP access in your account and workspace. Check [OpenAI's connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt). CodexPro Full does not unlock models or bypass limits.
 
 ### Which Node.js versions are supported, and how do I upgrade an old installation?
 
@@ -36,11 +36,11 @@ Reopen the intended workspace if its ID is stale. Check `server_config`, `tool_s
 
 ### What is the difference between access profiles and Bash or tool modes?
 
-In v0.37.0, `--access-profile` selects native access scope at manual launch. Full expands ordinary file access inside exact authorized workspace roots; Unrestricted also supports explicit host-directory scopes and descendant workspace selection. Both retain guarded Bash, workspace policy, protected paths and resource ceilings. Bash and tool modes remain independent; neither grants additional authority. See [access modes](FEATURES.md#access-modes) for version-specific options and boundaries.
+The `--access-profile` option selects native access at manual launch. Safe restricts configured roots; Full expands ordinary native file access within exact authorized project roots. In the v0.37.2 corrective candidate, newly reviewed Unrestricted governs explicit absolute paths through their authorized scope root, so ordinary host operations need no directory registration and no workspace switch; a directory with its own workspace policy must be opened so that policy applies. Existing scoped preferences remain narrow until reviewed again. Numeric workspace ceilings apply in every profile; repository tool rules, mode restrictions and blocked globs are enforced in Safe and Full and are not applied under Unrestricted, where operator gates, protected paths and protected-operation checks remain. Denials name their origin. See [access modes](FEATURES.md#access-modes).
 
 ### Can I remember Full or Unrestricted for a workspace?
 
-v0.37.0 launch flags are one-off. v0.37.1 adds local `settings set --access-profile full` or `settings set --access-profile unrestricted` with explicit review of any additional scopes. Once saved, plain `codexpro start` restores the preference. A start flag overrides it once. Press `o` in the running launcher to open Status and Settings; ordinary preferences can be saved directly, and the access-profile section offers **Manage projects and access**, with independent cross-drive folder browsing, running-versus-saved root lists, an explicit import of launch-only roots, add/remove controls, and a local reviewed save. Saved project paths are restored on plain starts in the same primary workspace; the separate Unrestricted host-scope list applies only to that profile. The local editor also supports Bash runtime, Bash/Git executable paths and global automatic-update/default local-service-probe preferences. The guided local `settings access` menu remains available. The shared HTTP interface cannot itself grant expanded access. See [workspace and profile setup](docs/usage-workflows.md) for details; use a qualified build supporting this behavior; v0.37.1 has been withdrawn, and v0.37.2 remains a corrective candidate until published.
+Use local `settings set --access-profile full` or `settings set --access-profile unrestricted` and review the selection. Plain `codexpro start` restores the saved preference; a start flag overrides it once. Press `o`, then **Settings → Manage projects and access**, to browse, add, remove, import and review independent project roots. Unrestricted requires no separate host-scope list and preserves the ordinary projects for Safe and Full. Legacy scoped Unrestricted preferences remain narrow until locally reviewed. The local editor also supports Bash/Git runtime and global preferences. Shared HTTP Settings cannot itself grant expanded access. See [workspace and profile setup](docs/usage-workflows.md); v0.37.1 was withdrawn and v0.37.2 remains an unreleased corrective candidate.
 
 ### What happens when a tunnel disconnects?
 
@@ -100,4 +100,4 @@ Normally under `~/.codexpro`, with profiles in `profiles/` and runtime records i
 
 ### Is this safe for production?
 
-CodexPro is intended for trusted local development, not OS isolation or shared production authorization. Read [Security](SECURITY.md) before granting Full Bash or using public HTTP.
+CodexPro Full is intended for trusted local development, not OS isolation or shared production authorization. Read [Security](SECURITY.md) before granting Full Bash or using public HTTP.

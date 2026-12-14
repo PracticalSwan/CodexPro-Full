@@ -3,7 +3,7 @@ import fs from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import path from "node:path";
 import { hasExpandedNativeAccess, type CodexProConfig } from "./config.js";
-import { CodexProError, type PathGuard, type Workspace } from "./guard.js";
+import { CodexProError, restricted, type PathGuard, type Workspace } from "./guard.js";
 import {
   assertBashCommandAllowed,
   assertBashSession,
@@ -39,6 +39,8 @@ export interface WorkspaceProcessRecord {
   cleanupError?: string;
   commandTransport?: BashInvocation["transport"];
   safetyAdvisories?: SafetyAdvisory[];
+  interactive?: boolean;
+  inputBytesWritten?: number;
 }export interface ProcessOutputPage {
   processId: string;
   cursor: number;
@@ -54,6 +56,14 @@ export interface StartWorkspaceProcessRequest {
   command: string;
   cwd?: string;
   sessionId?: string;
+  /** Keep stdin open and accept bounded input through sendInput. */
+  interactive?: boolean;
+  /**
+   * An operator approval (bound to this exact command, workspace and policy)
+   * already consumed by the caller replaces the classification verdict gate;
+   * the advisories still surface on the record.
+   */
+  approvedCommand?: { advisories: SafetyAdvisory[] };
 }
 
 interface OutputChunk {
@@ -117,17 +127,24 @@ export class WorkspaceProcessManager {
     if (this.closing) throw new CodexProError("Workspace process manager is closing.");
     const command = String(request.command ?? "");
     if (!command.trim()) throw new CodexProError("command is required.");
+    const interactive = request.interactive === true;
     assertBashSession(config, request.sessionId);
-    const safetyAdvisories = assertBashCommandAllowed(config, command);
-
+    // Resolve the working directory before classification so canonical target
+    // analysis sees the invocation cwd on the verdict path.
     const cwdResolved = guard.resolve(this.options.workspace, request.cwd ?? ".");
     const cwdIdentity = fs.statSync(cwdResolved.absPath, { bigint: true });
     const cwdCanonical = fs.realpathSync(cwdResolved.absPath);
     if (!fs.statSync(cwdResolved.absPath).isDirectory()) throw new CodexProError(`Process cwd is not a directory: ${cwdResolved.relPath}`);
+    // An operator approval consumed by the caller (bound to this exact command,
+    // workspace and policy) replaces the verdict gate: advisories still surface.
+    const safetyAdvisories = request.approvedCommand
+      ? request.approvedCommand.advisories
+      : assertBashCommandAllowed(config, command, { workspacePath: cwdResolved.absPath });
     const active = [...this.entries.values()].filter((entry) => entry.record.state === "running" || entry.record.state === "stopping").length;
     if (active >= Math.min(this.maxProcesses, config.maxWorkspaceProcesses)) throw new CodexProError(`Workspace process limit reached (${this.maxProcesses}).`);
 
     const backend = resolveExecutionBackend(config);
+    if (interactive && backend.kind !== "host") throw new CodexProError("Interactive processes require the host execution backend.");
     let hostExecutable: string | undefined;
     let invocation: BashInvocation | undefined;
     if (backend.kind === "host") {
@@ -151,6 +168,7 @@ export class WorkspaceProcessManager {
         command,
         cwdAbs: cwdCanonical,
         cwdRel: relativeCwd(this.options.workspace, cwdResolved.absPath),
+        ...(interactive ? { hostStdin: true } : {}),
         ...(backend.kind === "host" ? { hostExecutable, hostArgs: invocation!.args, hostInput: invocation!.input, hostEnv: makeRestrictedBashEnv(config) } : {})
       });
     } catch (error) {
@@ -175,6 +193,7 @@ export class WorkspaceProcessManager {
         observedOutputBytes: 0,
         retainedOutputBytes: 0,
         droppedOutputBytes: 0,
+        ...(interactive ? { interactive: true, inputBytesWritten: 0 } : {}),
         ...(invocation ? { commandTransport: invocation.transport } : {}),
         ...(hasExpandedNativeAccess(config.accessProfile) && config.bashMode === "full" ? { safetyAdvisories } : {})
       },
@@ -239,6 +258,35 @@ export class WorkspaceProcessManager {
     return this.terminate(id, "stopped");
   }
 
+  // Deliver bounded input to one owned interactive process. The entry lookup is
+  // the authority check: only process ids issued by this manager are addressable,
+  // and input is refused for anything that is not currently running.
+  async sendInput(id: string, data: string, config = this.options.config): Promise<{ processId: string; bytesWritten: number; inputBytesWritten: number }> {
+    const entry = this.requireEntry(id);
+    if (!entry.record.interactive) throw restricted(`Process ${id} was not started as interactive; input is refused.`, "invalid_request");
+    if (entry.record.state !== "running") throw restricted(`Process ${id} is ${entry.record.state}; input is refused.`, "invalid_request");
+    const stdin = entry.child.stdin;
+    if (!stdin || !stdin.writable) throw restricted(`Process ${id} has no writable stdin.`, "invalid_request");
+    const payload = Buffer.from(String(data ?? ""), "utf8");
+    if (payload.length === 0) throw restricted("input must not be empty.", "invalid_request");
+    const cap = Math.max(1, config.maxProcessReadBytes);
+    if (payload.length > cap) throw restricted(`Input is too large (${payload.length} bytes). Limit: ${cap} bytes per write.`, "invalid_request");
+    await new Promise<void>((resolve, reject) => {
+      const onDrain = () => { cleanup(); resolve(); };
+      const onError = (error: Error) => { cleanup(); reject(error); };
+      const cleanup = () => {
+        stdin.off("drain", onDrain);
+        stdin.off("error", onError);
+      };
+      stdin.once("error", onError);
+      stdin.once("drain", onDrain);
+      const flowable = stdin.write(payload);
+      if (flowable) { cleanup(); resolve(); }
+    });
+    entry.record.inputBytesWritten = (entry.record.inputBytesWritten ?? 0) + payload.length;
+    return { processId: id, bytesWritten: payload.length, inputBytesWritten: entry.record.inputBytesWritten };
+  }
+
   async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
@@ -285,6 +333,29 @@ export class WorkspaceProcessManager {
     void this.options.operationManager.fail(entry.record.operationId, error).catch(() => {});
   }
 
+  // An exited process no longer streams, so its retained output collapses to one
+  // live read window. The newest tail is kept (dropped bytes are reported through
+  // droppedBefore) and the exit record stays intact for status and receipts.
+  private trimExitedOutput(entry: ProcessEntry): void {
+    const cap = Math.max(1, this.options.config.maxProcessReadBytes);
+    let excess = entry.retainedBytes - cap;
+    while (excess > 0 && entry.chunks.length) {
+      const first = entry.chunks[0];
+      if (first.data.byteLength <= excess) {
+        entry.chunks.shift();
+        entry.retainedBytes -= first.data.byteLength;
+        entry.droppedBefore = first.end;
+        excess -= first.data.byteLength;
+      } else {
+        first.data = first.data.subarray(excess);
+        first.start += excess;
+        entry.retainedBytes -= excess;
+        entry.droppedBefore = first.start;
+        excess = 0;
+      }
+    }
+  }
+
   private handleClose(entry: ProcessEntry, exitCode: number | null, signal: NodeJS.Signals | null): void {
     if (entry.record.state === "failed") return;
     entry.record.state = "exited";
@@ -292,6 +363,7 @@ export class WorkspaceProcessManager {
     entry.record.exitCode = exitCode;
     entry.record.signal = signal;
     entry.record.terminationReason = entry.requestedTermination ?? (signal ? "signal" : "exit");
+    this.trimExitedOutput(entry);
     if (entry.backendHandle.cleanupError) entry.record.cleanupError = entry.backendHandle.cleanupError;
     entry.resolveClosed();
     const durationMs = Math.max(0, Date.now() - Date.parse(entry.record.startedAt));

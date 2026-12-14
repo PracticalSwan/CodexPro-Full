@@ -16,3 +16,7 @@ CODEXPRO_MCP_REPORT.md
 *.log
 SOCIAL_POSTS.md
 LAUNCH_COPY.md
+
+# Exclude local tool-generated state; not shipped product components.
+.mimosa/
+.video_agent/

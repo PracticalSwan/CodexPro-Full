@@ -8,21 +8,26 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { mcpRuntimeCapabilities, registerToolCompat } from "./mcpCompat.js";
 import { executionBackendStatus } from "./execution/index.js";
 import { projectTrustStatus } from "./projectTrust.js";
+import { readWorkspaceProfile } from "./profileStore.js";
 import { CheckpointStore } from "./checkpoints/store.js";
 import { createMutationCheckpoint, finalizeMutationCheckpoint, restoreCheckpoint } from "./checkpoints/ops.js";
 import { runHooks } from "./hooks/runner.js";
 import { z } from "zod";
+import { expandHome, hasExpandedNativeAccess } from "./config.js";
 import type { BashTranscriptMode, CodexProConfig } from "./config.js";
 import { CODEXPRO_PACKAGE_NAME, CODEXPRO_VERSION } from "./packageIdentity.js";
 import { buildIdentity } from "./buildIdentity.js";
 import { classifyExecutionHint, executionHintPublic } from "./executionGuidance.js";
-import { WorkspaceManager, PathGuard, CodexProError, type Workspace, type WorkspaceRegistry } from "./guard.js";
+import { WorkspaceManager, PathGuard, CodexProError, captureWorkspaceRootIdentity, captureDirectoryIdentity, captureFileObjectIdentity, displayPath, isHostScopedWorkspace, restrictionOrigin, workspaceRootIdentityMatch, type Workspace, type WorkspaceRegistry } from "./guard.js";
 import { repoTree, readTextFile, writeTextFile, editTextFile, ensureAiBridge, withFileWriteLocks } from "./fsOps.js";
 import { viewWorkspaceImage } from "./imageOps.js";
 import { importAttachmentFile } from "./importOps.js";
 import { searchWorkspace, searchBackendInfo } from "./searchOps.js";
 import { probeBashToolchain, resolveBashRuntime, runBash, assertBashSession, MAX_BASH_COMMAND_UTF16 } from "./bashOps.js";
-import { gitDiff, gitDiffStats as readGitDiffStats, gitDiffStatus, gitLog, gitRuntimeInfo, gitStatus, gitHistory, gitShow, gitBlame } from "./gitOps.js";
+import type { SafetyAdvisory } from "./fullAccessSafety.js";
+import { classifyBashCommandForCaller, bashVerdictPathActive, CommandApprovalRequiredError, type CommandClassification } from "./commandClassification.js";
+import { createHookCommandApproval, findApprovedUnconsumedByBinding, consumeApproval, voidApproval, startApprovalConfirmationServer, type CommandApprovalArguments, type CommandApprovalTarget } from "./approvalOps.js";
+import { gitDiff, gitDiffStats as readGitDiffStats, gitDiffStatus, gitLog, gitRuntimeInfo, gitStatus, gitHistory, gitShow, gitBlame, runGitProcess, resolveGitExecutable } from "./gitOps.js";
 import { readAiBridgeContext, readCodexContext, workspaceSummary } from "./workspaceOps.js";
 import { buildProContext, exportProContext } from "./proContext.js";
 import { codexproInventory, loadSkill } from "./capabilitiesOps.js";
@@ -30,7 +35,9 @@ import { listCodexSessions, readCodexSession, searchCodexSession, readCodexSessi
 import { TOOL_CARD_LEGACY_URIS, TOOL_CARD_MIME_TYPE, TOOL_CARD_URI, toolCardWidgetHtml } from "./toolCardWidget.js";
 import { introducedSecretFindings, redactSensitiveText, redactStructured } from "./redact.js";
 import { inspectWorkspace, inspectWorkspaceResumable, invalidateWorkspaceAnalysis, reviewWorkspaceChanges } from "./analysis/index.js";
-import { WorkspacePolicyRegistry, toolRulesForPolicy } from "./policyOps.js";
+import { WorkspacePolicyRegistry, toolRulesForPolicy, repositoryAccessRulesApply } from "./policyOps.js";
+import { createDirectory, inspectEntry, moveEntry } from "./entryOps.js";
+import { listHostProcesses } from "./hostProcesses.js";
 import { evaluatePolicyRules, policyResourcesForTool } from "./policyRules.js";
 import { OperationStore } from "./operations/store.js";
 import { OperationManager } from "./operations/manager.js";
@@ -102,7 +109,8 @@ const readManyOutput = z.object({
     z.object({ ok: z.literal(true), path: z.string(), text: z.string(), startLine: evidenceCount, endLine: evidenceCount, totalLines: evidenceCount, bytes: evidenceCount, sha256: z.string(), truncated: z.boolean(), requestedRangeComplete: z.boolean() }).strict(),
     z.object({ ok: z.literal(false), path: z.string(), error: z.string() }).strict()
   ])),
-  totalBytes: evidenceCount, truncated: z.boolean(), complete: z.boolean()
+  totalBytes: evidenceCount, truncated: z.boolean(), complete: z.boolean(),
+  notices: z.array(z.string()).optional()
 }).strict();
 const searchManyOutput = z.object({
   ...evidenceTags,
@@ -110,7 +118,8 @@ const searchManyOutput = z.object({
     z.object({ ok: z.literal(true), query: z.string(), text: z.string().optional(), matches: z.array(z.object({path: z.string(), line: evidenceCount, text: z.string()}).strict()), truncated: z.boolean(), used: z.enum(["ripgrep", "node"]) }).strict(),
     z.object({ ok: z.literal(false), query: z.string(), error: z.string() }).strict()
   ])),
-  totalBytes: evidenceCount, totalResults: evidenceCount, truncated: z.boolean(), complete: z.boolean()
+  totalBytes: evidenceCount, totalResults: evidenceCount, truncated: z.boolean(), complete: z.boolean(),
+  notices: z.array(z.string()).optional()
 }).strict();
 const contextOutput = {
   ...evidenceTags, targetPath: z.string(), strategy: z.enum(["task", "symbol", "change"]),
@@ -119,7 +128,8 @@ const contextOutput = {
   text: z.string().optional(), bytes: evidenceCount, truncated: z.boolean(), omittedCandidates: evidenceCount,
   effectiveMaxBytes: evidenceCount, deliveredTextBytes: evidenceCount, instructionsComplete: z.boolean(),
   requiredInstructionSources: z.array(z.string()), partialSections: z.array(z.string()), estimatedTokens: evidenceCount, targetTokens: z.number().int().nonnegative().optional(),
-  cache: z.object({ hit: z.boolean(), key: z.string(), fingerprint: z.string() }).strict(), warnings: z.array(z.string()).optional()
+  cache: z.object({ hit: z.boolean(), key: z.string(), fingerprint: z.string() }).strict(), warnings: z.array(z.string()).optional(),
+  notices: z.array(z.string()).optional()
 };
 const gatherContextOutput = z.object({
   ...contextOutput, complete: z.boolean(), continuation_token: z.string().nullable(),
@@ -127,9 +137,25 @@ const gatherContextOutput = z.object({
 }).strict();
 const subtaskContextOutput = z.object({ ...contextOutput, bundleType: z.literal("subtask_context") }).strict();
 
+// Incompleteness notices shared by both result formats; coverage only in legacy
+// form because the compact summary states coverage on its own line.
+function contextNotices(result: Record<string, any>, coverage: boolean): string[] {
+  return [
+    ...(coverage && (result.truncated || result.complete === false) ? ["Coverage: partial"] : []),
+    ...(result.instructionsComplete === false ? ["Instructions incomplete: call instructions_for_path before editing. Required: " + (result.requiredInstructionSources ?? []).join(", ")] : []),
+    ...(result.partialSections?.length ? ["Partial sections: " + result.partialSections.length + "; use focused read for omitted evidence."] : []),
+    ...(result.items?.some((item: any) => !item.ok) ? ["Failed items: " + result.items.filter((item: any) => !item.ok).length + "; inspect per-item errors."] : []),
+    ...(result.continuation_token ? ["Continuation available; reconcile source before resuming."] : [])
+  ];
+}
+
 // Opt-in compact evidence. Legacy clients retain complete text and structured bodies.
 function contextToolResult(title: string, result: Record<string, any>, format: "legacy" | "compact" | undefined, legacyText: string): any {
-  if (format !== "compact") return textResult(legacyText, result);
+  const notices = contextNotices(result, format !== "compact");
+  if (format !== "compact") {
+    if (!notices.length) return textResult(legacyText, result);
+    return textResult(legacyText + String.fromCharCode(10, 10) + "Notices: " + notices.join(" "), { ...result, notices });
+  }
   const { text: _duplicatedText, ...canonical } = result;
   if (Array.isArray(canonical.items) && title === "Search Many") {
     canonical.items = canonical.items.map((item: Record<string, unknown>) => {
@@ -141,10 +167,7 @@ function contextToolResult(title: string, result: Record<string, any>, format: "
     "# " + title,
     "Canonical evidence is in structuredContent; use legacy format if your client does not expose it.",
     "Coverage: " + (result.truncated || result.complete === false ? "partial" : "complete for requested scope"),
-    ...(result.instructionsComplete === false ? ["Instructions incomplete: call instructions_for_path before editing. Required: " + (result.requiredInstructionSources ?? []).join(", ")] : []),
-    ...(result.partialSections?.length ? ["Partial sections: " + result.partialSections.length + "; use focused read for omitted evidence."] : []),
-    ...(result.items?.some((item: any) => !item.ok) ? ["Failed items: " + result.items.filter((item: any) => !item.ok).length + "; inspect per-item errors."] : []),
-    ...(result.continuation_token ? ["Continuation available; reconcile source before resuming."] : [])
+    ...notices
   ].join(String.fromCharCode(10));
   return textResult(summary, { ...canonical, result_format: "compact" });
 }
@@ -187,7 +210,10 @@ function errorResult(error: unknown): any {
   return {
     isError: true,
     content: [{ type: "text", text: errorText(error) }],
-    structuredContent: { error: errorText(error) }
+    structuredContent: {
+      error: errorText(error),
+      ...(restrictionOrigin(error) ? { restriction_origin: restrictionOrigin(error) } : {})
+    }
   };
 }
 
@@ -255,7 +281,9 @@ const TOOL_CARD_RENDER_TOOL_NAMES = new Set<string>([
   "operation_status",
   "preflight_changes",
   "challenge_tests",
-  "simulate_contract"
+  "simulate_contract",
+  "read_codex_session",
+  "read_codex_session_around"
 ]);
 
 const OPTIONAL_TOOL_CARD_META = [
@@ -300,7 +328,7 @@ function registerToolCardResource(server: McpServer, config: CodexProConfig): vo
   if (config.connectionTest) return;
   const s = server as any;
   if (typeof s.registerResource !== "function") {
-    throw new Error("Unsupported MCP SDK: CodexPro widgets require registerResource.");
+    throw new Error("Unsupported MCP SDK: CodexPro Full widgets require registerResource.");
   }
 
   const registerUri = (uri: string, name: string): void => {
@@ -308,8 +336,8 @@ function registerToolCardResource(server: McpServer, config: CodexProConfig): vo
       name,
       uri,
       {
-        title: "CodexPro Tool Card",
-        description: "Compact visual renderer for CodexPro workspace orientation, source changes, and handoffs.",
+        title: "CodexPro Full Tool Card",
+        description: "Compact visual renderer for CodexPro Full workspace orientation, source changes, and handoffs.",
         mimeType: TOOL_CARD_MIME_TYPE
       },
       async () => ({
@@ -328,7 +356,7 @@ function registerToolCardResource(server: McpServer, config: CodexProConfig): vo
                   resourceDomains: []
                 }
               },
-              "openai/widgetDescription": "Renders CodexPro workspace orientation, diagnostics, changes, verification and handoff plans as compact developer cards with bounded previews. Routine Bash calls return ordinary MCP transcripts.",
+              "openai/widgetDescription": "Renders CodexPro Full workspace orientation, diagnostics, changes, verification, handoff plans and explicitly enabled session transcript pages. Routine Bash calls return ordinary MCP transcripts.",
               "openai/widgetPrefersBorder": true,
               "openai/widgetDomain": config.widgetDomain,
               "openai/widgetCSP": {
@@ -366,8 +394,10 @@ const SUPERTOOL_ACTION_ALIASES: Record<string, string> = {
 };
 
 const registeredToolHandlersByServer = new WeakMap<object, Map<string, CodexToolHandler>>();
-const workspaceToolPolicyByServer = new WeakMap<object, (name: string, args: any) => void>();
+const workspaceToolPolicyByServer = new WeakMap<object, (name: string, args: any, bindWorkspace: boolean) => void | ((result: any) => any)>();
 const telemetryByServer = new WeakMap<object, TelemetryRegistry>();
+const activeToolByServer = new WeakMap<object, () => () => void>();
+const resultBudgetByServer = new WeakMap<object, number>();
 const resilienceStateByServer = new WeakMap<object, Map<string, string>>();
 interface ToolLifecycle {
   before(name: string, args: Record<string, any>): Promise<void>;
@@ -434,6 +464,27 @@ function recordResilienceTelemetry(server: McpServer, name: string, args: any, r
   }
 }
 
+// Keep the native MCP result intact when it fits. A local serialization limit
+// is not proof of delivery, and a rejected response is not a failed mutation.
+function boundSerializedResult(result: any, name: string, options: Record<string, unknown>, limit: number, bytes: number): any {
+  if (bytes <= limit) return result;
+  const data = result?.structuredContent ?? {};
+  const handles: Record<string, unknown> = {};
+  for (const key of ["workspace_id", "operation_id", "checkpoint_id", "job_id", "process_id", "reverted_operation_id"]) {
+    if (typeof data[key] === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(data[key])) handles[key] = data[key];
+  }
+  for (const key of ["operation", "job", "process", "change_set", "goal", "snapshot"]) {
+    const entry = data[key];
+    if (entry && typeof entry.id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(entry.id)) {
+      handles[key] = { id: entry.id, ...(typeof entry.state === "string" && /^[a-z_-]{1,40}$/.test(entry.state) ? { state: entry.state } : {}) };
+    }
+  }
+  const readOnly = (options.annotations as {readOnlyHint?: boolean} | undefined)?.readOnlyHint === true;
+  const guidance = readOnly ? "Request a smaller range or compact evidence." : "The tool handler returned locally. Do not repeat the mutation solely because its response was oversized; reconcile the recovery handles and target state.";
+  const message = `Serialized tool result exceeded the local transport budget (${bytes} > ${limit} bytes). Full evidence omitted. ${guidance}`;
+  return tagToolResult({ ...textResult(message, { error: message, response_budget_exceeded: true, serialized_result_bytes: bytes, serialized_result_limit: limit, local_handler_outcome: result?.isError ? "error_returned" : "returned", ...handles }), isError: true }, name, options);
+}
+
 function registerWrappedToolCompat(
   config: CodexProConfig,
   server: McpServer,
@@ -443,18 +494,22 @@ function registerWrappedToolCompat(
 ): void {
   const wrapped = async (args: any) => {
     const started = Date.now();
+    const releaseTool = activeToolByServer.get(server as object)?.();
     const telemetry = telemetryByServer.get(server as object);
     telemetry?.record({ stage: "request_arrival", status: "ok", tool: name, backend: "mcp_tool" });
     telemetry?.record({ stage: "dispatch", status: "ok", tool: name, backend: "mcp_tool" });
     try {
-      const result = tagToolResult(await handler(args ?? {}), name, options);
+      const original = tagToolResult(await handler(args ?? {}), name, options);
+      const originalBytes = Buffer.byteLength(JSON.stringify(original ?? {}), "utf8");
+      const budget = resultBudgetByServer.get(server as object);
+      const result = budget ? boundSerializedResult(original, name, options, budget, originalBytes) : original;
       const status = result?.isError ? "error" : "ok";
       telemetry?.record({
         stage: "completion",
         status,
         tool: name,
         durationMs: Date.now() - started,
-        resultBytes: Buffer.byteLength(JSON.stringify(result ?? {}), "utf8")
+        resultBytes: result === original ? originalBytes : Buffer.byteLength(JSON.stringify(result ?? {}), "utf8")
       });
       logToolCall(name, status, started);
       return result;
@@ -469,6 +524,8 @@ function registerWrappedToolCompat(
       const result = tagToolResult(errorResult(error), name, options);
       logToolCall(name, "error", started);
       return result;
+    } finally {
+      releaseTool?.();
     }
   };
   registerToolCompat(server, name, options, wrapped);
@@ -510,6 +567,7 @@ const STANDARD_TOOL_NAMES = [
   "workspace_process_status",
   "read_workspace_process_output",
   "stop_workspace_process",
+  "send_process_input",
   "start_checks",
   "start_verification",
   "job_status",
@@ -603,6 +661,7 @@ const FULL_TOOL_NAMES = [
   "workspace_process_status",
   "read_workspace_process_output",
   "stop_workspace_process",
+  "send_process_input",
   "job_status",
   "list_jobs",
   "read_job_output",
@@ -618,6 +677,10 @@ const FULL_TOOL_NAMES = [
   "cancel_goal",
   "review_goal",
   "project_goal",
+  "file_info",
+  "create_directory",
+  "move_path",
+  "list_host_processes",
   "codegraph_sync",
   "git_history",
   "git_show",
@@ -661,6 +724,7 @@ const CONNECTION_TEST_HIDDEN_TOOLS = new Set<string>([
   "workspace_process_status",
   "read_workspace_process_output",
   "stop_workspace_process",
+  "send_process_input",
   "cancel_job",
   "resume_job",
   "codegraph_sync",
@@ -683,6 +747,7 @@ const BASH_DEPENDENT_TOOL_NAMES = new Set<string>([
   "workspace_process_status",
   "read_workspace_process_output",
   "stop_workspace_process",
+  "send_process_input",
   "resume_job"
 ]);
 
@@ -717,18 +782,19 @@ export function toolNamesForMode(config: CodexProConfig): string[] {
     for (const name of HOST_ONLY_EXECUTION_TOOLS) { const index = names.indexOf(name); if (index !== -1) names.splice(index, 1); }
   }
   if (config.writeMode !== "workspace") {
-    for (const writeTool of ["write", "edit", "prepare_change_set", "apply_change_set", "revert_operation", "restore_checkpoint", "apply_patch", "import_file", "extract_archive", "git_stage", "git_commit", "git_push"]) {
+    for (const writeTool of ["write", "edit", "prepare_change_set", "apply_change_set", "revert_operation", "restore_checkpoint", "apply_patch", "import_file", "extract_archive", "git_stage", "git_commit", "git_push", "create_directory", "move_path"]) {
       const toolIndex = names.indexOf(writeTool);
       if (toolIndex !== -1) names.splice(toolIndex, 1);
     }
   }
   if (!config.allowGitPush) { const pushIndex = names.indexOf("git_push"); if (pushIndex !== -1) names.splice(pushIndex, 1); }
+  if (config.accessProfile !== "unrestricted") { const hostIndex = names.indexOf("list_host_processes"); if (hostIndex !== -1) names.splice(hostIndex, 1); }
   if (!config.codeGraphEnabled || config.writeMode !== "workspace") { const syncIndex = names.indexOf("codegraph_sync"); if (syncIndex !== -1) names.splice(syncIndex, 1); }
   if (!config.artifactExportEnabled) { const exportIndex = names.indexOf("export_file"); if (exportIndex !== -1) names.splice(exportIndex, 1); }
   if (!config.localServiceProbeEnabled) { const probeIndex = names.indexOf("probe_local_service"); if (probeIndex !== -1) names.splice(probeIndex, 1); }
   if (!testingLabAvailable(config)) { const index = names.indexOf("challenge_tests"); if (index !== -1) names.splice(index, 1); }
   if (!scratchAvailable(config)) { const index = names.indexOf("scratch_artifact"); if (index !== -1) names.splice(index, 1); }
-  const goalsAvailable = config.goalsEnabled && config.writeMode === "workspace" && config.bashMode !== "off" && !config.connectionTest && goalPlatformStatus(config.goalDir).available;
+  const goalsAvailable = config.goalsEnabled && config.writeMode === "workspace" && config.bashMode !== "off" && !config.connectionTest && goalPlatformStatus(config.goalDir,config).available;
   if (!goalsAvailable) {
     for (const goalTool of GOAL_TOOL_NAMES) { const goalIndex = names.indexOf(goalTool); if (goalIndex !== -1) names.splice(goalIndex, 1); }
   }
@@ -779,14 +845,16 @@ function shouldRegisterTool(config: CodexProConfig, name: string): boolean {
   if (config.connectionTest && CONNECTION_TEST_HIDDEN_TOOLS.has(name)) return false;
   if (BASH_DEPENDENT_TOOL_NAMES.has(name) && config.bashMode === "off") return false;
   if (HOST_ONLY_EXECUTION_TOOLS.has(name) && config.executionBackend !== "host") return false;
-  if (["write", "edit", "prepare_change_set", "apply_change_set", "revert_operation", "restore_checkpoint", "apply_patch", "import_file", "extract_archive", "git_stage", "git_commit", "git_push"].includes(name) && config.writeMode !== "workspace") return false;
+  if (["write", "edit", "prepare_change_set", "apply_change_set", "revert_operation", "restore_checkpoint", "apply_patch", "import_file", "extract_archive", "git_stage", "git_commit", "git_push", "create_directory", "move_path"].includes(name) && config.writeMode !== "workspace") return false;
   if (name === "git_push" && !config.allowGitPush) return false;
+  // Host process inspection belongs to the Unrestricted host-maintenance profile alone.
+  if (name === "list_host_processes" && config.accessProfile !== "unrestricted") return false;
   if (name === "codegraph_sync" && (!config.codeGraphEnabled || config.writeMode !== "workspace")) return false;
   if (name === "export_file" && !config.artifactExportEnabled) return false;
   if (name === "probe_local_service" && (!config.localServiceProbeEnabled || config.toolMode !== "full")) return false;
   if (GOAL_TOOL_NAMES.has(name)) {
     if (!config.goalsEnabled || config.writeMode !== "workspace" || config.bashMode === "off" || config.connectionTest) return false;
-    if (!goalPlatformStatus(config.goalDir).available) return false;
+    if (!goalPlatformStatus(config.goalDir,config).available) return false;
   }
   if (name === "codex_sessions") return config.codexSessions !== "off";
   if (["read_codex_session", "search_codex_session", "read_codex_session_around"].includes(name)) return config.codexSessions === "read";
@@ -807,17 +875,19 @@ function registerCodexTool(
   if (!shouldRegisterTool(config, name)) return;
   const validatedHandler: CodexToolHandler = async (args) => {
     const validatedArgs = validateToolArgs(name, options, args);
-    workspaceToolPolicyByServer.get(server as object)?.(name, validatedArgs);
+    const bindWorkspace = Boolean((options.inputSchema as Record<string, unknown> | undefined)?.workspace_id);
+    const finalize = workspaceToolPolicyByServer.get(server as object)?.(name, validatedArgs, bindWorkspace);
     const lifecycle = toolLifecycleByServer.get(server as object);
     await lifecycle?.before(name, validatedArgs);
+    let result: any;
     try {
-      const result = await handler(validatedArgs);
+      result = await handler(validatedArgs);
       await lifecycle?.after(name, validatedArgs, result);
-      return result;
     } catch (error) {
       await lifecycle?.after(name, validatedArgs, undefined, error);
       throw error;
     }
+    return typeof finalize === "function" ? finalize(result) : result;
   };
   registerWrappedToolCompat(config, server, name, descriptorOptionsForConfig(config, name, options), validatedHandler);
   rememberRegisteredTool(server, name);
@@ -839,7 +909,7 @@ export function serverInstructions(config: CodexProConfig): string {
     config.bashMode === "off"
       ? "5. Bash is disabled and the bash tool is unavailable. Do not attempt shell commands."
       : config.bashMode === "full"
-        ? "5. Full Bash access is enabled for this explicitly trusted local workspace. The safe-Bash allowlist does not apply, but Full Access accident guards reject selected destructive commands. Use shell commands needed for the user's request, including project scripts, Git operations, and local developer CLIs, while respecting user, project, and platform safety/authorization boundaries. Prefer dedicated CodexPro tools when they provide the same operation more precisely."
+        ? "5. Full Bash access is enabled for this explicitly trusted local workspace. The safe-Bash allowlist does not apply, but Full Access accident guards reject selected destructive commands. Use shell commands needed for the user's request, including project scripts, Git operations, and local developer CLIs, while respecting user, project, and platform safety/authorization boundaries. Prefer dedicated CodexPro Full tools when they provide the same operation more precisely."
         : "5. Bash is in safe mode. Use it only for meaningful allowlisted verification commands such as npm test, npm run build, lint, typecheck, or an existing project script.";
   const routingInstruction = [has("start_workspace_process") ? "Use managed workspace processes (start_workspace_process) for high-variance shell commands." : "", has("start_verification", "start_checks") ? "Use structured verification jobs (start_verification/start_checks) for substantial checks." : "", has("propose_goal") ? "Use durable Goals for authorized multi-stage isolated review work." : "", "Do not assume the host grants unlimited synchronous execution."].filter(Boolean).join(" ");
   const progressInstruction = "Long-work discipline: When work spans calls, preserve the full goal, complete one coherent phase, persist material progress/evidence through the appropriate task snapshot, process, job, batch, Goal, or Git state, then continue. Poll status only when a condition may have changed; use condition-based purposeful polling rather than rapid busy-wait loops.";
@@ -849,7 +919,7 @@ export function serverInstructions(config: CodexProConfig): string {
       : "3. Prefer available dedicated inspection tools. Do not use Bash for general file reads or Git inspection.";
 
   return [
-    "CodexPro connects ChatGPT to explicitly allowed local development workspaces.",
+    "CodexPro Full connects ChatGPT to explicitly allowed local development workspaces.",
     "",
     "Preferred workflow:",
     "1. Start with open_current_workspace. Use open_workspace only when the user gives a different allowed root or asks to switch projects; that selection stays active for this MCP session.",
@@ -1089,15 +1159,10 @@ function patchTouchedPaths(patch: string): string[] {
   return [...paths];
 }
 
-function gitApplyWorkspaceContext(workspace: Workspace, maxOutputBytes: number): { cwd: string; directoryArgs: string[] } {
-  const options = {
-    cwd: workspace.root,
-    encoding: "utf8" as const,
-    maxBuffer: maxOutputBytes,
-    env: { ...process.env, NO_COLOR: "1" }
-  };
-  const topLevel = spawnSync("git", ["rev-parse", "--show-toplevel"], options);
-  const prefixResult = spawnSync("git", ["rev-parse", "--show-prefix"], options);
+function gitApplyWorkspaceContext(config: CodexProConfig, workspace: Workspace, maxOutputBytes: number): { cwd: string; directoryArgs: string[] } {
+  const options = { cwd: workspace.root, maxBuffer: maxOutputBytes };
+  const topLevel = runGitProcess(config, ["rev-parse", "--show-toplevel"], options);
+  const prefixResult = runGitProcess(config, ["rev-parse", "--show-prefix"], options);
   if (topLevel.error || topLevel.status !== 0 || prefixResult.error || prefixResult.status !== 0) {
     return { cwd: workspace.root, directoryArgs: [] };
   }
@@ -1106,10 +1171,46 @@ function gitApplyWorkspaceContext(workspace: Workspace, maxOutputBytes: number):
   if (!cwd || prefix.startsWith("../") || path.posix.isAbsolute(prefix)) {
     return { cwd: workspace.root, directoryArgs: [] };
   }
-  return { cwd, directoryArgs: prefix ? [`--directory=${prefix}`] : [] };
+  // Keep Git apply in the selected workspace: deleting its last file must not prune the root.
+  return { cwd: workspace.root, directoryArgs: prefix ? [`--directory=${prefix}`] : [] };
 }
 
-function gitApplyWasSkipped(result: ReturnType<typeof spawnSync>): boolean {
+// Check the complete Git-parsed destination inventory rather than trusting
+// only textual ---/+++ markers (metadata-only or binary sections can omit them).
+function assertCompletePatchScope(config: CodexProConfig, guard: PathGuard, workspace: Workspace, patch: string, paths: string[]): void {
+  if (!patch.trim() || Buffer.byteLength(patch, "utf8") > config.maxWriteBytes) throw new CodexProError("Patch is empty or exceeds maxWriteBytes.");
+  if (patchHasSymlinkMode(patch)) throw new CodexProError("Symlink patches are blocked from apply_patch.");
+  if (!paths.length) throw new CodexProError("Patch must include at least one checkpointable file path.");
+  const declared = new Set(paths.map(file => {
+    const resolved = guard.resolve(workspace, file, { forWrite: true });
+    try {
+      const stat = fs.lstatSync(resolved.absPath, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n) throw new CodexProError("Patch cannot safely checkpoint a non-regular or hard-linked file: " + resolved.relPath);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    return resolved.relPath;
+  }));
+  const context = gitApplyWorkspaceContext(config, workspace, config.maxOutputBytes);
+  const inventory = runGitProcess(config, ["apply", "--numstat", "-z", ...context.directoryArgs], {
+    cwd: context.cwd, input: patch, maxBuffer: config.maxOutputBytes, timeoutMs: config.maxOperationDurationMs
+  });
+  if (inventory.error || inventory.status !== 0) throw new CodexProError("Unable to verify complete Git patch scope: " + redactSensitiveText(inventory.error?.message ?? (inventory.stderr?.trim() || "git apply failed")));
+  // Path bytes that do not decode cannot be matched against the declared destinations.
+  if (inventory.stdout.includes("\uFFFD")) throw new CodexProError("Unable to verify complete Git patch scope.");
+  const raw = inventory.stdout;
+  const prefix = context.directoryArgs[0]?.slice("--directory=".length);
+  const records = raw.split("\0");
+  if (records.pop() !== "" || !records.length) throw new CodexProError("Unable to verify complete Git patch scope.");
+  for (const record of records) {
+    const match = /^(?:\d+|-)\t(?:\d+|-)\t([\s\S]+)$/.exec(record);
+    if (!match || (prefix && !match[1].startsWith(prefix + "/"))) throw new CodexProError("Unable to verify complete Git patch scope.");
+    const file = prefix ? match[1].slice(prefix.length + 1) : match[1];
+    const resolved = guard.resolve(workspace, file, { forWrite: true });
+    if (!declared.has(resolved.relPath)) throw new CodexProError("Patch contains a destination without checkpoint scope: " + resolved.relPath);
+  }
+  if (/^(?:old|new) mode \d+\s*$/m.test(patch)) throw new CodexProError("Patch changes file mode without restorable checkpoint metadata.");
+}
+
+function gitApplyWasSkipped(result: { stdout?: string | Buffer; stderr?: string | Buffer }): boolean {
   return /(?:^|[\r\n])Skipped patch ['"]/i.test(`${result.stdout ?? ""}\n${result.stderr ?? ""}`);
 }
 
@@ -1144,13 +1245,12 @@ async function applyWorkspacePatch(
       assertWriteToolAllowed(config, touchedPath);
     }
 
-    const gitApply = gitApplyWorkspaceContext(workspace, config.maxOutputBytes);
-    const check = spawnSync("git", ["apply", "--check", "--verbose", "--whitespace=nowarn", ...gitApply.directoryArgs], {
+    const gitApply = gitApplyWorkspaceContext(config, workspace, config.maxOutputBytes);
+    const check = runGitProcess(config, ["apply", "--check", "--verbose", "--whitespace=nowarn", ...gitApply.directoryArgs], {
       cwd: gitApply.cwd,
       input: patch,
-      encoding: "utf8",
       maxBuffer: config.maxOutputBytes,
-      env: { ...process.env, NO_COLOR: "1" }
+      timeoutMs: config.maxOperationDurationMs
     });
     if (check.error || check.status !== 0 || gitApplyWasSkipped(check)) {
       throw new CodexProError(
@@ -1160,12 +1260,11 @@ async function applyWorkspacePatch(
       );
     }
 
-    const applied = spawnSync("git", ["apply", "--verbose", "--whitespace=nowarn", ...gitApply.directoryArgs], {
+    const applied = runGitProcess(config, ["apply", "--verbose", "--whitespace=nowarn", ...gitApply.directoryArgs], {
       cwd: gitApply.cwd,
       input: patch,
-      encoding: "utf8",
       maxBuffer: config.maxOutputBytes,
-      env: { ...process.env, NO_COLOR: "1" }
+      timeoutMs: config.maxOperationDurationMs
     });
     if (applied.error || applied.status !== 0 || gitApplyWasSkipped(applied)) {
       throw new CodexProError(
@@ -1443,6 +1542,8 @@ export function createCodexProServer(
     telemetryRegistry?: TelemetryRegistry;
     activityRegistry?: ActivityRegistry;
     activeSessionCount?: () => number;
+    beginToolExecution?: () => () => void;
+    maxSerializedToolResultBytes?: number;
     runtimeState?: CodexProRuntimeState;
   } = {}
 ): McpServer {
@@ -1471,7 +1572,7 @@ export function createCodexProServer(
   const operationManagerFor = (workspace: Workspace): OperationManager => {
     const existing = operationManagers.get(workspace.id);
     if (existing) return existing;
-    const manager = new OperationManager(new OperationStore({ baseDir: configForWorkspace(workspace).operationDir, maxReceipts: configForWorkspace(workspace).maxOperationReceipts }), workspace.id);
+    const manager = new OperationManager(new OperationStore({ baseDir: configForWorkspace(workspace).operationDir, maxReceipts: configForWorkspace(workspace).maxOperationReceipts }), workspace);
     operationManagers.set(workspace.id, manager);
     return manager;
   };
@@ -1490,6 +1591,10 @@ export function createCodexProServer(
       return { result, checkpointId: checkpoint.id };
     });
   };
+  // Checkpoint scope is keyed relative to the governing workspace root: absolute
+  // host labels are for display only and must never become durable record keys.
+  const checkpointScopePath = (workspace: Workspace, resolved: { absPath: string; relPath: string }): string =>
+    isHostScopedWorkspace(workspace) ? displayPath(resolved.absPath, workspace.root) : resolved.relPath;
   const workspaceEventTrackerFor = (workspace: Workspace): WorkspaceEventTracker =>
     runtimeState.eventTrackerFor(
       workspace.id,
@@ -1526,7 +1631,18 @@ export function createCodexProServer(
         operationManager: operationManagerFor(workspace)
       })
     );
-  const server = new McpServer({ name: "CodexPro", version: CODEXPRO_VERSION }, { instructions: serverInstructions(config) });
+  // A process started under a host-scope workspace is owned by that workspace's
+  // manager; later calls address it through the owning manager when the
+  // selected workspace's manager does not issue the id.
+  const processManagerForProcess = (workspace: Workspace, processId: string): WorkspaceProcessManager => {
+    const manager = processManagerFor(workspace);
+    try {
+      manager.status(processId);
+      return manager;
+    } catch { /* the id belongs to another workspace's manager */ }
+    return runtimeState.processManagerOwning(processId) ?? manager;
+  };
+  const server = new McpServer({ name: "CodexPro Full", version: CODEXPRO_VERSION }, { instructions: serverInstructions(config) });
   const originalServerClose = server.close.bind(server);
   let serverClosing = false;
   (server as any).close = async () => {
@@ -1542,31 +1658,90 @@ export function createCodexProServer(
     if (ownsRuntimeState) void runtimeState.close();
   };
   telemetryByServer.set(server as object, telemetry);
+  if (options.beginToolExecution) activeToolByServer.set(server as object, options.beginToolExecution);
+  if (options.maxSerializedToolResultBytes) resultBudgetByServer.set(server as object, options.maxSerializedToolResultBytes);
   const assertWorkspaceToolPolicy = (workspace: Workspace, action: string, actionArgs: Record<string, any>, explicitResources?: string[]): void => {
     const effective = configForWorkspace(workspace);
     if (!shouldRegisterTool(effective, action)) {
       throw new CodexProError(`Tool ${action} is disabled by the effective policy for this workspace.`);
     }
+    // A deliberately selected Unrestricted profile answers to the operator rather
+    // than to a repository: repository tool rules are not applied. Operator
+    // capability gates above, protected paths and protected-operation checks remain.
+    if (!repositoryAccessRulesApply(effective)) return;
     const rules = toolRulesForPolicy(policyRegistry.ensure(workspace.root).policy);
     if (!rules.length) return;
     const resources = explicitResources ?? policyResourcesForTool(action, actionArgs);
     const decision = evaluatePolicyRules(rules, action, resources);
     if (decision.effect === "deny") {
-      throw new CodexProError(`Tool ${action} is denied by workspace policy for resource ${decision.resource}.`);
+      throw new CodexProError(`Tool ${action} is denied by workspace policy for resource ${decision.resource}. [restriction origin: workspace_policy]`);
     }
   };
-  workspaceToolPolicyByServer.set(server as object, (name, args) => {
-    let action = name;
-    let actionArgs: Record<string, any> = args ?? {};
-    if (name === SUPERTOOL_NAME) {
-      action = normalizeSupertoolAction(args?.action);
-      if (action === "list_actions" || action === "help") return;
-      actionArgs = args?.args && typeof args.args === "object" && !Array.isArray(args.args) ? args.args : {};
+  // Resolve the workspace that governs a path-bearing tool call. Under the
+  // Unrestricted profile an explicit absolute path outside the selected
+  // workspace is governed by its authorized scope root (opened without
+  // selection); ordinary operations therefore need no directory registration
+  // and inherit no unrelated project policy, identity or ownership.
+  const workspaceForPath = (workspaceId: string | undefined, pathInput: string | undefined): Workspace => {
+    const selected = workspaces.getWorkspace(workspaceId);
+    if (pathInput === undefined || pathInput === null || pathInput === "") return selected;
+    const expanded = expandHome(String(pathInput));
+    if (!path.isAbsolute(expanded)) return selected;
+    return workspaces.hostWorkspaceFor(selected, String(pathInput)) ?? selected;
+  };
+  workspaceToolPolicyByServer.set(server as object, (name, args, bindWorkspace) => {
+    // The supertool invokes the registered validated handler, including this
+    // policy check. Do not resolve an unvalidated child selector beforehand.
+    if (name === SUPERTOOL_NAME) return;
+    if (name === "open_workspace" || name === "open_current_workspace") {
+      if (args.root !== undefined && args.path !== undefined && args.root !== args.path) {
+        throw new CodexProError("open_workspace accepts either root or path. If both are provided, they must match.");
+      }
+      if (args.name !== undefined && (args.root !== undefined || args.path !== undefined)) {
+        throw new CodexProError("open_workspace accepts name or root/path, not both.");
+      }
+      const workspace = name === "open_current_workspace"
+        ? workspaces.defaultWorkspace()
+        : args.name === undefined
+          ? workspaces.openWorkspace(args.root ?? args.path, { select: false })
+          : workspaces.openWorkspaceByName(args.name, { select: false });
+      args.workspace_id = workspace.id;
+      // Root/path aliases here are selectors, not workspace-relative resources.
+      assertWorkspaceToolPolicy(workspace, name, args, ["*"]);
+      const ticket = workspaces.beginSelection();
+      // Commit only after orientation and its target-bound lifecycle succeed.
+      // A later admitted selection supersedes this ticket even if it fails.
+      return (result: any) => {
+        if (result?.isError) return result;
+        const selection = workspaces.commitSelection(workspace, ticket);
+        const message = selection.applied
+          ? "Selection applied for this MCP session."
+          : "Orientation succeeded, but a newer workspace selection request superseded it. The implicit selection was not changed by this result.";
+        return {
+          ...result,
+          content: (result.content ?? []).map((part: any) => part.type === "text" ? { ...part, text: part.text + "\n\n" + message } : part),
+          structuredContent: { ...result.structuredContent, selected_workspace_id: selection.selectedWorkspaceId, selection_applied: selection.applied }
+        };
+      };
     }
-    if (action === "open_workspace") return;
-    const workspace = workspaces.getWorkspace(typeof actionArgs?.workspace_id === "string" ? actionArgs.workspace_id : undefined);
-    if (name === SUPERTOOL_NAME && !shouldRegisterTool(configForWorkspace(workspace), action)) return;
-    assertWorkspaceToolPolicy(workspace, action, actionArgs);
+    let workspace: Workspace;
+    if (name === "list_workspaces") {
+      // A disappeared selected root must not prevent discovery of other
+      // configured roots. Evaluate the read-only inventory under the valid
+      // launch workspace policy without silently changing the selection.
+      try { workspace = workspaces.getWorkspace(); }
+      catch (error) {
+        if (!(error instanceof CodexProError)) throw error;
+        workspace = workspaces.defaultWorkspace();
+      }
+      args.workspace_id = workspace.id;
+    } else {
+      workspace = workspaces.getWorkspace(args?.workspace_id);
+    }
+    // Freeze the implicit target before asynchronous hooks or other requests
+    // can change the session selection. Policy, execution and audit share it.
+    if (bindWorkspace) args.workspace_id = workspace.id;
+    assertWorkspaceToolPolicy(workspace, name, args);
   });
   const authorizeCheck = (workspace: Workspace) => (check: { source: string; command: string }) => {
     assertWorkspaceToolPolicy(workspace, "read", { path: check.source });
@@ -1659,7 +1834,7 @@ export function createCodexProServer(
   };
   toolLifecycleByServer.set(server as object, {
     async before(name, args) {
-      if (name === SUPERTOOL_NAME || name === "open_workspace" || name === "project_trust_status") return;
+      if (name === SUPERTOOL_NAME || name === "project_trust_status") return;
       const workspace = workspaces.getWorkspace(typeof args?.workspace_id === "string" ? args.workspace_id : undefined);
       if (!hookSessionStarted.has(workspace.id)) {
         const sessionResults = await runWorkspaceHooks(workspace, "session_start", { tool: name });
@@ -1669,7 +1844,7 @@ export function createCodexProServer(
       if (results.some((item) => item.status === "blocked")) throw new CodexProError(`Project before_tool hook blocked ${name}.`);
     },
     async after(name, args, result, error) {
-      if (name === SUPERTOOL_NAME || name === "open_workspace" || name === "project_trust_status") return;
+      if (name === SUPERTOOL_NAME || name === "project_trust_status") return;
       const workspace = workspaces.getWorkspace(typeof args?.workspace_id === "string" ? args.workspace_id : undefined);
       if (name !== "activity_log") {
         await activity.appendBestEffort(activityInputFor(workspace, name, args, result, error));
@@ -1689,17 +1864,17 @@ export function createCodexProServer(
     server,
     SUPERTOOL_NAME,
     {
-      title: "CodexPro Supertool",
+      title: "CodexPro Full Supertool",
       description:
-        "Stable mixed-capability wrapper for advanced ChatGPT connector setups. Pass action plus args to call an already-registered CodexPro tool without changing the visible schema; it cannot call tools disabled by the current mode. Because the selected action determines whether a call is read-only, local-mutating, or open-world, this wrapper intentionally omits static safety annotations; prefer explicit tools when precise per-action annotations matter.",
+        "Stable mixed-capability wrapper for advanced ChatGPT connector setups. Pass action plus args to call an already-registered CodexPro Full tool without changing the visible schema; it cannot call tools disabled by the current mode. Because the selected action determines whether a call is read-only, local-mutating, or open-world, this wrapper intentionally omits static safety annotations; prefer explicit tools when precise per-action annotations matter.",
       inputSchema: {
         action: z.string().optional().describe("Action or registered tool name. Use list_actions to see what this server mode allows."),
-        args: z.record(z.string(), z.any()).optional().describe("Arguments for the selected action. Same shape as the wrapped CodexPro tool.")
+        args: z.record(z.string(), z.any()).optional().describe("Arguments for the selected action. Same shape as the wrapped CodexPro Full tool.")
       },
       _meta: {
         ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Running CodexPro supertool action...",
-        "openai/toolInvocation/invoked": "CodexPro supertool action complete"
+        "openai/toolInvocation/invoking": "Running CodexPro Full supertool action...",
+        "openai/toolInvocation/invoked": "CodexPro Full supertool action complete"
       }
     },
     async (args) => {
@@ -1707,7 +1882,7 @@ export function createCodexProServer(
       const names = registeredToolNames(server).filter((name) => name !== SUPERTOOL_NAME);
       if (action === "list_actions" || action === "help") {
         const text = [
-          "# CodexPro Supertool",
+          "# CodexPro Full Supertool",
           "",
           "Use `codexpro` only when a stable wrapper is useful for ChatGPT connector caching or custom workflows. The explicit tools remain the preferred default because they give clearer descriptions and validation.",
           "",
@@ -1738,8 +1913,8 @@ export function createCodexProServer(
       const handler = registeredToolHandler(server, action);
       if (!handler) {
         throw new CodexProError(
-          `CodexPro action is not available in the current mode: ${action}. ` +
-            "Call codexpro with action=list_actions, or restart CodexPro with a broader tool mode if that action should be exposed."
+          `CodexPro Full action is not available in the current mode: ${action}. ` +
+            "Call codexpro with action=list_actions, or restart CodexPro Full with a broader tool mode if that action should be exposed."
         );
       }
 
@@ -1773,13 +1948,13 @@ export function createCodexProServer(
     "server_config",
     {
       title: "Server Config",
-      description: "Show CodexPro server configuration, safety modes, limits, and blocked paths. Does not reveal auth tokens.",
+      description: "Show CodexPro Full server configuration, safety modes, limits, and blocked paths. Does not reveal auth tokens.",
       inputSchema: {},
       annotations: READ_ONLY_ANNOTATIONS,
       _meta: {
         ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading CodexPro server config...",
-        "openai/toolInvocation/invoked": "CodexPro server config ready"
+        "openai/toolInvocation/invoking": "Reading CodexPro Full server config...",
+        "openai/toolInvocation/invoked": "CodexPro Full server config ready"
       }
     },
     async () => {
@@ -1789,7 +1964,7 @@ export function createCodexProServer(
         : resolveBashRuntime(config);
       const gitRuntime = gitRuntimeInfo(config);
       const searchBackend = searchBackendInfo(config);
-      const goalPlatform = goalPlatformStatus(config.goalDir);
+      const goalPlatform = goalPlatformStatus(config.goalDir,config);
       const safeConfig = {
         packageName: CODEXPRO_PACKAGE_NAME,
         version: CODEXPRO_VERSION,
@@ -1858,7 +2033,7 @@ export function createCodexProServer(
         registeredTools: registeredToolNames(server),
         registeredToolCount: registeredToolNames(server).length
       };
-      return textResult(`# CodexPro Server Config\n\n${JSON.stringify(safeConfig, null, 2)}`, safeConfig);
+      return textResult(`# CodexPro Full Server Config\n\n${JSON.stringify(safeConfig, null, 2)}`, safeConfig);
     }
   );
 
@@ -1916,13 +2091,15 @@ export function createCodexProServer(
       const workspace = workspaces.getWorkspace(args.workspace_id);
       const receipt = await operationManagerFor(workspace).status(args.operation_id);
       if (!receipt) return textResult(`Operation not found: ${args.operation_id}`, { found: false, operation_id: args.operation_id });
-      return textResult(`# Operation Status\n\n${JSON.stringify(receipt, null, 2)}`, { found: true, operation: receipt });
+      const rootIdentity = workspaceRootIdentityMatch(workspace, receipt.workspaceRootIdentity);
+      const identityMessage = rootIdentity === true ? "Recorded workspace identity matches the selected directory." : rootIdentity === false ? "Historical receipt: recorded workspace identity differs from the selected directory. Do not replay." : "Historical receipt: workspace identity unavailable. Reconcile actual state before any new operation.";
+      return textResult(`# Operation Status\n\n${identityMessage}\n\n${JSON.stringify(receipt, null, 2)}`, { found: true, operation: receipt, workspace_root_identity_current: rootIdentity });
     }
   );
 
   registerCodexTool(config, server, "job_status", {
     title: "Job Status",
-    description: "Return current persisted state for one CodexPro structured job. Reconciles terminal/dead-worker truth without waiting for job completion.",
+    description: "Return current persisted state for one CodexPro Full structured job. Reconciles terminal/dead-worker truth without waiting for job completion.",
     inputSchema: { workspace_id: z.string().optional(), job_id: z.string().regex(/^job_[A-Za-z0-9-]{1,80}$/) },
     annotations: READ_ONLY_ANNOTATIONS
   }, async (args) => {
@@ -1931,13 +2108,14 @@ export function createCodexProServer(
     const record = await reconcileJob(jobStore, args.job_id);
     const job = publicJobRecord(record);
     const evidence = record.result?.source_evidence as VerificationSourceEvidence | undefined;
-    const sourceCurrent = evidence ? evaluateVerificationFreshness(evidence, captureSourceIdentity(workspace.root, configForWorkspace(workspace).gitExecutable)) : null;
-    return textResult(`# Job Status\n\n${JSON.stringify(job, null, 2)}`, { workspace_id: workspace.id, job_id: record.id, job, verification_source_current: sourceCurrent });
+    const rootIdentity = workspaceRootIdentityMatch(workspace, record.workspaceRootIdentity);
+    const sourceCurrent = rootIdentity === false ? false : rootIdentity === true && evidence ? evaluateVerificationFreshness(evidence, captureSourceIdentity(workspace.root, configForWorkspace(workspace).gitExecutable)) : null;
+    return textResult(`# Job Status\n\n${JSON.stringify(job, null, 2)}`, { workspace_id: workspace.id, job_id: record.id, job, verification_source_current: sourceCurrent, workspace_root_identity_current: rootIdentity });
   });
 
   registerCodexTool(config, server, "list_jobs", {
     title: "List Jobs",
-    description: "List bounded persisted CodexPro structured jobs for the selected workspace. Does not wait for workers.",
+    description: "List bounded persisted CodexPro Full structured jobs for the selected workspace. Does not wait for workers.",
     inputSchema: { workspace_id: z.string().optional() },
     annotations: READ_ONLY_ANNOTATIONS
   }, async (args) => {
@@ -1948,7 +2126,7 @@ export function createCodexProServer(
 
   registerCodexTool(config, server, "read_job_output", {
     title: "Read Job Output",
-    description: "Read a bounded redacted byte range from a CodexPro structured job output log using an opaque byte cursor.",
+    description: "Read a bounded redacted byte range from a CodexPro Full structured job output log using an opaque byte cursor.",
     inputSchema: { workspace_id: z.string().optional(), job_id: z.string().regex(/^job_[A-Za-z0-9-]{1,80}$/), cursor: z.number().int().min(0).optional(), max_bytes: z.number().int().min(1).max(config.maxProcessReadBytes).optional() },
     annotations: READ_ONLY_ANNOTATIONS
   }, async (args) => {
@@ -1960,7 +2138,7 @@ export function createCodexProServer(
 
   registerCodexTool(config, server, "cancel_job", {
     title: "Cancel Job",
-    description: "Cancel one CodexPro structured job. A running worker is signaled only after PID, OS start identity, and worker nonce attestation all match.",
+    description: "Cancel one CodexPro Full structured job. A running worker is signaled only after PID, OS start identity, and worker nonce attestation all match.",
     inputSchema: { workspace_id: z.string().optional(), job_id: z.string().regex(/^job_[A-Za-z0-9-]{1,80}$/) },
     annotations: LOCAL_WRITE_ANNOTATIONS
   }, async (args) => {
@@ -1973,7 +2151,7 @@ export function createCodexProServer(
 
   registerCodexTool(config, server, "resume_job", {
     title: "Resume Job",
-    description: "Resume an interrupted/paused CodexPro structured job only when its registered producer declares durable resume support. No arbitrary command input is accepted.",
+    description: "Resume an interrupted/paused CodexPro Full structured job only when its registered producer declares durable resume support. No arbitrary command input is accepted.",
     inputSchema: { workspace_id: z.string().optional(), job_id: z.string().regex(/^job_[A-Za-z0-9-]{1,80}$/), session_id: z.string().optional() },
     annotations: BASH_ANNOTATIONS
   }, async (args) => {
@@ -2090,19 +2268,43 @@ export function createCodexProServer(
       inputSchema: {
         workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the selected workspace."),
         command: z.string().min(1).max(MAX_BASH_COMMAND_UTF16).describe("Command to launch under the effective Bash policy. Long native Windows Bash commands use framed stdin."),
-        cwd: z.string().optional().describe("Working directory relative to the workspace. Default: ."),
-        session_id: z.string().optional().describe("Matching Bash session id when the server requires one.")
+        cwd: z.string().optional().describe("Working directory relative to the workspace. Default: . An absolute native path is honored when the Unrestricted profile authorizes its host scope."),
+        session_id: z.string().optional().describe("Matching Bash session id when the server requires one."),
+        interactive: z.boolean().optional().describe("Keep stdin open for bounded input delivery through send_process_input. Default: false.")
       },
       annotations: BASH_ANNOTATIONS
     },
     async (args) => {
-      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const workspace = workspaceForPath(args.workspace_id, args.cwd);
       const workspaceConfig = configForWorkspace(workspace);
+      const commandText = String(args.command ?? "");
+      const commandCwdAbs = guard.resolve(workspace, args.cwd ?? ".").absPath;
+      const classification = bashVerdictPathActive(workspaceConfig)
+        ? classifyBashCommandForCaller(workspaceConfig, commandText, commandCwdAbs)
+        : null;
+      let approvedCommand: { advisories: SafetyAdvisory[] } | undefined;
+      if (classification !== null && classification.verdict === "require_approval") {
+        const outcome = await resolveCommandApproval(
+          workspace, workspaceConfig, "start_workspace_process", commandText, commandCwdAbs,
+          { sessionId: args.session_id ?? null, interactive: parseBool(args.interactive, false) },
+          classification
+        );
+        const pending = "pending" in outcome ? outcome.pending : undefined;
+        if (pending !== undefined) {
+          return textResult(
+            `# Process approval required\n\nThis managed process needs an operator decision before it can start. The confirmation link is printed to the local CodexPro Full server console; it is a local operator credential and is never shown to the model. After approving or denying there, re-run the exact same start request; the retry proceeds only when the operator approved this exact command, working directory, arguments and unchanged targets.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
+            { approval_required: true, approval_id: pending.approvalId, expires_at: pending.expiresAt, category: pending.category, reason: pending.reason, command: commandText }
+          );
+        }
+        approvedCommand = { advisories: classification.advisories };
+      }
       const executionHint = executionHintPublic(classifyExecutionHint({ category: "shell", highVariance: true }));
       const processRecord = await processManagerFor(workspace).start({
         command: String(args.command ?? ""),
         cwd: args.cwd,
-        sessionId: args.session_id
+        sessionId: args.session_id,
+        interactive: parseBool(args.interactive, false),
+        approvedCommand: approvedCommand
       }, workspaceConfig, guard);
       return textResult(
         `# Workspace Process Started\n\nProcess: ${processRecord.id}\nState: ${processRecord.state}\nCWD: ${processRecord.cwd}\nOperation: ${processRecord.operationId}${processRecord.safetyAdvisories?.length ? `\nSafety advisories (not an authorization grant): ${processRecord.safetyAdvisories.map(finding => finding.category).join(", ")}.` : ""}`,
@@ -2117,7 +2319,7 @@ export function createCodexProServer(
     "workspace_process_status",
     {
       title: "Workspace Process Status",
-      description: "Read status for a process launched by this CodexPro server. Only opaque CodexPro process ids are accepted.",
+      description: "Read status for a process launched by this CodexPro Full server. Only opaque CodexPro Full process ids are accepted.",
       inputSchema: {
         workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the selected workspace."),
         process_id: z.string().regex(/^proc_[A-Za-z0-9-]{1,80}$/).describe("Opaque process id returned by start_workspace_process.")
@@ -2126,7 +2328,7 @@ export function createCodexProServer(
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
-      const processRecord = processManagerFor(workspace).status(args.process_id);
+      const processRecord = processManagerForProcess(workspace, args.process_id).status(args.process_id);
       return textResult(`# Workspace Process Status\n\n${JSON.stringify(processRecord, null, 2)}`, { workspace_id: workspace.id, process: processRecord });
     }
   );
@@ -2148,7 +2350,7 @@ export function createCodexProServer(
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
-      const page = processManagerFor(workspace).readOutput(args.process_id, { cursor: args.cursor, maxBytes: args.max_bytes }, configForWorkspace(workspace));
+      const page = processManagerForProcess(workspace, args.process_id).readOutput(args.process_id, { cursor: args.cursor, maxBytes: args.max_bytes }, configForWorkspace(workspace));
       const text = [
         "# Workspace Process Output", "", `Process: ${page.processId}`, `Cursor: ${page.cursor} -> ${page.nextCursor}`,
         `Has more: ${page.hasMore}`, `Dropped before cursor: ${page.droppedBytes}`, "", "## stdout", "", page.stdout || "(empty)", "", "## stderr", "", page.stderr || "(empty)"
@@ -2163,7 +2365,7 @@ export function createCodexProServer(
     "stop_workspace_process",
     {
       title: "Stop Workspace Process",
-      description: "Stop only a process previously launched and owned by this CodexPro server. Arbitrary OS PIDs are not accepted.",
+      description: "Stop only a process previously launched and owned by this CodexPro Full server. Arbitrary OS PIDs are not accepted.",
       inputSchema: {
         workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the selected workspace."),
         process_id: z.string().regex(/^proc_[A-Za-z0-9-]{1,80}$/).describe("Opaque process id returned by start_workspace_process.")
@@ -2172,8 +2374,29 @@ export function createCodexProServer(
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
-      const processRecord = await processManagerFor(workspace).stop(args.process_id);
+      const processRecord = await processManagerForProcess(workspace, args.process_id).stop(args.process_id);
       return textResult(`# Workspace Process Stopped\n\n${JSON.stringify(processRecord, null, 2)}`, { workspace_id: workspace.id, process: processRecord });
+    }
+  );
+
+  registerCodexTool(
+    config,
+    server,
+    "send_process_input",
+    {
+      title: "Send Process Input",
+      description: "Deliver bounded input to one running interactive process started by this CodexPro Full server. Only opaque CodexPro Full process ids are accepted; input is capped by the configured process read limit and the process record reports the cumulative total.",
+      inputSchema: {
+        workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the selected workspace."),
+        process_id: z.string().regex(/^proc_[A-Za-z0-9-]{1,80}$/).describe("Opaque process id returned by start_workspace_process with interactive=true."),
+        input: z.string().min(1).max(2_000_000).describe("Text to write to the process stdin; include the newline the program expects.")
+      },
+      annotations: BASH_ANNOTATIONS
+    },
+    async (args) => {
+      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const delivered = await processManagerForProcess(workspace, args.process_id).sendInput(args.process_id, String(args.input ?? ""), configForWorkspace(workspace));
+      return textResult(`# Process Input Delivered\n\nProcess: ${delivered.processId}\nBytes: ${delivered.bytesWritten}\nTotal input: ${delivered.inputBytesWritten}`, { workspace_id: workspace.id, ...delivered });
     }
   );
 
@@ -2328,7 +2551,7 @@ export function createCodexProServer(
     },
     async () => {
       const snapshot = telemetry.snapshot();
-      const result = connectionDiagnostics(snapshot, options.activeSessionCount?.() ?? 0);
+      const result = connectionDiagnostics(snapshot, options.activeSessionCount?.() ?? 0, options.activeSessionCount ? config.maxHttpSessions : undefined);
       const resilience = toolSurfaceDiagnostics(config, registeredToolNames(server), toolNamesForMode(config), snapshot);
       const combined = { ...result, capabilities: resilience.capabilities, resilience: resilience.resilience };
       return textResult(`# Connection Diagnostics\n\n${JSON.stringify(combined, null, 2)}`, combined);
@@ -2341,7 +2564,7 @@ export function createCodexProServer(
     "tool_surface_diagnostics",
     {
       title: "Tool Surface Diagnostics",
-      description: "Compare effective workspace configuration with expected and actually registered CodexPro tools.",
+      description: "Compare effective workspace configuration with expected and actually registered CodexPro Full tools.",
       inputSchema: { workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the selected workspace.") },
       annotations: READ_ONLY_ANNOTATIONS
     },
@@ -2366,7 +2589,7 @@ export function createCodexProServer(
     "activity_log",
     {
       title: "Activity Log",
-      description: "Read the bounded sanitized CodexPro activity/evidence ledger for one already-authorized workspace.",
+      description: "Read the bounded sanitized CodexPro Full activity/evidence ledger for one already-authorized workspace.",
       inputSchema: {
         workspace_id: z.string().optional(),
         after_sequence: z.number().int().min(0).optional(),
@@ -2389,7 +2612,7 @@ export function createCodexProServer(
     "local_telemetry",
     {
       title: "Local Telemetry",
-      description: "Show bounded in-memory CodexPro counters and sanitized recent diagnostic events. Telemetry does not record prompts or file contents.",
+      description: "Show bounded in-memory CodexPro Full counters and sanitized recent diagnostic events. Telemetry does not record prompts or file contents.",
       inputSchema: {},
       annotations: READ_ONLY_ANNOTATIONS
     },
@@ -2404,9 +2627,9 @@ export function createCodexProServer(
     server,
     "codexpro_self_test",
     {
-      title: "CodexPro Self Test",
+      title: "CodexPro Full Self Test",
       description:
-        "Run one controlled, local-only CodexPro diagnostic. It checks modes, expected tools, workspace access, skills, git, Bash policy, and selected-only Pro context. The default is read-only; the optional .ai-bridge write/edit probe requires write_probe=true.",
+        "Run one controlled, local-only CodexPro Full diagnostic. It checks modes, expected tools, workspace access, skills, git, Bash policy, and selected-only Pro context. The default is read-only; the optional .ai-bridge write/edit probe requires write_probe=true.",
       inputSchema: {
         workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session."),
         write_probe: z.boolean().optional().describe("Create/edit only .ai-bridge/codexpro-self-test.md when explicitly requested. Default: false."),
@@ -2418,8 +2641,8 @@ export function createCodexProServer(
       annotations: HANDOFF_WRITE_ANNOTATIONS,
       _meta: {
         ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Running CodexPro self-test...",
-        "openai/toolInvocation/invoked": "CodexPro self-test complete"
+        "openai/toolInvocation/invoking": "Running CodexPro Full self-test...",
+        "openai/toolInvocation/invoked": "CodexPro Full self-test complete"
       }
     },
     async (args) => {
@@ -2554,7 +2777,7 @@ export function createCodexProServer(
             }
 
             const content = [
-              "# CodexPro Self Test",
+              "# CodexPro Full Self Test",
               "",
               `Updated: ${new Date().toISOString()}`,
               `Workspace: ${workspace.root}`,
@@ -2597,7 +2820,7 @@ export function createCodexProServer(
             }
           }
           const context = await buildProContext(configForWorkspace(workspace), guard, workspace, {
-            title: "CodexPro Self Test Context",
+            title: "CodexPro Full Self Test Context",
             selectedPaths: selectedPath ? [selectedPath] : [],
             includeImportantFiles: false,
             includeChangedFiles: false,
@@ -2710,7 +2933,7 @@ export function createCodexProServer(
       const passed = checks.filter((item) => item.status === "pass").length;
       const status = failed ? "fail" : warned ? "warn" : "pass";
       const text = [
-        "# CodexPro Self Test",
+        "# CodexPro Full Self Test",
         "",
         `Status: ${status}`,
         `Health: ${status}`,
@@ -2727,7 +2950,7 @@ export function createCodexProServer(
         "",
         "## Terms Boundary",
         "",
-        "CodexPro exposes local repo tools to the ChatGPT session the user controls. It does not provide models, proxy model access, resell access, modify quotas, bypass limits, or run local implementation agents through remote MCP tools."
+        "CodexPro Full exposes local repo tools to the ChatGPT session the user controls. It does not provide models, proxy model access, resell access, modify quotas, bypass limits, or run local implementation agents through remote MCP tools."
       ].join("\n");
 
       return textResult(text, {
@@ -2774,9 +2997,9 @@ export function createCodexProServer(
     server,
     "codexpro_inventory",
     {
-      title: "CodexPro Inventory",
+      title: "CodexPro Full Inventory",
       description:
-        "List CodexPro modes plus discovered skill names and configured MCP server names. Use this early when planning needs local agent capabilities.",
+        "List CodexPro Full modes plus discovered skill names and configured MCP server names. Use this early when planning needs local agent capabilities.",
       inputSchema: {
         workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session."),
         include_global_skills: z.boolean().optional().describe("Include user and plugin skill folders. Default: true."),
@@ -2786,8 +3009,8 @@ export function createCodexProServer(
       annotations: READ_ONLY_ANNOTATIONS,
       _meta: {
         ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading CodexPro inventory...",
-        "openai/toolInvocation/invoked": "CodexPro inventory ready"
+        "openai/toolInvocation/invoking": "Reading CodexPro Full inventory...",
+        "openai/toolInvocation/invoked": "CodexPro Full inventory ready"
       }
     },
     async (args) => {
@@ -2810,6 +3033,7 @@ export function createCodexProServer(
         skill_count: inventory.skills.length,
         mcp_servers: inventory.mcpServers,
         mcp_server_count: inventory.mcpServers.length,
+        notes: inventory.notes,
         widget_uri: TOOL_CARD_URI
       });
     }
@@ -2841,6 +3065,7 @@ export function createCodexProServer(
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
+      const workspaceConfig = configForWorkspace(workspace);
       const requestedPath = typeof args.path === "string" ? args.path : undefined;
       const includeGlobalDefault =
         args.source === undefined ||
@@ -2852,7 +3077,8 @@ export function createCodexProServer(
         path: requestedPath,
         includeGlobal: parseBool(args.include_global_skills, includeGlobalDefault),
         maxSkills: limitInt(args.max_skills, 500, 1, 500),
-        maxBytes: limitInt(args.max_bytes, 40_000, 1_000, 100_000)
+        maxBytes: limitInt(args.max_bytes, 40_000, 1_000, 100_000),
+        codexDir: workspaceConfig.codexDir
       });
       const truncated = loaded.truncated ? "\n\n[truncated: increase max_bytes if more context is required]" : "";
       const text = `# Load Skill\n\nName: ${loaded.skill.name}\nSource: ${loaded.skill.source}\nPath: ${loaded.skill.path}\nBytes: ${loaded.bytes}/${loaded.totalBytes}\n\n\`\`\`markdown\n${loaded.text}${truncated}\n\`\`\``;
@@ -2874,25 +3100,59 @@ export function createCodexProServer(
     "list_workspaces",
     {
       title: "List Workspaces",
-      description: "List workspaces opened in this MCP session and identify the currently selected workspace.",
+      description: "List currently authorized roots, directory availability, saved next-launch project preferences, opened session workspaces and the selected workspace.",
       inputSchema: {},
       annotations: READ_ONLY_ANNOTATIONS,
       _meta: {
         ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Listing CodexPro workspaces...",
-        "openai/toolInvocation/invoked": "CodexPro workspaces listed"
+        "openai/toolInvocation/invoking": "Listing CodexPro Full workspaces...",
+        "openai/toolInvocation/invoked": "CodexPro Full workspaces listed"
       }
     },
     async () => {
-      const selectedWorkspaceId = workspaces.currentWorkspaceId();
-      const current = workspaces.listWorkspaces();
-      const text = current
-        .map((workspace) => `- ${workspace.id} â€” ${workspace.root}${workspace.id === selectedWorkspaceId ? " (selected)" : ""} (opened ${workspace.openedAt})`)
-        .join("\n");
+      const selectedWorkspaceId = workspaces.currentSelectionId();
+      // Saved preferences are informational only: never use them to grant a
+      // workspace or probe saved-only paths outside the running root set.
+      const saved = (() => {
+        try {
+          const profile = readWorkspaceProfile(config.defaultRoot);
+          return {
+            status: profile.profilePath ? "readable" : "not_saved",
+            project_roots: [config.defaultRoot, ...(profile.allowedRoots ?? [])],
+            access_profile: profile.accessProfile ?? null,
+            legacy_host_scope_roots: profile.hostScopeRoots ?? [],
+            native_unrestricted: profile.unrestrictedHostAccess === true
+          };
+        } catch {
+          return { status: "unavailable", project_roots: [], access_profile: null, legacy_host_scope_roots: [], native_unrestricted: null };
+        }
+      })();
+      const configured = workspaces.listConfiguredRoots().map(entry => ({
+        ...entry,
+        saved_project: saved.status === "unavailable" ? null : saved.status === "readable" && saved.project_roots.some(root => path.relative(root, entry.root) === "")
+      }));
+      const current = workspaces.listOpenedRootStatus(configured);
+      const unchecked = current.filter(workspace => workspace.availability === "unchecked").length;
+      const text = [
+        "# Authorized workspace roots (current launch)",
+        "Volumes and host scopes are access boundaries, not discovered project directories. Exact configured root names or fully qualified paths select a workspace; this listing does not search the filesystem.",
+        ...configured.map(entry => `- ${entry.name}: ${entry.root} [${entry.kind}, ${entry.availability}${entry.selected ? ", selected" : entry.opened ? ", opened" : ", not opened"}${entry.launch_root ? ", launch root" : entry.saved_project === true ? ", saved project preference" : entry.saved_project === false ? ", not a saved project preference" : ", saved preference unknown"}]`),
+        "",
+        "# Saved next-launch project preferences",
+        saved.status === "unavailable" ? "Unavailable; review local settings. Running grants are unchanged." : saved.status === "not_saved" ? "No saved workspace profile; current launch root is shown separately." : saved.project_roots.map(root => "- " + root).join("\n"),
+        "",
+        "# Opened in this MCP session",
+        ...current.map(workspace => `- ${workspace.id}: ${workspace.root} [${workspace.availability}]${workspace.id === selectedWorkspaceId ? " (selected)" : ""}`),
+        ...(unchecked ? [`${unchecked} opened directories were not rechecked in this bounded inventory. Reopen the exact root before use.`] : [])
+      ].join("\n");
       return textResult(text, {
         workspaces: current,
         count: current.length,
-        selected_workspace_id: selectedWorkspaceId
+        selected_workspace_id: selectedWorkspaceId,
+        configured_roots: configured,
+        configured_count: configured.length,
+        opened_availability_unchecked: unchecked,
+        saved_next_launch: saved
       });
     }
   );
@@ -2914,12 +3174,12 @@ export function createCodexProServer(
       annotations: SESSION_READ_ANNOTATIONS,
       _meta: {
         ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Opening current CodexPro workspace...",
-        "openai/toolInvocation/invoked": "Current CodexPro workspace opened"
+        "openai/toolInvocation/invoking": "Opening current CodexPro Full workspace...",
+        "openai/toolInvocation/invoked": "Current CodexPro Full workspace opened"
       }
     },
     async (args) => {
-      const workspace = workspaces.selectDefaultWorkspace();
+      const workspace = workspaces.getWorkspace(args.workspace_id);
       const workspaceConfig = configForWorkspace(workspace);
       const summary = await workspaceSummary(workspaceConfig, guard, workspace, {
         includeTree: parseBool(args.include_tree, false),
@@ -2930,7 +3190,6 @@ export function createCodexProServer(
       });
       return textResult(summary.text, {
         workspace_id: summary.workspaceId,
-        selected_workspace_id: summary.workspaceId,
         selection_scope: "mcp_session",
         cross_session_guidance: "Pass workspace_id explicitly after HTTP/ChatGPT MCP session turnover.",
         root: summary.root,
@@ -2963,7 +3222,8 @@ export function createCodexProServer(
       description:
         "Open and select an allowed local project for this MCP session. Later calls in the same MCP session may omit workspace_id; across new HTTP/ChatGPT MCP sessions, pass the returned workspace_id explicitly or call open_workspace again.",
       inputSchema: {
-        root: z.string().optional().describe("Project directory to open. Omit to use CODEXPRO_ROOT/current working directory. Supports ~/ paths."),
+        root: z.string().optional().describe("Fully qualified native project directory, or ~/ path. Omit all selectors to use the launch root."),
+        name: z.string().optional().describe("Exact directory name of an authorized configured root, including a legacy host scope. Ambiguous names are rejected; use root for exact selection."),
         path: z.string().optional().describe("Alias for root. Useful for clients that naturally send path instead of root."),
         include_tree: z.boolean().optional().describe("Include a compact file tree. Default: true."),
         max_depth: z.number().int().min(1).max(8).optional().describe("Tree depth. Default: 3."),
@@ -2975,15 +3235,12 @@ export function createCodexProServer(
       annotations: SESSION_READ_ANNOTATIONS,
       _meta: {
         ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Opening CodexPro workspace...",
-        "openai/toolInvocation/invoked": "CodexPro workspace opened"
+        "openai/toolInvocation/invoking": "Opening CodexPro Full workspace...",
+        "openai/toolInvocation/invoked": "CodexPro Full workspace opened"
       }
     },
     async (args) => {
-      if (args.root && args.path && args.root !== args.path) {
-        throw new CodexProError("open_workspace accepts either root or path. If both are provided, they must match.");
-      }
-      const workspace = workspaces.openWorkspace(args.root ?? args.path);
+      const workspace = workspaces.getWorkspace(args.workspace_id);
       const workspaceConfig = configForWorkspace(workspace);
       const summary = await workspaceSummary(workspaceConfig, guard, workspace, {
         includeTree: args.include_tree !== false,
@@ -2995,7 +3252,6 @@ export function createCodexProServer(
       });
       return textResult(summary.text, {
         workspace_id: summary.workspaceId,
-        selected_workspace_id: summary.workspaceId,
         selection_scope: "mcp_session",
         cross_session_guidance: "Pass workspace_id explicitly after HTTP/ChatGPT MCP session turnover.",
         root: summary.root,
@@ -3243,7 +3499,7 @@ export function createCodexProServer(
       }
     },
     async (args) => {
-      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const workspace = workspaceForPath(args.workspace_id, args.path ?? ".");
       const result = await repoTree(configForWorkspace(workspace), guard, workspace, {
         path: args.path ?? ".",
         maxDepth: limitInt(args.max_depth, 4, 1, 12),
@@ -3281,7 +3537,7 @@ export function createCodexProServer(
       }
     },
     async (args) => {
-      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const workspace = workspaceForPath(args.workspace_id, args.path ?? ".");
       const result = await searchWorkspace(configForWorkspace(workspace), guard, workspace, {
         query: args.query,
         regex: parseBool(args.regex, false),
@@ -3327,7 +3583,7 @@ export function createCodexProServer(
       }
     },
     async (args) => {
-      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const workspace = workspaceForPath(args.workspace_id, args.path);
       const result = await readTextFile(configForWorkspace(workspace), guard, workspace, args.path, {
         startLine: args.start_line,
         endLine: args.end_line,
@@ -3335,6 +3591,134 @@ export function createCodexProServer(
       });
       const text = `# Read File\n\nPath: ${result.path}\nLines: ${result.startLine}-${result.endLine} of ${result.totalLines}\nBytes: ${result.bytes}\nSHA-256: ${result.sha256}\n\n\`\`\`text\n${result.text}\n\`\`\``;
       return textResult(text, { workspace_id: workspace.id, root: workspace.root, ...result });
+    }
+  );
+
+  registerCodexTool(
+    config,
+    server,
+    "file_info",
+    {
+      title: "File Info",
+      description: "Inspect metadata for one file or directory (type, size, timestamps, permissions, link count, direct-entry count). Metadata only; content is never read and links are not followed. Accepts a workspace-relative path, or an absolute native path when the Unrestricted profile authorizes its host scope.",
+      inputSchema: {
+        workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session."),
+        path: z.string().describe("Workspace-relative path, or an absolute native path when the Unrestricted profile authorizes its host scope.")
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+      _meta: {
+        ...toolCardMeta(),
+        "openai/toolInvocation/invoking": "Inspecting file metadata...",
+        "openai/toolInvocation/invoked": "File metadata inspected"
+      }
+    },
+    async (args) => {
+      const workspace = workspaceForPath(args.workspace_id, args.path);
+      const info = await inspectEntry(configForWorkspace(workspace), guard, workspace, args.path);
+      return textResult(`# File Info\n\nPath: ${info.path}\nType: ${info.type}\nSize: ${info.sizeBytes === null ? "n/a" : info.sizeBytes + " bytes"}\nModified: ${info.modifiedAt ?? "n/a"}\nMode: ${info.mode ?? "n/a"}\nLinks: ${info.links ?? "n/a"}${info.entries !== null ? `\nEntries: ${info.entries}${info.entriesTruncated ? "+ (truncated)" : ""}` : ""}`, { workspace_id: workspace.id, root: workspace.root, ...info });
+    }
+  );
+
+  registerCodexTool(
+    config,
+    server,
+    "create_directory",
+    {
+      title: "Create Directory",
+      description: "Create a directory (including missing parents) with the same guarded validation as write/edit: every component is re-checked before creation, an existing directory is idempotent, and a receipt is recorded. Requires workspace write mode. Accepts a workspace-relative path, or an absolute native path when the Unrestricted profile authorizes its host scope.",
+      inputSchema: {
+        workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session."),
+        path: z.string().describe("Directory to create."),
+        idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key; reuse returns the existing operation instead of repeating the mutation.")
+      },
+      annotations: LOCAL_WRITE_ANNOTATIONS,
+      _meta: {
+        ...toolCardMeta(),
+        "openai/toolInvocation/invoking": "Creating directory...",
+        "openai/toolInvocation/invoked": "Directory created"
+      }
+    },
+    async (args) => {
+      const workspace = workspaceForPath(args.workspace_id, args.path);
+      const result = await createDirectory(configForWorkspace(workspace), guard, operationManagerFor(workspace), workspace, args.path, { idempotencyKey: args.idempotency_key });
+      return textResult(`# Create Directory\n\nPath: ${result.path}\nCreated: ${result.created.length} director${result.created.length === 1 ? "y" : "ies"}${result.created.length ? `\n${result.created.map((created) => "- " + created).join("\n")}` : " (already existed)"}`, { workspace_id: workspace.id, root: workspace.root, ...result });
+    }
+  );
+
+  registerCodexTool(
+    config,
+    server,
+    "move_path",
+    {
+      title: "Move Path",
+      description: "Rename-move a regular file or directory to a non-existing destination on the same volume, with guarded source/destination validation, bounded descendant verification for directories, identity checks before and after the rename, and a receipt. Never overwrites and never crosses volumes. Requires workspace write mode. Accepts workspace-relative paths, or absolute native paths when the Unrestricted profile authorizes their host scope.",
+      inputSchema: {
+        workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session."),
+        source: z.string().describe("Existing file or directory to move."),
+        destination: z.string().describe("Destination path; it must not exist."),
+        idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key; reuse returns the existing operation instead of repeating the mutation.")
+      },
+      annotations: LOCAL_WRITE_ANNOTATIONS,
+      _meta: {
+        ...toolCardMeta(),
+        "openai/toolInvocation/invoking": "Moving path...",
+        "openai/toolInvocation/invoked": "Path moved"
+      }
+    },
+    async (args) => {
+      const workspace = workspaceForPath(args.workspace_id, args.source);
+      // A relative destination sits beside the source in the source's governing
+      // workspace; an absolute destination is governed by its own scope root,
+      // so a move across two authorized Unrestricted workspaces validates both
+      // ends against their own guards and protected-path rules.
+      const destinationWorkspace = path.isAbsolute(expandHome(String(args.destination ?? "")))
+        ? workspaceForPath(args.workspace_id, args.destination)
+        : workspace;
+      const result = await moveEntry(configForWorkspace(workspace), guard, operationManagerFor(workspace), workspace, {
+        source: args.source,
+        destination: args.destination,
+        idempotencyKey: args.idempotency_key,
+        ...(destinationWorkspace !== workspace ? { destinationWorkspace } : {})
+      });
+      return textResult(`# Move Path\n\nSource: ${result.source}\nDestination: ${result.destination}\nOperation: ${result.operationId}`, { workspace_id: workspace.id, root: workspace.root, ...result });
+    }
+  );
+
+  registerCodexTool(
+    config,
+    server,
+    "list_host_processes",
+    {
+      title: "List Host Processes",
+      description: "Read-only OS process listing for the Unrestricted host-maintenance profile: pid, parent pid, name, start time, cumulative CPU seconds and memory per process. Command lines, arguments, environments, executable paths and account names are never collected. This tool never signals or stops anything.",
+      inputSchema: {
+        filter: z.string().max(200).optional().describe("Optional case-insensitive substring filter on the process name."),
+        limit: z.number().int().min(1).max(500).optional().describe("Maximum rows. Default: 100."),
+        sort: z.enum(["cpu", "memory", "pid"]).optional().describe("Sort order. Default: cpu descending.")
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+      _meta: {
+        ...toolCardMeta(),
+        "openai/toolInvocation/invoking": "Listing host processes...",
+        "openai/toolInvocation/invoked": "Host processes listed"
+      }
+    },
+    async (args) => {
+      const snapshot = listHostProcesses(config, {
+        filter: args.filter,
+        limit: args.limit,
+        sort: args.sort
+      });
+      const text = [
+        "# Host Processes",
+        "",
+        snapshot.available
+          ? `${snapshot.total} process${snapshot.total === 1 ? "" : "es"} matched; showing ${snapshot.returned}${snapshot.truncated ? " (truncated)" : ""}${snapshot.incomplete ? "; some fields could not be read" : ""}.`
+          : `Process listing unavailable: ${snapshot.unavailableReason ?? "the OS tool could not be used"}.`,
+        "",
+        snapshot.available ? snapshot.processes.map((row) => `${row.pid}\t${row.parentPid ?? "-"}\t${row.name}\tcpu ${row.cpuSeconds === null ? "-" : row.cpuSeconds.toFixed(1)}s\tmem ${row.memoryBytes === null ? "-" : row.memoryBytes}\t${row.startedAt ?? "-"}`).join("\n") || "No processes matched." : ""
+      ].filter(Boolean).join("\n");
+      return textResult(text, { ...snapshot });
     }
   );
 
@@ -3424,16 +3808,19 @@ export function createCodexProServer(
       if (!prepared) throw new CodexProError(`Unknown or expired change set id: ${args.change_set_id}`);
       if (prepared.workspaceId !== workspace.id) throw new CodexProError("Change set belongs to a different workspace.");
       assertWorkspaceToolPolicy(workspace, "apply_change_set", args, prepared.paths);
-      let receipt;
       let checkpointId: string | undefined;
-      if (prepared.state === "prepared") {
-        const checkpointed = await checkpointedMutation(workspace, prepared.paths, () => applyChangeSet(args.change_set_id));
-        receipt = checkpointed.result;
-        checkpointId = checkpointed.checkpointId;
-      } else {
-        receipt = await applyChangeSet(args.change_set_id);
-      }
-      if (receipt.state === "completed") invalidateWorkspaceDerivedState(workspace.id);
+      const checkpointContext = { config: configForWorkspace(workspace), guard, workspace, store: checkpointStore };
+      const receipt = await applyChangeSet(args.change_set_id, {
+        capture: async (operationId) => {
+          checkpointId = (await createMutationCheckpoint({ ...checkpointContext, paths: prepared.paths, operationId })).id;
+        },
+        finalize: async () => {
+          if (!checkpointId) throw new CodexProError("Change-set checkpoint capture is missing.");
+          await finalizeMutationCheckpoint({ ...checkpointContext, checkpointId });
+        }
+      });
+      if (!receipt.reused && receipt.state === "completed") invalidateWorkspaceDerivedState(workspace.id);
+      if (receipt.reused) return textResult("# Apply Change Set\n\nOriginal operation " + receipt.id + " is " + receipt.state + "; mutation not repeated.", { operation: receipt, change_set: getPreparedChangeSet(args.change_set_id), replayed: true });
       return textResult(`# Apply Change Set\n\nOperation: ${receipt.id}\nState: ${receipt.state}${checkpointId ? `\nCheckpoint: ${checkpointId}` : ""}`, { operation: receipt, change_set: getPreparedChangeSet(args.change_set_id), ...(checkpointId ? { checkpoint_id: checkpointId } : {}) });
     }
   );
@@ -3453,7 +3840,8 @@ export function createCodexProServer(
       const workspaceId = workspaceForRevertOperation(args.operation_id);
       if (workspaceId && workspaceId !== workspace.id) throw new CodexProError("Operation belongs to a different workspace.");
       const receipt = await revertOperation(args.operation_id);
-      invalidateWorkspaceDerivedState(workspace.id);
+      if (!receipt.reused && receipt.state === "completed") invalidateWorkspaceDerivedState(workspace.id);
+      if (receipt.reused) return textResult("# Revert Operation\n\nOriginal operation " + receipt.id + " is " + receipt.state + "; revert not repeated.", { operation: receipt, reverted_operation_id: args.operation_id, replayed: true });
       return textResult(`# Revert Operation\n\nOperation: ${receipt.id}\nState: ${receipt.state}`, { operation: receipt, reverted_operation_id: args.operation_id });
     }
   );
@@ -3464,7 +3852,7 @@ export function createCodexProServer(
     "restore_checkpoint",
     {
       title: "Restore Checkpoint",
-      description: "Restore files touched by one finalized CodexPro checkpoint only when every current file still matches the recorded post-mutation state.",
+      description: "Restore files touched by one finalized CodexPro Full checkpoint only when every current file still matches the recorded post-mutation state.",
       inputSchema: {
         workspace_id: z.string().optional(),
         checkpoint_id: z.string().regex(/^chk_[A-Za-z0-9-]{1,80}$/)
@@ -3516,12 +3904,12 @@ export function createCodexProServer(
       }
     },
     async (args) => {
-      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const workspace = workspaceForPath(args.workspace_id, args.path);
       const resolved = guard.resolve(workspace, args.path, { forWrite: true });
       assertWriteToolAllowed(configForWorkspace(workspace), resolved.relPath);
       const execution = await operationManagerFor(workspace).execute(
-        { kind: "write", idempotencyKey: args.idempotency_key },
-        () => checkpointedMutation(workspace, [resolved.relPath], () => writeTextFile(configForWorkspace(workspace), guard, workspace, args.path, String(args.content ?? ""), {
+        { kind: "write", idempotencyKey: args.idempotency_key, intent: { path: resolved.relPath, content: args.content, createDirs: args.create_dirs !== false, overwrite: args.overwrite !== false, expectedSha256: args.expected_sha256?.toLowerCase() } },
+        () => checkpointedMutation(workspace, [checkpointScopePath(workspace, resolved)], () => writeTextFile(configForWorkspace(workspace), guard, workspace, args.path, String(args.content ?? ""), {
           createDirs: args.create_dirs !== false, overwrite: args.overwrite !== false, expectedSha256: args.expected_sha256
         })),
         (value) => ({ paths: [value.result.path], bytes: value.result.bytes, additions: value.result.diff.additions, deletions: value.result.diff.deletions, afterHashes: { [value.result.path]: value.result.sha256 }, note: `checkpoint ${value.checkpointId}` })
@@ -3571,12 +3959,12 @@ export function createCodexProServer(
       }
     },
     async (args) => {
-      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const workspace = workspaceForPath(args.workspace_id, args.path);
       const resolved = guard.resolve(workspace, args.path, { forWrite: true });
       assertWriteToolAllowed(configForWorkspace(workspace), resolved.relPath);
       const execution = await operationManagerFor(workspace).execute(
-        { kind: "edit", idempotencyKey: args.idempotency_key },
-        () => checkpointedMutation(workspace, [resolved.relPath], () => editTextFile(configForWorkspace(workspace), guard, workspace, args.path, String(args.old_text ?? ""), String(args.new_text ?? ""), {
+        { kind: "edit", idempotencyKey: args.idempotency_key, intent: { path: resolved.relPath, oldText: args.old_text, newText: args.new_text, replaceAll: parseBool(args.replace_all, false), expectedReplacements: args.expected_replacements, expectedSha256: args.expected_sha256?.toLowerCase() } },
+        () => checkpointedMutation(workspace, [checkpointScopePath(workspace, resolved)], () => editTextFile(configForWorkspace(workspace), guard, workspace, args.path, String(args.old_text ?? ""), String(args.new_text ?? ""), {
           replaceAll: parseBool(args.replace_all, false), expectedReplacements: args.expected_replacements, expectedSha256: args.expected_sha256
         })),
         (value) => ({ paths: [value.result.path], bytes: value.result.bytes, additions: value.result.diff.additions, deletions: value.result.diff.deletions, afterHashes: { [value.result.path]: value.result.sha256 }, note: `checkpoint ${value.checkpointId}` })
@@ -3626,10 +4014,11 @@ export function createCodexProServer(
       const patchText = String(args.patch ?? "");
       const touchedPaths = patchTouchedPaths(patchText);
       const execution = await operationManagerFor(workspace).execute(
-        { kind: "apply_patch", idempotencyKey: args.idempotency_key },
-        () => touchedPaths.length
-          ? checkpointedMutation(workspace, touchedPaths, () => applyWorkspacePatch(configForWorkspace(workspace), guard, workspace, patchText))
-          : applyWorkspacePatch(configForWorkspace(workspace), guard, workspace, patchText).then((result) => ({ result, checkpointId: "" })),
+        { kind: "apply_patch", idempotencyKey: args.idempotency_key, intent: { patch: patchText } },
+        () => {
+          assertCompletePatchScope(configForWorkspace(workspace), guard, workspace, patchText, touchedPaths);
+          return checkpointedMutation(workspace, touchedPaths, () => applyWorkspacePatch(configForWorkspace(workspace), guard, workspace, patchText));
+        },
         (value) => ({ paths: value.result.paths, additions: value.result.additions, deletions: value.result.deletions, note: value.checkpointId ? `checkpoint ${value.checkpointId}` : undefined })
       );
       if (execution.replayed || !execution.result) return textResult("# Apply Patch\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; mutation not repeated.", { operation: execution.receipt, replayed: true });
@@ -3695,7 +4084,7 @@ export function createCodexProServer(
       const resolved = guard.resolve(workspace, args.destination, { forWrite: true });
       assertWriteToolAllowed(configForWorkspace(workspace), resolved.relPath);
       const execution = await operationManagerFor(workspace).execute(
-        { kind: "import_file", idempotencyKey: args.idempotency_key },
+        { kind: "import_file", idempotencyKey: args.idempotency_key, intent: { file: args.file, destination: resolved.relPath, overwrite: args.overwrite === true, expectedSha256: args.expected_sha256?.toLowerCase() } },
         () => importAttachmentFile(configForWorkspace(workspace), guard, workspace, {
           file: args.file, destination: String(args.destination ?? ""), overwrite: args.overwrite === true, expectedSha256: args.expected_sha256
         }),
@@ -3824,7 +4213,7 @@ export function createCodexProServer(
     {
       title: "Start Goal",
       description: "Start an approved Goal in a detached Git worktree. The detached worker may survive this MCP session and stops at the review boundary.",
-      inputSchema: { workspace_id: z.string().optional(), goal_id: z.string(), session_id: z.string().optional().describe("Required when this CodexPro profile uses a Bash session guard.") },
+      inputSchema: { workspace_id: z.string().optional(), goal_id: z.string(), session_id: z.string().optional().describe("Required when this CodexPro Full profile uses a Bash session guard.") },
       annotations: BASH_ANNOTATIONS
     },
     async (args) => {
@@ -4132,7 +4521,7 @@ export function createCodexProServer(
       const destination = guard.resolve(workspace, String(args.destination ?? ""), { forWrite: true });
       assertWriteToolAllowed(workspaceConfig, destination.relPath);
       const execution = await operationManagerFor(workspace).execute(
-        { kind: "extract_archive", idempotencyKey: args.idempotency_key },
+        { kind: "extract_archive", idempotencyKey: args.idempotency_key, intent: { archivePath: guard.resolve(workspace, args.path).relPath, destination: destination.relPath } },
         () => extractArchive(workspaceConfig, guard, workspace, { archivePath: String(args.path ?? ""), destination: destination.relPath }),
         (value) => ({ paths: [value.path], bytes: value.expandedBytes, items: value.entries })
       );
@@ -4162,6 +4551,190 @@ export function createCodexProServer(
     }
   );
 
+  // Operator approval flow for verdict-path commands (Full/Unrestricted): an
+  // approval is bound fail-closed to the exact command text, the bound tool
+  // type, the canonical execution cwd, the normalized execution arguments, the
+  // pinned filesystem target identities (content hashes, directory-object
+  // identities), the effective execution context (Git HEAD digest for Git
+  // verdicts), the operation identity, the workspace root identity and the
+  // policy fingerprint. A previously approved unconsumed record is consumed
+  // (with full binding and live target re-verification inside the record
+  // lock) so the retried command proceeds; a stale context voids the record.
+  // Otherwise a pending approval and its loopback confirmation server are
+  // created. The confirmation credential is delivered on the local machine's
+  // console (stderr) only — never in model-visible tool output — and the
+  // decision only ever comes from the loopback page, never from model text,
+  // tool arguments or prompt content.
+  const approvalTargetPin = async (targetPath: string, kind: "file" | "directory", consequential: boolean): Promise<CommandApprovalTarget> => {
+    if (kind === "directory") {
+      const pin: CommandApprovalTarget = { path: targetPath, kind, identity: captureDirectoryIdentity(targetPath), sha256: null, sizeBytes: null };
+      if (consequential) {
+        // APR-03: a consequential directory target also pins its depth-1
+        // material snapshot (membership, kinds and file sizes, bounded at 64
+        // entries) so descendant changes between approval and execution void
+        // the approval; practical cleanup stays available for bounded sets.
+        const names = await fsp.readdir(targetPath);
+        if (names.length > 64) {
+          throw new Error(`Approval refused: directory ${targetPath} contains more than 64 entries; enumerate and approve the contents in smaller reviewed steps.`);
+        }
+        const children: { name: string; directory: boolean; sizeBytes: number | null }[] = [];
+        for (const name of names) {
+          const stat = await fsp.lstat(path.join(targetPath, name));
+          children.push({ name, directory: stat.isDirectory(), sizeBytes: stat.isDirectory() ? null : Number(stat.size) });
+        }
+        pin.children = children;
+      }
+      return pin;
+    }
+    const stat = await fsp.lstat(targetPath);
+    if (stat.size > 268_435_456) {
+      throw new Error(`Approval refused: target ${targetPath} exceeds the 268435456 byte approval binding bound; remove or split the target.`);
+    }
+    const hash = createHash("sha256");
+    const stream = fs.createReadStream(targetPath);
+    for await (const chunk of stream) hash.update(chunk);
+    return { path: targetPath, kind, identity: captureFileObjectIdentity(targetPath), sha256: hash.digest("hex"), sizeBytes: stat.size };
+  };
+  // Resolves the classifier's typed affected entries into bound target
+  // identities. "path" operands are pinned whether present (content hash for
+  // files within the bound, directory-object identity for directories) or
+  // absent; "display" words (registry keys, service names, cache markers)
+  // stay display-only on the confirmation page. When no path operand binds,
+  // the execution context itself is pinned so non-filesystem verdicts
+  // (Registry, services, package caches) still create complete, verifiable
+  // approvals. Symbolic links refuse approval fail-closed.
+  const commandApprovalTargets = async (commandCwdAbs: string, classification: CommandClassification): Promise<CommandApprovalTarget[]> => {
+    if (classification.affected.length > 16) {
+      throw new Error("Approval refused: approval target set exceeds the 16-target bound; split the command into separately approvable steps.");
+    }
+    const consequential = classification.category === "file_removal" || classification.category === "directory_cleanup" ||
+      classification.category === "destructive_synchronization" || classification.category === "git_maintenance";
+    const targets: CommandApprovalTarget[] = [];
+    for (const entry of classification.affected) {
+      if (entry.binding !== "path") continue;
+      const candidate = path.resolve(commandCwdAbs, entry.word);
+      const stat = await fsp.lstat(candidate).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (stat === null) {
+        targets.push({ path: candidate, kind: "absent", identity: null, sha256: null, sizeBytes: null });
+        continue;
+      }
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Approval refused: target ${candidate} is a symbolic link; resolve the real path first.`);
+      }
+      const kind = stat.isDirectory() ? "directory" as const : stat.isFile() ? "file" as const : null;
+      if (kind === null) {
+        throw new Error(`Approval refused: target ${candidate} is not a regular file or directory.`);
+      }
+      if (targets.some(existing => existing.path.toLowerCase() === candidate.toLowerCase())) continue;
+      targets.push(await approvalTargetPin(candidate, kind, consequential));
+    }
+    if (targets.length === 0) {
+      targets.push({
+        path: commandCwdAbs,
+        kind: "directory",
+        identity: captureDirectoryIdentity(commandCwdAbs),
+        sha256: null,
+        sizeBytes: null
+      });
+    }
+    return targets;
+  };
+  // Effective execution context beyond targets: for Git verdicts the pinned
+  // HEAD state; null when no Git repository applies. Validated against the
+  // record inside the lock at consumption.
+  const gitContextDigest = (workspaceConfig: CodexProConfig, commandCwdAbs: string, category: string): string | null => {
+    if (category !== "git_maintenance") return null;
+    // APR-05: probe through the CONFIGURED git executable via the same
+    // mechanism every git operation uses, and separate the three honest
+    // outcomes: no repository (no context to bind), an unborn repository
+    // (bind the empty state), and a failed inspection (fail closed — a
+    // consequential Git operation requires trustworthy state evidence).
+    const executable = resolveGitExecutable(workspaceConfig) ?? "git";
+    const inside = spawnSync(executable, ["rev-parse", "--is-inside-work-tree"], { cwd: commandCwdAbs, encoding: "utf8", windowsHide: true, timeout: 5000 });
+    if (inside.error) throw new Error(`Approval refused: the repository state could not be verified (git probe failed to start).`);
+    const verdict = String(inside.stdout ?? "").trim();
+    if (inside.status === 0 && verdict === "true") {
+      const head = spawnSync(executable, ["rev-parse", "HEAD"], { cwd: commandCwdAbs, encoding: "utf8", windowsHide: true, timeout: 5000 });
+      if (head.error) throw new Error(`Approval refused: the repository state could not be verified (git probe failed to start).`);
+      const commit = String(head.stdout ?? "").trim();
+      if (/^[0-9a-f]{40,64}$/.test(commit)) return createHash("sha256").update(`HEAD:${commit}`).digest("hex");
+      // Only git's own unborn-HEAD signature may bind the empty state; any
+      // other failed HEAD inspection (locked, corrupt, unreadable) fails
+      // closed so a changed repository can never pass as unchanged.
+      const headError = String(head.stderr ?? "");
+      if (head.status !== 0 && !commit && /ambiguous argument|unknown revision|bad revision/i.test(headError)) {
+        return createHash("sha256").update("HEAD:unborn").digest("hex");
+      }
+      throw new Error(`Approval refused: the repository state could not be verified (git HEAD inspection failed).`);
+    }
+    if (inside.status === 0 && verdict === "false") return null;
+    if (/not a git repository/i.test(String(inside.stderr ?? ""))) return null;
+    throw new Error(`Approval refused: the repository state could not be verified (git exited ${inside.status}).`);
+  };
+  const resolveCommandApproval = async (
+    workspace: Workspace,
+    workspaceConfig: CodexProConfig,
+    toolName: "bash" | "start_workspace_process",
+    command: string,
+    commandCwdAbs: string,
+    executionArguments: CommandApprovalArguments,
+    classification: CommandClassification,
+    operationId?: string
+  ): Promise<{ approved: { advisories: SafetyAdvisory[] } } | { pending: { approvalId: string; expiresAt: string; category: string; reason: string } }> => {
+    const identity = captureWorkspaceRootIdentity({ root: workspace.root });
+    const policySha256 = policyRegistry.ensure(workspace.root).sha256 ?? null;
+    const contextSha256 = gitContextDigest(workspaceConfig, commandCwdAbs, classification.category);
+    // APR-04: the resolved runtime and the effective access profile bind the
+    // approval to the exact execution authority; a profile or runtime change
+    // makes every outstanding approval stale.
+    const runtimeName = String(resolveBashRuntime(workspaceConfig).runtime);
+    const accessProfile = String(workspaceConfig.accessProfile ?? "unknown");
+    const bindingTargets = await commandApprovalTargets(commandCwdAbs, classification);
+    const binding = { command, root: workspace.root, identity, policySha256, toolName, cwd: commandCwdAbs, executionArguments, targets: bindingTargets, contextSha256, runtimeName, accessProfile, operationId };
+    const approvedId = await findApprovedUnconsumedByBinding(binding);
+    if (approvedId !== null) {
+      try {
+        await consumeApproval(approvedId, binding);
+      } catch (error) {
+        // A moved repository HEAD is a stale request, not a mismatched retry:
+        // invalidate the record so the operator sees one truthful outcome.
+        if (/execution context does not match/.test(error instanceof Error ? error.message : "")) {
+          await voidApproval(approvedId, "repository state changed since approval").catch(() => {});
+          throw new Error(`Approval refused: the repository state changed since approval; request a new approval.`);
+        }
+        throw error;
+      }
+      return { approved: { advisories: classification.advisories } };
+    }
+    const approval = await createHookCommandApproval({
+      root: workspace.root,
+      identity,
+      toolName,
+      cwd: commandCwdAbs,
+      executionArguments,
+      command,
+      dialect: workspaceConfig.bashRuntime === "powershell" ? "ps" : workspaceConfig.bashRuntime === "cmd" ? "cmd" : "sh",
+      targets: bindingTargets,
+      affected: classification.affected.map(entry => entry.word),
+      policySha256,
+      contextSha256,
+      runtimeName,
+      accessProfile,
+      ...(operationId !== undefined ? { operationId } : {}),
+      category: classification.category,
+      reason: classification.reason
+    });
+    const session = await startApprovalConfirmationServer(approval.approvalId);
+    // The token-bearing confirmation URL is a local operator credential: it is
+    // announced on the server console only and never returned in tool output.
+    process.stderr.write(`[codexpro] Approval ${approval.approvalId} awaiting operator decision: ${session.url}\n`);
+    void session.decision.catch(() => {});
+    return { pending: { approvalId: approval.approvalId, expiresAt: approval.expiresAt, category: classification.category, reason: classification.reason } };
+  };
+
   registerCodexTool(
     config,
     server,
@@ -4170,14 +4743,14 @@ export function createCodexProServer(
       title: "Bash",
       description:
         config.bashMode === "full"
-          ? "Full Bash access is enabled for this explicitly trusted local workspace. Run shell commands needed to fulfill the user's request, including project scripts, Git operations, and local developer CLIs. The safe-Bash allowlist does not apply in full mode; selected destructive direct commands are blocked by Full Access accident guards. Prefer dedicated CodexPro tools when they provide the same operation more precisely, and continue to respect user, project, and platform safety/authorization boundaries."
+          ? "Full Bash access is enabled for this explicitly trusted local workspace. Run shell commands needed to fulfill the user's request, including project scripts, Git operations, and local developer CLIs. The safe-Bash allowlist does not apply in full mode; selected destructive direct commands are held for an explicit operator approval — the result carries the approval id and a loopback confirmation page — while the highest destructive operations, protected security state and unresolved targets remain hard-blocked. Prefer dedicated CodexPro Full tools when they provide the same operation more precisely, and continue to respect user, project, and platform safety/authorization boundaries."
           : "Run one allowlisted verification command in the workspace, such as tests, build, lint, typecheck, or a project script. Do not use for git status/diff or file inspection; use show_changes, tree, search, and read instead. Do not chain commands with &&, pipes, redirects, or shell file readers.",
       inputSchema: {
         workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session."),
         command: z.string().min(1).max(MAX_BASH_COMMAND_UTF16).describe("Command to run. Long native Windows Bash commands use framed stdin; the full command is checked before execution."),
         transcript: z.enum(["auto", "compact", "full"]).optional().describe("Per-command output presentation override, without changing the workspace default: auto expands failed or abnormally terminated commands; compact always summarizes; full includes retained stdout/stderr. Omit to use the configured default (auto by default). Choose full when successful command output itself is diagnostic evidence; inspect existing structured output before repeating a command."),
         session_id: z.string().optional().describe(config.requireBashSession && config.bashSessionId ? `Required bash session id for this server: ${config.bashSessionId}.` : "Optional bash session id. If configured on the server, a provided value must match it."),
-        cwd: z.string().optional().describe("Working directory relative to workspace root. Default: ."),
+        cwd: z.string().optional().describe("Working directory relative to workspace root. Default: . An absolute native path is honored when the Unrestricted profile authorizes its host scope."),
         timeout_ms: z
           .number()
           .int()
@@ -4190,11 +4763,49 @@ export function createCodexProServer(
       annotations: BASH_ANNOTATIONS
     },
     async (args) => {
-      const workspace = workspaces.getWorkspace(args.workspace_id);
+      const workspace = workspaceForPath(args.workspace_id, args.cwd);
       const workspaceConfig = configForWorkspace(workspace);
+      // Verdict-path commands that need an operator decision are routed through
+      // the approval flow before any receipt exists; the approval is bound to
+      // the exact command text, workspace identity and policy fingerprint, and
+      // the retried command only proceeds when that approval matches and has
+      // not been consumed.
+      const commandText = String(args.command ?? "");
+      const commandCwdAbs = guard.resolve(workspace, args.cwd ?? ".").absPath;
+      const classification = bashVerdictPathActive(workspaceConfig)
+        ? classifyBashCommandForCaller(workspaceConfig, commandText, commandCwdAbs)
+        : null;
+      let approvedCommand: { advisories: SafetyAdvisory[] } | undefined;
+      if (classification !== null && classification.verdict === "require_approval") {
+        // Idempotent receipts are reconciled BEFORE approval is requested or
+        // consumed: an existing receipt replays honestly through execute()
+        // below instead of demanding a second approval for an operation that
+        // already ran or already failed. Conflicting or retired keys fall
+        // through and raise the identical reconciliation error in execute().
+        const reconciled = args.idempotency_key !== undefined
+          ? await operationManagerFor(workspace).findReconcilableReceipt("bash", args.idempotency_key).catch(() => null)
+          : null;
+        if (reconciled === null) {
+          // Normalized exactly like the receipt intent below so retries bind
+          // identically regardless of optional-argument omission.
+          const effectiveTimeoutMs = Math.max(1000, Math.min(args.timeout_ms ?? 30000, workspaceConfig.maxBashTimeoutMs));
+          const approvalOperationId = args.idempotency_key !== undefined
+            ? `bash_${createHash("sha256").update(args.idempotency_key).digest("hex").slice(0, 24)}`
+            : undefined;
+          const outcome = await resolveCommandApproval(workspace, workspaceConfig, "bash", commandText, commandCwdAbs, { timeoutMs: effectiveTimeoutMs, sessionId: args.session_id ?? null }, classification, approvalOperationId);
+          const pending = "pending" in outcome ? outcome.pending : undefined;
+          if (pending !== undefined) {
+            return textResult(
+              `# Command approval required\n\nThis command needs an operator decision before it can run. The confirmation link is printed to the local CodexPro Full server console; it is a local operator credential and is never shown to the model. After approving or denying there, re-run the exact same command; the retry proceeds only when the operator approved this exact command, working directory, arguments and unchanged targets.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
+              { approval_required: true, approval_id: pending.approvalId, expires_at: pending.expiresAt, category: pending.category, reason: pending.reason, command: commandText }
+            );
+          }
+          approvedCommand = { advisories: classification.advisories };
+        }
+      }
       const execution = await operationManagerFor(workspace).execute(
-        { kind: "bash", idempotencyKey: args.idempotency_key },
-        () => runBash(workspaceConfig, guard, workspace, String(args.command ?? ""), { cwd: args.cwd, timeoutMs: args.timeout_ms, sessionId: args.session_id }),
+        { kind: "bash", idempotencyKey: args.idempotency_key, intent: { command: args.command, cwd: guard.resolve(workspace, args.cwd ?? ".").relPath, timeoutMs: Math.max(1000, Math.min(args.timeout_ms ?? 30000, workspaceConfig.maxBashTimeoutMs)), sessionId: args.session_id } },
+        () => runBash(workspaceConfig, guard, workspace, String(args.command ?? ""), { cwd: args.cwd, timeoutMs: args.timeout_ms, sessionId: args.session_id, approvedCommand: approvedCommand }),
         (value) => ({ durationMs: value.durationMs, exitCode: value.exitCode })
       );
       if (execution.replayed || !execution.result) return textResult("# Bash\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; command not repeated.", { operation: execution.receipt, replayed: true });
@@ -4219,7 +4830,7 @@ export function createCodexProServer(
   registerCodexTool(config, server, "codegraph_sync", {
     title:"CodeGraph Sync",description:"Explicitly sync an already installed and enabled CodeGraph index. Never installs or initializes CodeGraph.",
     inputSchema:{workspace_id:z.string().optional(),idempotency_key:z.string().min(1).max(256).optional()},annotations:LOCAL_WRITE_ANNOTATIONS
-  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);const execution=await operationManagerFor(workspace).execute({kind:"codegraph_sync",idempotencyKey:args.idempotency_key},()=>syncCodeGraph(configForWorkspace(workspace),workspace),()=>({note:"CodeGraph index synced"}));return textResult(`# CodeGraph Sync\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
+  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);const execution=await operationManagerFor(workspace).execute({kind:"codegraph_sync",idempotencyKey:args.idempotency_key,intent:{}},()=>syncCodeGraph(configForWorkspace(workspace),workspace),()=>({note:"CodeGraph index synced"}));return textResult(`# CodeGraph Sync\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
 
   registerCodexTool(config, server, "git_history", {
     title: "Git History", description: "Read bounded structured commit history, optionally scoped to one guarded workspace path.",
@@ -4864,12 +5475,19 @@ export function createCodexProServer(
         const rows = result.sessions.length
           ? result.sessions.map((session) => `- ${session.session_id}  ${session.title || "(untitled)"}${session.project_dir ? `  cwd=${session.project_dir}` : ""}`).join("\n")
           : "- No Codex sessions found.";
-        const text = `# Codex Sessions\n\nCodex dir: ${result.codex_dir}\nMode: ${config.codexSessions}\nTotal matched: ${result.total_found}\n\n${rows}`;
+        const omittedParts = [
+          ...(result.omitted.capped ? [`${result.omitted.capped} entr${result.omitted.capped === 1 ? "y" : "ies"} beyond the scan caps`] : []),
+          ...(result.omitted.unparsable ? [`${result.omitted.unparsable} unparsable session file${result.omitted.unparsable === 1 ? "" : "s"}`] : []),
+          ...(result.omitted.subagent ? [`${result.omitted.subagent} subagent session${result.omitted.subagent === 1 ? "" : "s"}`] : [])
+        ];
+        const text = `# Codex Sessions\n\nCodex dir: ${result.codex_dir}\nMode: ${config.codexSessions}\nTotal matched: ${result.total_found}\n${omittedParts.length ? `\nListing incomplete: ${omittedParts.join(", ")} omitted; the results are not the complete set.\n` : ""}\n${rows}`;
         return textResult(text, {
           codex_dir: result.codex_dir,
           roots: result.roots,
           sessions: result.sessions,
           total_found: result.total_found,
+          omitted: result.omitted,
+          complete: result.complete,
           codex_sessions_mode: config.codexSessions
         });
       }
@@ -4917,12 +5535,14 @@ export function createCodexProServer(
             messages: result.messages,
             message_count: result.messages.length,
             truncated: result.truncated,
+            malformed_records: result.malformed_records,
             direction: result.direction,
             cursor: result.cursor,
             resume_cursor: result.resume_cursor,
             next_cursor: result.next_cursor ?? null,
             has_more: result.has_more,
             source_size_bytes: result.source_size_bytes,
+            ...(result.duplicate_candidates ? { duplicate_candidates: result.duplicate_candidates } : {}),
             observation: result.observation,
             codex_sessions_mode: config.codexSessions
           });
@@ -4959,7 +5579,7 @@ export function createCodexProServer(
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
       const execution = await operationManagerFor(workspace).execute(
-        { kind: "handoff_to_agent", idempotencyKey: args.idempotency_key },
+        { kind: "handoff_to_agent", idempotencyKey: args.idempotency_key, intent: { agent: args.agent ?? "custom", agentName: args.agent_name, model: args.model, title: cleanOneLine(args.title, "Agent implementation plan"), plan: args.plan, append: parseBool(args.append, false) } },
         () => writeAgentHandoff(configForWorkspace(workspace), guard, workspace, {
           agent: args.agent ?? "custom", agentName: args.agent_name, model: args.model,
           title: cleanOneLine(args.title, "Agent implementation plan"), plan: String(args.plan ?? ""),
@@ -5027,7 +5647,7 @@ ${result.prompt}
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
       const execution = await operationManagerFor(workspace).execute(
-        { kind: "handoff_to_codex", idempotencyKey: args.idempotency_key },
+        { kind: "handoff_to_codex", idempotencyKey: args.idempotency_key, intent: { title: cleanOneLine(args.title, "Codex implementation plan"), plan: args.plan, append: parseBool(args.append, false) } },
         () => writeAgentHandoff(configForWorkspace(workspace), guard, workspace, {
           agent: "codex", title: cleanOneLine(args.title, "Codex implementation plan"), plan: String(args.plan ?? ""),
           append: parseBool(args.append, false), eventName: "handoff_to_codex"
@@ -5075,7 +5695,7 @@ ${result.prompt}
   registerCodexTool(config, server, "read_codex_session_around", {
     title:"Read Codex Session Around",description:"Read a bounded message window around a byte anchor returned by search_codex_session.",
     inputSchema:{session_id:z.string().optional(),source_path:z.string().optional(),anchor:z.number().int().min(0),before_messages:z.number().int().min(0).max(100).optional(),after_messages:z.number().int().min(1).max(120).optional(),max_total_bytes:z.number().int().min(4000).max(400000).optional(),exclude_tool_outputs:z.boolean().optional(),max_tool_output_bytes:z.number().int().min(0).max(400000).optional()},annotations:SESSION_READ_ANNOTATIONS
-  }, async(args)=>{const result=await readCodexSessionAround(config,{sessionId:args.session_id,sourcePath:args.source_path,anchor:args.anchor,beforeMessages:args.before_messages,afterMessages:args.after_messages,maxTotalBytes:args.max_total_bytes,excludeToolOutputs:args.exclude_tool_outputs,maxToolOutputBytes:args.max_tool_output_bytes});return textResult(result.text,{session:result.session,messages:result.messages,truncated:result.truncated,anchor:result.cursor,source_size_bytes:result.source_size_bytes});});
+  }, async(args)=>{const result=await readCodexSessionAround(config,{sessionId:args.session_id,sourcePath:args.source_path,anchor:args.anchor,beforeMessages:args.before_messages,afterMessages:args.after_messages,maxTotalBytes:args.max_total_bytes,excludeToolOutputs:args.exclude_tool_outputs,maxToolOutputBytes:args.max_tool_output_bytes});return textResult(result.text,{session:result.session,messages:result.messages,truncated:result.truncated,malformed_records:result.malformed_records,anchor:result.cursor,requested_anchor:result.requested_anchor,before_messages:result.before_messages,after_messages:result.after_messages,source_size_bytes:result.source_size_bytes,...(result.duplicate_candidates?{duplicate_candidates:result.duplicate_candidates}:{})});});
 
   return server;
 }

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import os from 'node:os';
+import { realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import iconv from 'iconv-lite';
 import { PathGuard } from '../dist/guard.js';
 import { bashInvocationArgs, prepareBashInvocation, MAX_BASH_COMMAND_UTF16, decodeBashOutput, resolveBashRuntime, runBash, makeRestrictedBashEnv } from '../dist/bashOps.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 // Both one-shot and managed host processes use this launcher argument builder.
 const native = { runtime: 'native-bash', executable: 'bash.exe' };
@@ -105,7 +105,7 @@ if (process.platform === 'win32') {
     assert.match(rejectedAutoWsl.error || '', /WSL launcher/i);
   }
 
-  const rootRaw = await mkdtemp(path.join(os.tmpdir(), 'codexpro-bash-encoding-'));
+  const rootRaw = await fixtureDir('codexpro-bash-encoding-');
   const root = await realpath(rootRaw);
   try {
     // Native Windows driver and tool discovery needs the standard installation
@@ -118,7 +118,9 @@ if (process.platform === 'win32') {
     const invalid = makeRestrictedBashEnv({ inheritEnv: false }, { ProgramFiles: 'relative', ProgramW6432: path.join(root,'missing') });
     assert.equal(invalid.ProgramFiles, undefined);
     assert.equal(invalid.ProgramW6432, undefined);
-    const config = { bashMode: 'full', maxBashTimeoutMs: 10_000, maxOutputBytes: 100_000, maxBashObservedOutputBytes: 1_000_000, inheritEnv: true, blockedGlobs: [] };
+    // The guard protects runtime state in every profile, so it needs the complete set of runtime directories.
+    const runtimeDirs = Object.fromEntries(['codexDir', 'operationDir', 'checkpointDir', 'activityDir', 'projectTrustDir', 'goalDir', 'jobDir', 'batchDir'].map(name => [name, path.join(rootRaw, 'codexpro-state', name)]));
+    const config = { ...runtimeDirs, bashMode: 'full', maxBashTimeoutMs: 10_000, maxOutputBytes: 100_000, maxBashObservedOutputBytes: 1_000_000, inheritEnv: true, blockedGlobs: [] };
     const workspace = { id: 'encoding-smoke', root, openedAt: new Date().toISOString() };
     const stdoutText = `GBK stdout ${zh}`.repeat(8);
     const stderrText = `UTF-16LE stderr ${zh}`;

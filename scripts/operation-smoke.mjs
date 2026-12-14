@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fixtureDir } from './smoke-fixtures.mjs';
 import { loadConfig } from '../dist/config.js';
 import { PathGuard, WorkspaceManager } from '../dist/guard.js';
 import { sha256, editTextFile } from '../dist/fsOps.js';
 import { OperationStore } from '../dist/operations/store.js';
-import { OperationManager } from '../dist/operations/manager.js';
+import { OperationManager, assertCompletedReplay } from '../dist/operations/manager.js';
 import { ResourceBudget, OperationBudgetError } from '../dist/operations/budget.js';
 import { withWorkspaceLease } from '../dist/operations/locks.js';
 import { prepareChangeSet, applyChangeSet, revertOperation } from '../dist/operations/changesets.js';
@@ -44,26 +46,51 @@ class McpClient {
     return new Promise((resolve,reject)=>{ const timer=setTimeout(()=>reject(new Error(`timeout waiting for ${method}`)),15000); timer.unref(); this.pending.set(id,{resolve,reject,timer}); });
   }
   notify(method,params={}) { this.child.stdin.write(JSON.stringify({jsonrpc:'2.0',method,params})+'\n'); }
-  close(){ this.child.kill('SIGTERM'); }
+  async close(){ if(this.child.exitCode!==null||this.child.signalCode!==null) return; const exited=once(this.child,'exit'); this.child.kill('SIGTERM'); await exited; }
 }
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-operation-'));
-const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-operation-state-'));
+const root = await fixtureDir('codexpro-operation-');
+const stateDir = await fixtureDir('codexpro-operation-state-');
 const config = loadConfig(['--root', root, '--allow-root', root, '--write', 'workspace', '--tool-mode', 'full']);
 const workspaces = new WorkspaceManager(config);
 const workspace = workspaces.selectDefaultWorkspace();
 const guard = new PathGuard(config);
 const store = new OperationStore({ baseDir: stateDir, maxReceipts: 32 });
-const manager = new OperationManager(store, workspace.id);
-const started = await manager.start({ kind: 'write', idempotencyKey: 'lost-response-1' });
+const manager = new OperationManager(store, workspace);
+const intent = { path: 'demo.txt', content: 'first' };
+const started = await manager.start({ kind: 'write', idempotencyKey: 'lost-response-1', intent });
 assert(started.state === 'started' && !started.reused, 'new operation did not start');
 const completed = await manager.complete(started.id, { paths: ['demo.txt'], bytes: 12, note: 'completed safely' });
 assert(completed.state === 'completed', 'operation did not complete');
-const recoveredManager = new OperationManager(new OperationStore({ baseDir: stateDir, maxReceipts: 32 }), workspace.id);
-const replayed = await recoveredManager.start({ kind: 'write', idempotencyKey: 'lost-response-1' });
+const recoveredManager = new OperationManager(new OperationStore({ baseDir: stateDir, maxReceipts: 32 }), workspace);
+const replayed = await recoveredManager.start({ kind: 'write', idempotencyKey: 'lost-response-1', intent: {content:'first',path:'demo.txt'} });
 assert(replayed.id === completed.id && replayed.state === 'completed' && replayed.reused, 'idempotency did not recover completed operation');
 const recoveredStatus = await recoveredManager.status(completed.id);
 assert(recoveredStatus?.state === 'completed', 'completed operation was not durable across manager recreation');
+assert(/^[a-f0-9]{64}$/.test(recoveredStatus.intentHash), 'intent hash was not durable');
+let mismatchRuns=0;
+for(const conflicting of [{path:'demo.txt',content:'other'},{path:'other.txt',content:'first'}]){
+  await rejects(()=>recoveredManager.execute({kind:'write',idempotencyKey:'lost-response-1',intent:conflicting},async()=>{mismatchRuns++;}),/idempotency key conflict/i,'conflicting retry');
+}
+assert(mismatchRuns===0,'conflicting retry executed');
+let runs=0;
+const same={kind:'write',idempotencyKey:'concurrent-retry',intent:{path:'concurrent.txt',content:'once'}};
+const concurrent=await Promise.all([manager,recoveredManager].map(m=>m.execute(same,async()=>{runs++;await new Promise(r=>setTimeout(r,25));return 'once'})));
+assert(runs===1 && concurrent[0].receipt.id===concurrent[1].receipt.id,'concurrent retry executed twice');
+const failedRequest={kind:'write',idempotencyKey:'failed-retry',intent:{path:'failed.txt'}};
+await rejects(()=>manager.execute(failedRequest,async()=>{throw Error('fixture failure')}),/fixture failure/,'first failure');
+const failedReplay=await recoveredManager.execute(failedRequest,async()=>{throw Error('failed operation repeated')});
+assert(failedReplay.replayed&&failedReplay.receipt.state==='failed','failed retry must preserve original failure');
+assert(failedReplay.receipt.error?.message==='fixture failure','failed replay lost its recorded error summary');
+await store.save({...completed,intentHash:undefined});
+await rejects(()=>recoveredManager.start({kind:'write',idempotencyKey:'lost-response-1',intent}),/historical intent is unverified/i,'unbound legacy retry');
+await store.save(completed);
+// Honest replay gate: only a completed receipt may surface as an ordinary
+// replay. A failed receipt must expose its recorded error and an unfinished
+// (started) receipt must demand reconciliation; neither may look like success.
+assertCompletedReplay(completed);
+await rejects(()=>assertCompletedReplay(failedReplay.receipt),/recorded as failed.*fixture failure/i,'failed replay honesty');
+await rejects(()=>assertCompletedReplay({...started,reused:true}),/still started.*reconcil/i,'started replay honesty');
 
 const secretMarker = 'sk-test-secret-operation-marker-1234567890';
 const sensitive = await manager.start({ kind: 'diagnostic' });
@@ -71,6 +98,71 @@ await manager.complete(sensitive.id, { note: `OPENAI_API_KEY=${secretMarker}`, p
 const journalText = await readAllFiles(stateDir);
 assert(!journalText.includes(secretMarker), 'operation journal persisted a raw secret');
 assert(!journalText.includes('OPENAI_API_KEY='), 'operation journal persisted secret-bearing detail');
+
+// Retention must never discard an unfinished operation under terminal churn.
+const retentionStore=new OperationStore({baseDir:path.join(stateDir,'retention'),maxReceipts:8});
+const retentionManager=new OperationManager(retentionStore,workspace);
+const pending=await retentionManager.start({kind:'write',idempotencyKey:'pending',intent:{path:'pending.txt'}});
+for(let i=0;i<12;i++){
+  const receipt=await retentionManager.start({kind:'write',idempotencyKey:'churn-'+i,intent:{i}});
+  await retentionManager.complete(receipt.id);
+  await new Promise(r=>setTimeout(r,2));
+}
+assert((await retentionManager.status(pending.id))?.state==='started','retention pruned unfinished operation');
+const pendingReplay=await retentionManager.start({kind:'write',idempotencyKey:'pending',intent:{path:'pending.txt'}});
+assert(pendingReplay.id===pending.id&&pendingReplay.reused,'unfinished retry lost its original receipt');
+await retentionManager.complete(pending.id);
+await rejects(()=>retentionManager.start({kind:'write',idempotencyKey:'churn-0',intent:{i:0}}),/expired|retired/i,'expired retry evidence');
+const restartedRetention=new OperationManager(new OperationStore({baseDir:retentionStore.baseDir,maxReceipts:8}),workspace);
+await rejects(()=>restartedRetention.start({kind:'write',idempotencyKey:'churn-0',intent:{i:0}}),/expired|retired/i,'expired retry after restart');
+
+// Two separate runtimes share a store. Widen the lookup-to-save interval
+// deliberately so process-local leases alone cannot satisfy this test.
+const crossBase=path.join(stateDir,'cross-process');
+const marker=path.join(root,'cross-process.marker');
+const childSource=[
+  'import fs from "node:fs/promises";',
+  'import {OperationStore} from "./dist/operations/store.js";',
+  'import {OperationManager} from "./dist/operations/manager.js";',
+  'const [base,root,id,marker]=process.argv.slice(1);',
+  'const store=new OperationStore({baseDir:base,maxReceipts:8});',
+  'const find=store.findByIdempotencyHash.bind(store);',
+  'store.findByIdempotencyHash=async(...args)=>{const result=await find(...args);await new Promise(r=>setTimeout(r,500));return result;};',
+  'const manager=new OperationManager(store,{id,root});',
+  'const result=await manager.execute({kind:"write",idempotencyKey:"cross-process",intent:{path:"marker"}},async()=>{await fs.appendFile(marker,"once;");});',
+  'console.log(JSON.stringify({id:result.receipt.id,replayed:result.replayed}));'
+].join(' ');
+async function runCrossProcess(){
+  const child=spawn(process.execPath,['--input-type=module','-e',childSource,crossBase,root,workspace.id,marker],{stdio:['ignore','pipe','pipe']});
+  let out='',err='';
+  child.stdout.on('data',d=>out+=d);
+  child.stderr.on('data',d=>err+=d);
+  const [code]=await once(child,'close');
+  assert(code===0,'cross-process worker failed: '+err);
+  return JSON.parse(out);
+}
+const cross=await Promise.all([runCrossProcess(),runCrossProcess()]);
+assert(cross[0].id===cross[1].id&&cross.filter(x=>x.replayed).length===1,'cross-process admission executed twice');
+assert(await fs.readFile(marker,'utf8')==='once;','cross-process mutation marker duplicated');
+const unfinished=[];
+const capacityStore=new OperationStore({baseDir:path.join(stateDir,'capacity'),maxReceipts:8});
+const capacityManager=new OperationManager(capacityStore,workspace);
+for(let i=0;i<8;i++) unfinished.push(await capacityManager.start({kind:'write',idempotencyKey:'capacity-'+i,intent:{i}}));
+await rejects(()=>capacityManager.start({kind:'write'}),/unfinished operation receipt capacity/i,'unfinished capacity');
+assert((await capacityManager.start({kind:'write',idempotencyKey:'capacity-0',intent:{i:0}})).id===unfinished[0].id,'capacity blocked recovery');
+await capacityManager.complete(unfinished[0].id);
+assert((await capacityManager.start({kind:'write'})).state==='started','terminal transition did not release capacity');
+const corruptDir=path.join(stateDir,'corrupt');
+const corruptStore=new OperationStore({baseDir:corruptDir,maxReceipts:8});
+const corruptManager=new OperationManager(corruptStore,workspace);
+const corrupt=await corruptManager.start({kind:'write',idempotencyKey:'corrupt',intent:{i:1}});
+await fs.writeFile(path.join(corruptDir,workspace.id,corrupt.id+'.json'),'broken');
+await rejects(()=>corruptManager.start({kind:'write',idempotencyKey:'corrupt',intent:{i:1}}),/JSON|Unexpected token/i,'malformed receipt retry');
+await corruptStore.save(corrupt);
+await corruptStore.save({...corrupt,id:corrupt.id+'-duplicate'});
+await rejects(()=>corruptManager.start({kind:'write',idempotencyKey:'corrupt',intent:{i:1}}),/Conflicting idempotency receipts/i,'duplicate receipt retry');
+await fs.writeFile(path.join(retentionStore.baseDir,workspace.id,'.retired-keys'),'{}');
+await rejects(()=>restartedRetention.start({kind:'write',idempotencyKey:'unseen',intent:{i:0}}),/malformed retired/i,'malformed retired evidence');
 
 const budget = new ResourceBudget({ maxBytes: 10, maxItems: 2, maxDurationMs: 1000 });
 budget.consumeBytes(8);
@@ -97,6 +189,45 @@ await Promise.race([
 assert(peak === 1, `overlapping workspace leases ran concurrently (peak=${peak})`);
 await fs.writeFile(path.join(root, 'a.txt'), 'alpha\n');
 await fs.writeFile(path.join(root, 'b.txt'), 'bravo\n');
+// Nested calls borrow the parent's complete lock set. Sibling critical
+// sections must not run concurrently under that inherited ownership.
+active=0;peak=0;
+await withWorkspaceLease(workspace.id,['nested'],async()=>{
+  await Promise.all([locked(['nested'],30),locked(['nested'],10)]);
+});
+assert(peak===1,'parallel nested lease siblings overlapped');
+let unblockDetached,detached;
+const detachedGate=new Promise(r=>unblockDetached=r);
+await withWorkspaceLease(workspace.id,['expired'],async()=>{
+  detached=(async()=>{await detachedGate;return locked(['expired'],15);})();
+});
+let activeEntered,releaseActive;
+const entered=new Promise(r=>activeEntered=r);
+const activeGate=new Promise(r=>releaseActive=r);
+active=0;peak=0;
+const competitor=withWorkspaceLease(workspace.id,['expired'],async()=>{
+  active++;peak=Math.max(peak,active);activeEntered();
+  await activeGate;active--;
+});
+await entered;unblockDetached();
+await new Promise(r=>setTimeout(r,35));releaseActive();
+await Promise.all([competitor,detached]);
+assert(peak===1,'expired inherited lease bypassed current owner');
+await withWorkspaceLease(workspace.id,['nested'],async()=>{
+  await withWorkspaceLease(workspace.id,['nested'],async()=>{});
+  await rejects(()=>withWorkspaceLease(workspace.id,['aaa'],async()=>{}),/ordering/i,'nested lower resource');
+  await rejects(()=>withWorkspaceLease(workspace.id,['nested'],async()=>{throw Error('nested failure');}),/nested failure/,'nested failure');
+  await withWorkspaceLease(workspace.id,['nested'],async()=>{});
+});
+active=0;peak=0;
+await Promise.all([locked(['independent-a'],30),locked(['independent-b'],30)]);
+assert(peak===2,'independent top-level resources serialized');
+let childFinished=false;
+await withWorkspaceLease(workspace.id,['drain'],async()=>{
+  void withWorkspaceLease(workspace.id,['drain'],async()=>{await new Promise(r=>setTimeout(r,30));childFinished=true;});
+});
+assert(childFinished,'parent released borrowed ownership before admitted child settled');
+
 const alphaSha = sha256('alpha\n');
 const bravoSha = sha256('bravo\n');
 const stalePrepared = await prepareChangeSet({
@@ -128,7 +259,18 @@ const appliedPrepared = await prepareChangeSet({
     { path: 'b.txt', content: 'bravo-3\n', expectedSha256: currentBSha }
   ]
 });
+const identicalPrepared=await prepareChangeSet({operationManager:manager,config,guard,workspace,idempotencyKey:'changeset-apply',changes:[
+  {path:'a.txt',content:'alpha-3\n',expectedSha256:alphaSha},{path:'b.txt',content:'bravo-3\n',expectedSha256:currentBSha}
+]});
+const conflictPrepared=await prepareChangeSet({operationManager:manager,config,guard,workspace,idempotencyKey:'changeset-apply',changes:[{path:'a.txt',content:'different\n',expectedSha256:alphaSha}]});
 const applied = await applyChangeSet(appliedPrepared.id);
+const identicalReplay=await applyChangeSet(identicalPrepared.id);
+assert(identicalReplay.id===applied.id&&identicalReplay.reused,'equivalent prepared change did not replay');
+const {getPreparedChangeSet:preparedStatus,workspaceForRevertOperation}=await import('../dist/operations/changesets.js');
+assert(preparedStatus(identicalPrepared.id)?.state==='prepared','historical receipt falsely marked another prepared object applied');
+assert(preparedStatus(identicalPrepared.id)?.operationId===undefined,'historical receipt was rebound');
+await rejects(()=>applyChangeSet(conflictPrepared.id),/idempotency key conflict/i,'conflicting prepared change');
+assert(workspaceForRevertOperation(applied.id)===workspace.id,'authoritative revert association lost');
 assert(applied.state === 'completed', 'change set did not complete');
 assert(await fs.readFile(path.join(root, 'a.txt'), 'utf8') === 'alpha-3\n', 'change set did not update a.txt');
 assert(await fs.readFile(path.join(root, 'b.txt'), 'utf8') === 'bravo-3\n', 'change set did not update b.txt');
@@ -200,6 +342,7 @@ try {
 // Preserve verified sibling aliases, but refuse protected or unaccounted-for aliases.
 const hardlinkDir = path.join(root, 'hardlink-fixture');
 await fs.mkdir(hardlinkDir);
+const hardlinkDirIdentity=await fs.lstat(hardlinkDir,{bigint:true});
 const linkedFile = path.join(hardlinkDir, 'source.txt');
 const siblingFile = path.join(hardlinkDir, 'alias.txt');
 await fs.writeFile(linkedFile, 'base\n');
@@ -222,6 +365,19 @@ assert(await fs.readFile(externalAlias, 'utf8') === linkedText, 'external hardli
 await fs.unlink(externalAlias);
 await rejects(() => prepareChangeSet({operationManager: manager, config, guard, workspace, changes: [{path: 'hardlink-fixture/source.txt', content: 'denied\n', expectedSha256: sha256(linkedText)}]}), /unsafe|hardlink/i, 'transaction with hardlinks');
 
+// Remove only the deliberately created sibling hardlink after verifying its
+// exact fixture identity. The generic scratch remover must still reject links.
+const hardlinkParentNow=await fs.lstat(hardlinkDir,{bigint:true});
+const linkSourceNow=await fs.lstat(linkedFile,{bigint:true});
+const linkAliasNow=await fs.lstat(siblingFile,{bigint:true});
+const sameObject=(a,b)=>a.dev===b.dev&&a.ino===b.ino&&a.birthtimeNs===b.birthtimeNs;
+assert(hardlinkParentNow.isDirectory()&&!hardlinkParentNow.isSymbolicLink()&&sameObject(hardlinkDirIdentity,hardlinkParentNow),'hardlink fixture parent changed');
+assert(await fs.realpath(hardlinkDir)===path.join(await fs.realpath(root),'hardlink-fixture'),'hardlink fixture parent redirected');
+assert(linkSourceNow.isFile()&&linkAliasNow.isFile()&&sameObject(linkSourceNow,linkAliasNow)&&linkSourceNow.nlink===2n&&linkAliasNow.nlink===2n,'hardlink fixture ownership changed');
+await fs.unlink(siblingFile);
+assert(await fs.lstat(siblingFile).catch(e=>e.code==='ENOENT'?null:Promise.reject(e))===null,'fixture alias retained');
+assert((await fs.lstat(linkedFile,{bigint:true})).nlink===1n,'fixture source link count unexpected');
+
 const sourceMarker = 'UNIQUE_SOURCE_CONTENT_MUST_NOT_PERSIST_93842';
 await fs.writeFile(path.join(root, 'c.txt'), 'c-before\n');
 const privacyPrepared = await prepareChangeSet({
@@ -237,7 +393,49 @@ const postJournal = await readAllFiles(stateDir);
 assert(!postJournal.includes(sourceMarker), 'journal persisted change-set source content');
 assert(Buffer.byteLength(postJournal, 'utf8') < 200_000, 'bounded journal exceeded expected test ceiling');
 
+// Admission is exclusive even before the receipt is persisted. Cache pressure
+// must not discard the winning object's preimages during apply or revert.
+const gatedManager = new OperationManager(store,workspace);
+const realStart = gatedManager.start.bind(gatedManager);
 const boundedConfig = { ...config, maxOperationReceipts: 8 };
+const gatedPrepared = await prepareChangeSet({operationManager:gatedManager,config:boundedConfig,guard,workspace,changes:[{path:'gated.txt',content:'gated\n'}]});
+const holdAdmission = () => {
+  let entered, release;
+  const ready=new Promise(r=>{entered=r});
+  const gate=new Promise(r=>{release=r});
+  gatedManager.start=async input=>{entered();await gate;return realStart(input)};
+  return {ready,release};
+};
+const fillCache=async prefix=>{
+  for(let i=0;i<12;i++) await prepareChangeSet({operationManager:manager,config:boundedConfig,guard,workspace,changes:[{path:prefix+i+'.txt',content:'fixture'}]});
+};
+const applyGate=holdAdmission();
+const applying=applyChangeSet(gatedPrepared.id);
+await applyGate.ready;
+try {
+  await rejects(()=>applyChangeSet(gatedPrepared.id),/admission is in progress/i,'simultaneous admission');
+  await fillCache('apply-pressure-');
+  assert(preparedStatus(gatedPrepared.id)!==null,'active apply lost rollback data');
+} finally {applyGate.release();}
+const gatedApplied=await applying;
+assert(gatedApplied.state==='completed','gated apply failed');
+const revertGate=holdAdmission();
+const reverting=revertOperation(gatedApplied.id);
+await revertGate.ready;
+try {
+  await rejects(()=>revertOperation(gatedApplied.id),/operation is in progress/i,'simultaneous revert admission');
+  await fillCache('revert-pressure-');
+  assert(preparedStatus(gatedPrepared.id)!==null,'active revert lost rollback data');
+} finally {revertGate.release();}
+const gatedReverted=await reverting;
+const gatedReplayed=await revertOperation(gatedApplied.id);
+assert(gatedReverted.state==='completed'&&gatedReplayed.reused&&gatedReplayed.id===gatedReverted.id,'completed revert retry did not replay');
+assert(await fs.stat(path.join(root,'gated.txt')).catch(e=>e.code==='ENOENT'?null:Promise.reject(e))===null,'gated revert left created file');
+const interruptedPrepared=await prepareChangeSet({operationManager:manager,config,guard,workspace,changes:[{path:'interrupted.txt',content:'never'}]});
+await rejects(()=>applyChangeSet(interruptedPrepared.id,{capture:async()=>{throw Error('capture interrupted')},finalize:async()=>{throw Error('unexpected finalize')}}),/capture interrupted/,'interrupted checkpoint capture');
+const interruptedReplay=await applyChangeSet(interruptedPrepared.id);
+assert(interruptedReplay.reused&&interruptedReplay.state==='failed','interrupted apply was repeated');
+assert(await fs.stat(path.join(root,'interrupted.txt')).catch(e=>e.code==='ENOENT'?null:Promise.reject(e))===null,'failed capture mutated target');
 let firstBoundedId = '';
 for (let i = 0; i < 9; i += 1) {
   const prepared = await prepareChangeSet({
@@ -249,7 +447,7 @@ for (let i = 0; i < 9; i += 1) {
 const { getPreparedChangeSet } = await import('../dist/operations/changesets.js');
 assert(getPreparedChangeSet(firstBoundedId) === null, 'prepared change-set cache was not bounded');
 
-const mcpStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-operation-mcp-state-'));
+const mcpStateDir = await fixtureDir('codexpro-operation-mcp-state-');
 const mcpClient = new McpClient(['dist/stdio.js','--root',root,'--allow-root',root,'--write','workspace','--tool-mode','full'], {
   ...process.env, CODEXPRO_ROOT: root, CODEXPRO_ALLOWED_ROOTS: root, CODEXPRO_OPERATION_DIR: mcpStateDir, CODEXPRO_ALLOW_NO_HTTP_TOKEN: '1'
 });
@@ -259,11 +457,23 @@ const listed=await mcpClient.request('tools/list',{});
 for (const name of ['operation_status','prepare_change_set','apply_change_set','revert_operation']) assert(listed.tools.some((tool)=>tool.name===name), `missing operation tool ${name}`);
 const firstWrite=await mcpClient.request('tools/call',{name:'write',arguments:{path:'mcp-operation.txt',content:'one\n',idempotency_key:'mcp-write-1'}});
 assert(firstWrite.structuredContent.operation?.state==='completed','write did not return completed operation receipt');
-const secondWrite=await mcpClient.request('tools/call',{name:'write',arguments:{path:'mcp-operation.txt',content:'two\n',idempotency_key:'mcp-write-1'}});
-assert(secondWrite.structuredContent.replayed===true,'write retry did not report replay');
+const secondWrite=await mcpClient.request('tools/call',{name:'write',arguments:{path:'./mcp-operation.txt',content:'one\n',overwrite:true,create_dirs:true,idempotency_key:'mcp-write-1'}});
+assert(secondWrite.structuredContent.replayed===true,'identical write retry did not report replay');
+const wrongWrite=await mcpClient.request('tools/call',{name:'write',arguments:{path:'mcp-operation.txt',content:'two\n',idempotency_key:'mcp-write-1'}});
+assert(wrongWrite.isError===true && /idempotency key conflict/i.test(JSON.stringify(wrongWrite)),'different content was silently replayed');
+const wrongPath=await mcpClient.request('tools/call',{name:'write',arguments:{path:'wrong-target.txt',content:'one\n',idempotency_key:'mcp-write-1'}});
+assert(wrongPath.isError===true,'different target was silently replayed');
+assert(await fs.stat(path.join(root,'wrong-target.txt')).catch(()=>null)===null,'conflicting retry created another file');
 assert(await fs.readFile(path.join(root,'mcp-operation.txt'),'utf8')==='one\n','write retry duplicated mutation');
 const opStatus=await mcpClient.request('tools/call',{name:'operation_status',arguments:{operation_id:firstWrite.structuredContent.operation.id}});
 assert(opStatus.structuredContent.operation?.state==='completed','operation_status did not return durable receipt');
+// Honest replay through a real tool: a reused key whose receipt is failed must
+// surface the recorded failure as an error result instead of a success-shaped replay.
+await mcpClient.request('tools/call',{name:'create_directory',arguments:{path:'mcp-operation.txt',idempotency_key:'mcp-create-failed'}});
+const failedCreateReplay=await mcpClient.request('tools/call',{name:'create_directory',arguments:{path:'mcp-operation.txt',idempotency_key:'mcp-create-failed'}});
+assert(failedCreateReplay.isError===true,'a replayed failed create_directory looked like success');
+assert(/recorded as failed/.test(JSON.stringify(failedCreateReplay.structuredContent)),'a replayed failed create_directory lost its failure marker');
+assert(/already exists and is not a directory/.test(JSON.stringify(failedCreateReplay.structuredContent)),'a replayed failed create_directory lost its recorded error');
 await fs.writeFile(path.join(root,'mcp-tx.txt'),'base\n','utf8');
 const txPrepared=await mcpClient.request('tools/call',{name:'prepare_change_set',arguments:{changes:[{path:'mcp-tx.txt',content:'changed\n',expected_sha256:sha256('base\n')}],idempotency_key:'mcp-tx-1'}});
 const txId=txPrepared.structuredContent.change_set?.id;
@@ -274,7 +484,31 @@ assert(await fs.readFile(path.join(root,'mcp-tx.txt'),'utf8')==='changed\n','MCP
 const txReverted=await mcpClient.request('tools/call',{name:'revert_operation',arguments:{operation_id:txApplied.structuredContent.operation.id}});
 assert(txReverted.structuredContent.operation?.state==='completed','revert_operation did not complete through MCP');
 assert(await fs.readFile(path.join(root,'mcp-tx.txt'),'utf8')==='base\n','MCP revert did not restore file');
-mcpClient.close();
+await mcpClient.close();
+
+// A receipt-bookkeeping failure after an applied change must not record the change as failed.
+{
+  const bookkeeping = new OperationManager(store, workspace);
+  const originalComplete = bookkeeping.complete.bind(bookkeeping);
+  let refusedOnce = false;
+  bookkeeping.complete = async (...args) => {
+    if (!refusedOnce) { refusedOnce = true; throw new Error('fixture receipt store is busy'); }
+    return originalComplete(...args);
+  };
+  const applied = { kind: 'fixture_applied', idempotencyKey: 'applied-unconfirmed-1', intent: { path: 'applied.txt' } };
+  let unconfirmed;
+  try {
+    await bookkeeping.execute(applied, async () => ({ applied: true }));
+    assert(false, 'an operation whose receipt could not be completed was reported as a plain success');
+  } catch (error) { unconfirmed = error; }
+  assert(/was applied, but its receipt could not be completed/i.test(String(unconfirmed?.message ?? unconfirmed)),
+    `an applied operation reported the wrong failure: ${unconfirmed?.message ?? unconfirmed}`);
+  assert((await bookkeeping.status(unconfirmed.operationId))?.state === 'started', 'an applied operation was recorded as failed');
+  const retried = await bookkeeping.execute(applied, async () => { throw new Error('the change must not repeat'); });
+  assert(retried.replayed && retried.receipt.id === unconfirmed.operationId && retried.receipt.state === 'started',
+    'a retry must surface the unconfirmed receipt instead of repeating the change');
+  await originalComplete(unconfirmed.operationId, { reconciled: true });
+}
 
 console.log('✓ operation core smoke test passed');
 

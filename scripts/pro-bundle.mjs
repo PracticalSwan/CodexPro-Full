@@ -5,7 +5,7 @@ import path from 'node:path';
 import process from 'node:process';
 
 function usage() {
-  console.log(`CodexPro context bundle
+  console.log(`CodexPro Full context bundle
 
 Usage:
   codexpro pro-bundle --root /path/to/repo --copy

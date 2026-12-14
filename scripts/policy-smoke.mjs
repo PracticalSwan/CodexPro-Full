@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../dist/config.js';
 import { WORKSPACE_POLICY_FILE, applyWorkspacePolicy, loadWorkspacePolicy } from '../dist/policyOps.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -54,10 +54,10 @@ class McpStdioClient {
   close() { this.child.kill('SIGTERM'); }
 }
 
-const missingRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-policy-missing-'));
+const missingRoot = await fixtureDir('codexpro-policy-missing-');
 assert(await loadWorkspacePolicy(missingRoot) === null, 'missing policy changed behavior');
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-policy-'));
+const root = await fixtureDir('codexpro-policy-');
 const config = { ...loadConfig(['--root', root, '--allow-root', root, '--bash', 'full', '--write', 'workspace', '--tool-mode', 'full', '--codex-sessions', 'read']), goalsEnabled: true, maxGoals: 100, maxGoalTasks: 50, maxGoalWorkers: 6 };
 const policy = {
   version: 1,
@@ -109,15 +109,15 @@ assert(attemptedBroadening.bashMode === 'off' && attemptedBroadening.writeMode =
 assert(attemptedBroadening.codexSessions === 'off' && attemptedBroadening.analysisEnabled === false && attemptedBroadening.goalsEnabled === false && attemptedBroadening.maxReadBytes === 4096, 'policy broadened a resource/capability ceiling');
 assert(attemptedBroadening.maxGoals === restrictive.maxGoals && attemptedBroadening.maxGoalTasks === restrictive.maxGoalTasks && attemptedBroadening.maxGoalWorkers === restrictive.maxGoalWorkers, 'policy broadened Goal ceilings');
 
-const invalidRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-policy-invalid-'));
+const invalidRoot = await fixtureDir('codexpro-policy-invalid-');
 await fs.writeFile(path.join(invalidRoot, WORKSPACE_POLICY_FILE), JSON.stringify({ version: 1, allowedRoots: ['C:/'] }));
 await assertRejects(() => loadWorkspacePolicy(invalidRoot), /invalid workspace policy|unrecognized|allowedroots/i, 'unknown authority field');
 
-const oversizedRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-policy-oversized-'));
+const oversizedRoot = await fixtureDir('codexpro-policy-oversized-');
 await fs.writeFile(path.join(oversizedRoot, WORKSPACE_POLICY_FILE), JSON.stringify({ version: 1, recommendedVerification: ['x'.repeat(70000)] }));
 await assertRejects(() => loadWorkspacePolicy(oversizedRoot), /too large|65536/i, 'oversized policy');
 
-const symlinkRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-policy-symlink-'));
+const symlinkRoot = await fixtureDir('codexpro-policy-symlink-');
 const policyTarget = path.join(symlinkRoot, 'real-policy.json');
 await fs.writeFile(policyTarget, JSON.stringify({ version: 1 }));
 try {
@@ -125,9 +125,13 @@ try {
   await assertRejects(() => loadWorkspacePolicy(symlinkRoot), /symlink/i, 'symlinked policy');
 } catch (error) {
   if (!['EPERM', 'EACCES', 'UNKNOWN'].includes(error?.code)) throw error;
+} finally {
+  // The run-owned fixture cleanup fails closed on top-level links: remove the
+  // intentional test link once the assertions hold.
+  await fs.rm(path.join(symlinkRoot, WORKSPACE_POLICY_FILE), { force: true }).catch(() => {});
 }
 
-const secondaryRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-policy-secondary-'));
+const secondaryRoot = await fixtureDir('codexpro-policy-secondary-');
 await fs.writeFile(path.join(secondaryRoot, WORKSPACE_POLICY_FILE), JSON.stringify({ version: 2, toolMode: 'standard', toolRules: [{ action: 'tree', resource: '*', effect: 'deny' }] }, null, 2));
 await fs.writeFile(path.join(secondaryRoot, 'visible.txt'), 'secondary workspace\n', 'utf8');
 
@@ -161,7 +165,7 @@ assert(secondaryPolicy.structuredContent.effective.toolMode === 'standard', 'sec
 assert(Array.isArray(secondaryPolicy.structuredContent.tool_rules) && secondaryPolicy.structuredContent.tool_rules[0]?.effect === 'deny', 'effective_policy did not expose bounded v2 tool rules');
 client.close();
 
-const txRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-policy-change-set-'));
+const txRoot = await fixtureDir('codexpro-policy-change-set-');
 await fs.mkdir(path.join(txRoot, 'protected'), { recursive: true });
 await fs.writeFile(path.join(txRoot, 'protected', 'existing.txt'), 'before\n');
 await fs.writeFile(path.join(txRoot, WORKSPACE_POLICY_FILE), JSON.stringify({

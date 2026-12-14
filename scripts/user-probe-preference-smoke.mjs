@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import os from 'node:os';
+import { mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const base = mkdtempSync(path.join(os.tmpdir(), 'codexpro-user-probe-'));
+const base = await fixtureDir('codexpro-user-probe-');
 const home = path.join(base, 'home');
 const otherHome = path.join(base, 'other-home');
 const root = path.join(base, 'one');

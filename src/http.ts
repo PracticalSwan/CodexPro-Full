@@ -32,10 +32,15 @@ import { JobStore } from "./jobs/store.js";
 import { diagnosticsSnapshot } from "./diagnosticsOps.js";
 import { redactConfigPaths } from "./pathLabels.js";
 import { WorkspaceManager, WorkspaceRegistry } from "./guard.js";
-import { WorkspacePolicyRegistry, toolRulesForPolicy } from "./policyOps.js";
+import { WorkspacePolicyRegistry, toolRulesForPolicy, type PolicySnapshotStatus } from "./policyOps.js";
 import { evaluatePolicyRules } from "./policyRules.js";
 import { resolveAnalysisProviders } from "./analysis/providers.js";
 import { explainCapabilities, type CapabilityExplanationInput } from "./capabilityExplain.js";
+
+const runningGeneration = /^[a-f0-9]{32,64}$/.test(process.env.CODEXPRO_RUNTIME_GENERATION_ID ?? "") ? process.env.CODEXPRO_RUNTIME_GENERATION_ID : undefined;
+function ownsRuntimeRecord(runtime: { runtimePid?: number | null; runtimeGenerationId?: string }): boolean {
+  return Boolean(runningGeneration && runtime.runtimePid === process.pid && runtime.runtimeGenerationId === runningGeneration);
+}
 
 function escapeHtml(value: unknown): string {
   return String(value ?? "")
@@ -314,9 +319,9 @@ function currentTunnelMessage(tunnel: TunnelMode, endpoint: string): string {
     if (tunnel === "tailscale") return "Tailscale Funnel is using the saved ts.net hostname for this run.";
     return "Local-only endpoint for clients that can reach this machine.";
   }
-  if (tunnel === "openai") return "Set an OpenAI tunnel ID and CONTROL_PLANE_API_KEY, then start CodexPro and choose Connection: Tunnel in ChatGPT.";
+  if (tunnel === "openai") return "Set an OpenAI tunnel ID and CONTROL_PLANE_API_KEY, then start CodexPro Full and choose Connection: Tunnel in ChatGPT.";
   if (tunnel === "cloudflare") return "Cloudflare quick tunnels print a generated URL after the tunnel opens.";
-  if (tunnel === "ngrok") return "Enter your reserved ngrok domain, or set NGROK_DOMAIN before starting CodexPro.";
+  if (tunnel === "ngrok") return "Enter your reserved ngrok domain, or set NGROK_DOMAIN before starting CodexPro Full.";
   if (tunnel === "cloudflare-named") return "Enter the Cloudflare hostname routed to your named tunnel.";
   if (tunnel === "tailscale") return "Enter the Tailscale Funnel hostname for this device, for example machine.tailnet.ts.net.";
   return "No public tunnel is saved; local MCP clients can use the local URL.";
@@ -332,14 +337,12 @@ function profileForm(config: CodexProConfig, currentConfig = config): { settings
   const localRoot = process.platform === "win32" ? "'" + config.defaultRoot.replaceAll("'", "''") + "'" : shellQuote(config.defaultRoot);
   const localRootFlag = " --root " + localRoot;
   const localProfileCommand = (name: string) => "codexpro settings set --access-profile " + name + localRootFlag;
-  const savedScopeRoots = savedAccessProfile === "unrestricted"
-    ? [config.defaultRoot, ...(profile.hostScopeRoots ?? [])]
-    : [config.defaultRoot, ...(profile.allowedRoots ?? [])];
+  const savedScopeRoots = [config.defaultRoot, ...(profile.allowedRoots ?? [])];
   const rootList = (roots: string[]) => `<ul class="roots">${roots.map(root => `<li>${escapeHtml(root)}</li>`).join("")}</ul>`;
   const runtime = readRuntimeConnection(config.defaultRoot);
   const profilePath = profile.profilePath ?? profilePathForRoot(config.defaultRoot);
   const savedLabel = profile.profilePath ? "saved" : "not saved yet";
-  const runtimeEndpoint = runtime.runtimePid === process.pid && runtime.transportState === "ready" && typeof runtime.endpoint === "string" ? runtime.endpoint : "";
+  const runtimeEndpoint = ownsRuntimeRecord(runtime) && runtime.transportState === "ready" && typeof runtime.endpoint === "string" ? runtime.endpoint : "";
   const runtimeTunnel = oneOf(runtime.tunnel ?? values.tunnel, TUNNELS, values.tunnel);
   const runtimeIsOpenAi = runtimeTunnel === "openai" && /^tunnel_[0-9a-f]{32}$/.test(runtimeEndpoint);
   const runtimeUrl = runtimeIsOpenAi ? runtimeEndpoint : serverUrlDisplay(runtimeEndpoint, Boolean(config.authToken));
@@ -402,10 +405,10 @@ function profileForm(config: CodexProConfig, currentConfig = config): { settings
             <div class="row"><span class="label">Current access profile</span><strong>${escapeHtml(optionLabel(activeProfile))}</strong></div>
             <div class="row"><span class="label">Saved next-launch access profile</span><strong>${escapeHtml(optionLabel(savedAccessProfile))}</strong></div>
             <div class="row"><span class="label">Running directory roots</span>${rootList(config.allowedRoots)}</div>
-            <div class="row"><span class="label">Saved next-launch roots</span>${rootList(savedScopeRoots)}</div>
+            <div class="row"><span class="label">Saved next-launch roots</span>${savedAccessProfile === "unrestricted" ? (profile.unrestrictedHostAccess === true ? "<strong>All accessible mounted filesystem roots</strong>" : "<strong>Legacy scoped access — review locally to enable native filesystem access</strong>") : rootList(savedScopeRoots)}</div>
           </div>
           ${savedAccessProfile === "legacy-full" ? `<p class="note">Legacy Full Bash is not the explicit Full access profile. Select Full in the local editor to preserve expanded native project access on future manual starts.</p>` : activeProfile !== savedAccessProfile ? `<p class="note">The saved profile differs from the running profile. Apply it on your next manual start.</p>` : ""}
-          <div class="access-editor" data-access-editor data-root="${escapeHtml(config.defaultRoot)}" data-platform="${process.platform}" data-full-roots="${escapeHtml(JSON.stringify(profile.allowedRoots ?? []))}" data-host-roots="${escapeHtml(JSON.stringify(profile.hostScopeRoots ?? []))}" data-saved-profile="${escapeHtml(savedAccessProfile)}">
+          <div class="access-editor" data-access-editor data-root="${escapeHtml(config.defaultRoot)}" data-platform="${process.platform}" data-full-roots="${escapeHtml(JSON.stringify(profile.allowedRoots ?? []))}" data-saved-profile="${escapeHtml(savedAccessProfile)}">
             <label for="access-choice">Select next-launch profile</label>
             <select id="access-choice" data-access-choice>
               <option value="" disabled${savedAccessProfile === "legacy-full" ? " selected" : ""}>Choose access profile</option>
@@ -433,8 +436,8 @@ function profileForm(config: CodexProConfig, currentConfig = config): { settings
             <details class="access-fallback"><summary>Terminal alternatives</summary><div class="controls">
             ${copyCommand("Safe", "Restricted native workspace access.", localProfileCommand("safe"))}
             ${copyCommand("Full", "Expanded native access within explicitly configured project roots.", localProfileCommand("full"))}
-            ${copyCommand("Unrestricted", "Broader locally reviewed host-directory scopes. Protected paths and operation safeguards remain enforced.", localProfileCommand("unrestricted"))}
-            ${copyCommand("Review additional scopes locally", "Choose a profile and add or replace explicitly authorized directories in the guided terminal settings.", "codexpro settings access" + localRootFlag)}
+            ${copyCommand("Unrestricted", "Native access to accessible mounted filesystem roots after local review. Protected paths, workspace numeric ceilings and operation safeguards remain enforced; repository tool rules and blocked globs do not bind this profile.", localProfileCommand("unrestricted"))}
+            ${copyCommand("Review access locally", "Choose an access profile and manage ordinary project roots in the guided terminal settings.", "codexpro settings access" + localRootFlag)}
             ${copyCommand("Inspect saved settings", "Show the current saved workspace preference and scopes without changing them.", "codexpro settings show" + localRootFlag)}
             </div></details>
           </div>
@@ -505,7 +508,7 @@ function profileForm(config: CodexProConfig, currentConfig = config): { settings
         <div class="save-bar">
           <div class="save-explainer">
             <strong data-profile-dirty>No unsaved changes</strong>
-            <span>Changes take effect the next time you manually start CodexPro.</span>
+            <span>Changes take effect the next time you manually start CodexPro Full.</span>
           </div>
           <div class="actions">
             <button type="button" class="resource-link" data-profile-reset>Discard edits</button>
@@ -524,7 +527,7 @@ function profileForm(config: CodexProConfig, currentConfig = config): { settings
             ${copyCommand("Enable reviewed project hooks", "Review the exact configuration and explicitly confirm its fingerprint locally.", "codexpro hooks project enable --root " + shellQuote(config.defaultRoot))}
             ${copyCommand("Disable project hooks", "Revoke local execution trust without deleting the hook configuration.", "codexpro hooks project disable --root " + shellQuote(config.defaultRoot))}
             ${copyCommand("Global staged-commit safety status", "Inspect the optional user-global commit gate.", "codexpro hooks staged-commit status")}
-            ${copyCommand("Enable staged-commit safety", "Enable the packaged commit check for all CodexPro workspaces.", "codexpro hooks staged-commit enable")}
+            ${copyCommand("Enable staged-commit safety", "Enable the packaged commit check for all CodexPro Full workspaces.", "codexpro hooks staged-commit enable")}
             ${copyCommand("Disable staged-commit safety", "Disable only the optional packaged global commit check.", "codexpro hooks staged-commit disable")}
           </div>
         </fieldset>
@@ -588,7 +591,7 @@ function buildProfilePayload(config: CodexProConfig, existing: WorkspaceProfile,
     ...(token ? { token } : {}),
     ...(cloudflareToken ? { cloudflareToken } : {}),
     bash: next.bash,
-    ...(existing.bashRuntime === "native-bash" || existing.bashRuntime === "wsl" ? { bashRuntime: existing.bashRuntime } : {}),
+    ...(["native-bash", "wsl", "powershell", "cmd"].includes(existing.bashRuntime ?? "") ? { bashRuntime: existing.bashRuntime } : {}),
     ...(typeof existing.bashExecutable === "string" && existing.bashExecutable ? { bashExecutable: existing.bashExecutable } : {}),
     ...(typeof existing.gitExecutable === "string" && existing.gitExecutable ? { gitExecutable: existing.gitExecutable } : {}),
     bashTranscript: next.bashTranscript,
@@ -616,6 +619,7 @@ function buildProfilePayload(config: CodexProConfig, existing: WorkspaceProfile,
     ...(existing.allowedRoots?.length ? { allowedRoots: existing.allowedRoots } : {}),
     ...(existing.accessProfile ? { accessProfile: existing.accessProfile } : {}),
     ...(existing.hostScopeRoots !== undefined ? { hostScopeRoots: existing.hostScopeRoots } : {}),
+    ...(existing.unrestrictedHostAccess !== undefined ? { unrestrictedHostAccess: existing.unrestrictedHostAccess } : {}),
     ...(next.noInstallCloudflared ? { noInstallCloudflared: true } : {})
   };
 }
@@ -652,7 +656,7 @@ function profileResponse(config: CodexProConfig, providerStatuses?: CapabilityEx
       localServiceProbeEnabled: effective.localServiceProbeEnabled,
     },
     capability_explanations: currentCapabilities,
-    runtime_connection: runtime,
+    runtime_connection: ownsRuntimeRecord(runtime) ? runtime : {},
     runtime: {
       defaultRoot: config.defaultRoot,
       port: config.port,
@@ -698,7 +702,7 @@ const LOCAL_FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 6
 </svg>`;
 
 function printHelp(): void {
-  console.log(`CodexPro MCP HTTP server
+  console.log(`CodexPro Full MCP HTTP server
 
 Usage:
   codexpro-mcp-http --root /path/to/repo --port 8787
@@ -710,7 +714,7 @@ For trusted local-only testing, set CODEXPRO_ALLOW_NO_HTTP_TOKEN=1.
 Most users should run: codexpro start`);
 }
 
-function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?: CapabilityExplanationInput["providerStatuses"], currentConfig = config): string {
+function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?: CapabilityExplanationInput["providerStatuses"], currentConfig = config, policyStatus?: PolicySnapshotStatus): string {
   const localMcp = `http://${config.host}:${config.port}/mcp`;
   const localMcpDisplay = config.authToken ? `${localMcp}?codexpro_token=<redacted>` : localMcp;
   const allowedRoots = config.allowedRoots.map((root) => `<li>${escapeHtml(root)}</li>`).join("");
@@ -718,10 +722,11 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
   const registeredTools = toolNamesForMode(currentConfig);
   const capabilities = explainCapabilities({ config: currentConfig, registeredTools, providerStatuses, takesEffect: "current" });
   const runtime = readRuntimeConnection(config.defaultRoot);
-  const ownsConnection = runtime.runtimePid === process.pid;
+  const ownsConnection = ownsRuntimeRecord(runtime);
   const transportLabel = ownsConnection ? optionLabel(String(runtime.tunnel || "none")) : "Local MCP";
   const transportStatus = ownsConnection && runtime.transportState === "ready" ? "Ready" : ownsConnection && runtime.transportState === "unavailable" ? "Unavailable" : "Not verified";
   const profileMarkup = profileForm(config, currentConfig);
+  const connectionProvider = ownsConnection ? oneOf(runtime.tunnel ?? "none", TUNNELS, "none") : profileValues(config).tunnel;
   const capabilityNames: Record<string, string> = {
     workspace_write: "Workspace writes", bash: "Bash execution", structured_jobs: "Structured jobs",
     durable_goals: "Durable Goals", git_push: "Guarded Git push", analysis: "Repository analysis",
@@ -736,9 +741,9 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
   ]).join("");
   const rootArg = shellQuote(config.defaultRoot);
   const sessionArg = shellQuote(config.bashSessionId || "main");
-  const githubUrl = "https://github.com/PracticalSwan/codexpro";
-  const releasesUrl = "https://github.com/PracticalSwan/codexpro/releases";
-  const docsUrl = "https://practicalswan.github.io/codexpro/";
+  const githubUrl = "https://github.com/PracticalSwan/CodexPro-Full";
+  const releasesUrl = "https://github.com/PracticalSwan/CodexPro-Full/releases";
+  const docsUrl = "https://practicalswan.github.io/CodexPro-Full/";
   const chatgptUrl = "https://chatgpt.com/#settings/Connectors";
   const controls = [
     copyCommand("Re-run setup wizard", "Use the CLI for broader profile edits that are intentionally not exposed here.", "codexpro setup"),
@@ -750,12 +755,18 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     copyCommand("Set full bash transcript default", "For one command, set transcript: full without restarting. This launch option changes the default for all Bash commands.", `codexpro start --root ${rootArg} --bash-transcript full`)
   ].join("");
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="/favicon.ico">
-  <title>CodexPro Local Control - ChatGPT Workspace Agent</title>
+  <title>CodexPro Full Local Control - ChatGPT Workspace Agent</title>
+  <script nonce="${nonce}">
+    try {
+      const savedAppearance = localStorage.getItem("codexpro-appearance");
+      if (["system", "light", "dark"].includes(savedAppearance)) document.documentElement.dataset.theme = savedAppearance;
+    } catch {}
+  </script>
   <style nonce="${nonce}">
     /* Hallmark Ã‚Â· pre-emit critique: P5 H5 E5 S5 R5 V5 */
     /* Hallmark Ã‚Â· macrostructure: Workbench Ã‚Â· genre: modern-minimal Ã‚Â· theme: CC Switch-inspired light manager Ã‚Â· tone: technical admin Ã‚Â· nav: section switcher Ã‚Â· footer: Ft2 Ã‚Â· contrast: pass (40-41) Ã‚Â· mobile: pass (34, 49, 50-57) */
@@ -1288,6 +1299,9 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     .form-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
+      /* Cells hold label/field pairs; a taller neighbor (e.g. Bash's help note) must not
+         stretch a sibling label's rows, which pushed its control down and inflated it. */
+      align-items: start;
       gap: var(--space-3);
     }
     .profile-form label {
@@ -1649,7 +1663,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     [data-settings-match] { border-color: var(--color-accent); }
     @media (max-width: 480px) { .review-actions > button { flex: 1 1 auto; white-space: normal; } .settings-filter { align-items: stretch; flex-direction: column; } }
     @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]) { color-scheme: dark; --color-paper: #101419; --color-surface: #191f26; --color-panel: #191f26; --color-panel-2: #222a34; --color-row: #1c232b; --color-rule: #364250; --color-rule-strong: #566677; --color-ink: #f0f3f7; --color-soft: #c2cedc; --color-muted: #a6b3c2; --color-subtle: #9ba9b9; --color-accent: #78a9ff; --color-accent-strong: #a2c3ff; --color-accent-ink: #101827; --color-good: #67c6a0; --color-warn: #efb75f; --color-focus: #a2c3ff; --surface-accent: #23364e; --surface-good: #183b31; --surface-warn: #493820; --surface-hover: #293b52; --shadow-panel: none; --shadow-row: none; }
+      :root[data-theme="system"] { color-scheme: dark; --color-paper: #101419; --color-surface: #191f26; --color-panel: #191f26; --color-panel-2: #222a34; --color-row: #1c232b; --color-rule: #364250; --color-rule-strong: #566677; --color-ink: #f0f3f7; --color-soft: #c2cedc; --color-muted: #a6b3c2; --color-subtle: #9ba9b9; --color-accent: #78a9ff; --color-accent-strong: #a2c3ff; --color-accent-ink: #101827; --color-good: #67c6a0; --color-warn: #efb75f; --color-focus: #a2c3ff; --surface-accent: #23364e; --surface-good: #183b31; --surface-warn: #493820; --surface-hover: #293b52; --shadow-panel: none; --shadow-row: none; }
     }
     :root[data-theme="dark"] { color-scheme: dark; --color-paper: #101419; --color-surface: #191f26; --color-panel: #191f26; --color-panel-2: #222a34; --color-row: #1c232b; --color-rule: #364250; --color-rule-strong: #566677; --color-ink: #f0f3f7; --color-soft: #c2cedc; --color-muted: #a6b3c2; --color-subtle: #9ba9b9; --color-accent: #78a9ff; --color-accent-strong: #a2c3ff; --color-accent-ink: #101827; --color-good: #67c6a0; --color-warn: #efb75f; --color-focus: #a2c3ff; --surface-accent: #23364e; --surface-good: #183b31; --surface-warn: #493820; --surface-hover: #293b52; --shadow-panel: none; --shadow-row: none; }
     .pill.warn { color: var(--color-warn); border-color: var(--color-warn); background: var(--surface-warn); }
@@ -1659,7 +1673,8 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     .current-url, .save-bar { border-radius: 10px; box-shadow: none; }
     .save-bar .actions { flex-shrink: 0; }
     .save-bar .resource-link:disabled { opacity: .55; cursor: not-allowed; }
-    [data-view="diagnostics"]:first-of-type { margin-top: 0; }
+    #diagnostics { margin-top: 0; }
+    #diagnostics ~ [data-view="diagnostics"] { margin-top: var(--space-5); }
     .steps { margin-top: 18px; }
     .steps li { align-items: center; }
     details summary { justify-content: flex-start; line-height: 1.35; gap: 8px; font-weight: 650; }
@@ -1717,8 +1732,8 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
           <span class="brand-title">CodexPro Full</span>
         </span>
       </div>
-      <nav class="quick-links" aria-label="CodexPro resources">
-        <label class="theme-picker"><span>Appearance</span><select data-theme-choice aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+      <nav class="quick-links" aria-label="CodexPro Full resources">
+        <label class="theme-picker"><span>Appearance</span><select data-theme-choice aria-label="Appearance"><option value="light">Light</option><option value="system">System</option><option value="dark">Dark</option></select></label>
         <a class="resource-link" href="${docsUrl}" target="_blank" rel="noreferrer">Docs</a>
       </nav>
     </header>
@@ -1729,7 +1744,8 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
       <a href="#diagnostics">Diagnostics</a>
     </nav>
     <section class="panel" id="overview" data-view="overview" aria-label="Runtime overview">
-      <div class="section-head"><div><h2>Runtime overview</h2><p>Effective settings for the running local server.</p></div><span class="pill">Local server running</span></div>
+      <div class="section-head"><div><h2>Runtime overview</h2><p>${policyStatus?.scope === "last_initialized_mcp_session" ? "Policy snapshot of the last initialized MCP session. Other sessions may differ." : "Configured server and next-session policy preview."}</p></div><span class="pill">Local server running</span></div>
+      ${policyStatus?.freshness === "changed" ? '<p class="pill warn" role="status">Policy file changed. Reconnect to load the new policy; existing sessions retain their snapshots.</p>' : ""}
       <div class="status">
         <div class="row"><span class="label">Package</span><span class="mono">${escapeHtml(buildIdentity().packageName)} ${escapeHtml(buildIdentity().version)}</span></div>
         <div class="row"><span class="label">Build</span><span class="mono">${escapeHtml(buildIdentity().revision || "unknown")} / ${escapeHtml(buildIdentity().channel)}</span></div>
@@ -1737,9 +1753,9 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
         <div class="row"><span class="label">Transport</span><span>${escapeHtml(transportLabel)} <span class="pill ${transportStatus === "Ready" ? "" : "neutral"}">${escapeHtml(transportStatus)}</span></span><span class="mono">${escapeHtml(config.host)}:${escapeHtml(config.port)}</span></div>
         <div class="row"><span class="label">Authentication</span><span class="pill ${config.authToken ? "" : "warn"}">${escapeHtml(authLabel)}</span></div>
         <div class="row"><span class="label">Access profile</span><strong>${escapeHtml(optionLabel(currentConfig.accessProfile ?? (currentConfig.bashMode === "full" ? "legacy-full" : "safe")))}</strong><a href="#profile">Edit settings and access profile</a></div>
-        <div class="row"><span class="label">Tool mode</span><strong>${escapeHtml(optionLabel(config.toolMode))}</strong></div>
-        <div class="row"><span class="label">Write mode</span><strong>${escapeHtml(optionLabel(config.writeMode))}</strong></div>
-        <div class="row"><span class="label">Bash mode</span><strong>${escapeHtml(optionLabel(config.bashMode))}</strong></div>
+        <div class="row"><span class="label">Tool mode</span><strong>${escapeHtml(optionLabel(currentConfig.toolMode))}</strong></div>
+        <div class="row"><span class="label">Write mode</span><strong>${escapeHtml(optionLabel(currentConfig.writeMode))}</strong></div>
+        <div class="row"><span class="label">Bash mode</span><strong>${escapeHtml(optionLabel(currentConfig.bashMode))}</strong></div>
       </div>
       <div class="capability-head"><h2>Effective capabilities</h2><a href="#profile">Edit settings</a></div>
       <div class="capability-list">${capabilityRows}</div>
@@ -1763,7 +1779,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
         </div>
         ${profileMarkup.connection}
         <p class="note">To change your provider, open <a href="#profile">Settings</a> and save for the next launch.</p>
-        ${profileValues(config).tunnel === "openai" ? `<ol class="steps">
+        ${connectionProvider === "none" ? `<p class="note">Local-only access does not provide a public ChatGPT endpoint. Use a local MCP client, or configure a tunnel in Settings and start it manually.</p>` : connectionProvider === "openai" ? `<ol class="steps">
           <li><span class="num">1</span><span>Open ChatGPT settings and create an app connection.</span></li>
           <li><span class="num">2</span><span>Choose <code>Tunnel</code> as the connection type.</span></li>
           <li><span class="num">3</span><span>Use the saved OpenAI Tunnel ID shown in your connection profile or terminal.</span></li>
@@ -1771,10 +1787,10 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
         </ol>` : `<ol class="steps">
           <li><span class="num">1</span><span>Open ChatGPT settings and create an app connection.</span></li>
           <li><span class="num">2</span><span>Choose <code>Server URL</code> as the connection type.</span></li>
-          <li><span class="num">3</span><span>Paste the public CodexPro URL from the terminal.</span></li>
+          <li><span class="num">3</span><span>Paste the public CodexPro Full URL from the terminal.</span></li>
           <li><span class="num">4</span><span>For a personal URL with a private token, choose <code>No Authentication / None</code>. Shared production access requires OAuth or an Authorization header.</span></li>
         </ol>`}
-        <p class="note"><a class="action-link" href="${chatgptUrl}" target="_blank" rel="noreferrer">Open ChatGPT settings</a></p>
+        ${connectionProvider !== "none" ? `<p class="note"><a class="action-link" href="${chatgptUrl}" target="_blank" rel="noreferrer">Open ChatGPT settings</a></p>` : ""}
       <details class="status-details" id="access">
           <summary>Admin boundary</summary>
           <ul class="scope-list">
@@ -1807,7 +1823,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     <details class="panel details-panel" data-view="diagnostics">
       <summary>Allowed roots</summary>
       <ul class="roots">${allowedRoots}</ul>
-      <p class="note">CodexPro rejects workspace access outside these roots.</p>
+      <p class="note">CodexPro Full rejects workspace access outside these roots.</p>
     </details>
     <footer class="foot">Token-protected local control for this workspace. Public sharing happens only through your chosen tunnel. <a href="${githubUrl}" target="_blank" rel="noreferrer"><u>GitHub</u></a> · <a href="${releasesUrl}" target="_blank" rel="noreferrer"><u>Releases</u></a></footer>
   </main>
@@ -1836,15 +1852,8 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     }
     const themeChoice = document.querySelector("[data-theme-choice]");
     if (themeChoice) {
-      let theme = "system";
-      try { theme = localStorage.getItem("codexpro-appearance") || theme; } catch {}
-      if (!["system", "light", "dark"].includes(theme)) theme = "system";
-      themeChoice.value = theme;
-      const applyTheme = value => {
-        if (value === "system") delete document.documentElement.dataset.theme;
-        else document.documentElement.dataset.theme = value;
-      };
-      applyTheme(theme);
+      themeChoice.value = document.documentElement.dataset.theme;
+      const applyTheme = value => { document.documentElement.dataset.theme = value; };
       themeChoice.addEventListener("change", () => {
         applyTheme(themeChoice.value);
         try { localStorage.setItem("codexpro-appearance", themeChoice.value); } catch {}
@@ -1941,23 +1950,22 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
       const descriptions = {
         safe: "Restricted native access within configured workspaces.",
         full: "Expanded native access within explicitly configured project roots.",
-        unrestricted: "Broader access to explicitly reviewed host directories. Protected paths and operation safeguards remain enforced."
+        unrestricted: "Native access to all accessible mounted filesystem roots after local review. Protected paths, workspace numeric ceilings and operation safeguards remain enforced; repository tool rules and blocked globs do not bind this profile."
       };
       const saved = accessEditor.dataset.savedProfile;
       const initial = saved === "legacy-full" ? "" : saved;
       const fullRoots = JSON.parse(accessEditor.dataset.fullRoots);
-      const hostRoots = JSON.parse(accessEditor.dataset.hostRoots);
       const newline = String.fromCharCode(10);
       let previousChoice = initial;
-      let drafts = {full: fullRoots.join(newline), unrestricted: hostRoots.join(newline)};
+      let drafts = {full: fullRoots.join(newline)};
       function clearReview() {
         review.hidden = true;
         command.textContent = "";
         feedback.textContent = "";
       }
       function renderAccess() {
-        scopeEditor.hidden = !["full", "unrestricted"].includes(choice.value);
-        accessEditor.querySelector("[data-scope-label]").textContent = choice.value === "unrestricted" ? "Additional host directories" : "Additional project roots";
+        scopeEditor.hidden = choice.value !== "full";
+        accessEditor.querySelector("[data-scope-label]").textContent = "Additional project roots";
         accessEditor.querySelector("[data-access-description]").textContent = descriptions[choice.value] || "Select a new explicit profile. Your saved legacy preference is unchanged.";
         scopes.value = drafts[choice.value] || "";
         accessEditor.querySelector("[data-prepare-access]").disabled = !choice.value;
@@ -1970,7 +1978,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
       });
       scopes.addEventListener("input", clearReview);
       accessEditor.querySelector("[data-reset-access]").addEventListener("click", () => {
-        drafts = {full: fullRoots.join(newline), unrestricted: hostRoots.join(newline)};
+        drafts = {full: fullRoots.join(newline)};
         previousChoice = initial;
         choice.value = initial;
         renderAccess();
@@ -1982,7 +1990,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
         const slash = String.fromCharCode(92);
         const apostrophe = String.fromCharCode(39);
         const quote = value => apostrophe + value.split(apostrophe).join(windows ? apostrophe + apostrophe : apostrophe + slash + apostrophe + apostrophe) + apostrophe;
-        const paths = choice.value === "safe" ? [] : scopes.value.split(newline).map(value => value.trim()).filter(Boolean);
+        const paths = choice.value !== "full" ? [] : scopes.value.split(newline).map(value => value.trim()).filter(Boolean);
         const hasControl = value => Array.from(value).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127 || (windows && [8216, 8217, 8218, 8219].includes(c.charCodeAt(0))));
         const isAbsolute = value => windows ? (/^[A-Za-z]:/.test(value) && (value[2] === slash || value[2] === "/")) || value.startsWith(slash + slash) : value.startsWith("/");
         if (paths.length > 32 || paths.some(value => !isAbsolute(value) || hasControl(value)) || hasControl(accessEditor.dataset.root)) {
@@ -1995,7 +2003,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
           return;
         }
         const args = ["codexpro settings set --access-profile", choice.value, "--root", quote(accessEditor.dataset.root)];
-        if (choice.value !== "safe") {
+        if (choice.value === "full") {
           args.push("--clear-projects");
           for (const value of paths) args.push("--allow-root", quote(value));
         }
@@ -2213,7 +2221,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
           if (status) {
             status.removeAttribute("role");
             status.setAttribute("role", "status");
-            status.textContent = "Profile saved. Your changes apply after you manually restart CodexPro.";
+            status.textContent = "Profile saved. Your changes apply after you manually restart CodexPro Full.";
           }
         } catch (error) {
           if (status) {
@@ -2337,9 +2345,31 @@ async function main(): Promise<void> {
     next();
   }
 
-  type HttpFailureReason = "auth_failure" | "auth_rate_limited" | "origin_denied" | "host_denied" | "missing_session" | "invalid_session" | "unknown_session" | "session_expired" | "session_evicted" | "capacity_rejected" | "malformed_request" | "payload_too_large" | "transport_interrupted" | "protocol_rejected" | "internal_error";
+  type HttpFailureReason = "auth_failure" | "auth_rate_limited" | "origin_denied" | "host_denied" | "missing_session" | "missing_session_reinitialize" | "invalid_session" | "unknown_session" | "session_expired" | "session_evicted" | "session_history_exhausted" | "capacity_rejected" | "malformed_request" | "payload_too_large" | "transport_interrupted" | "protocol_rejected" | "internal_error";
   const responseReasons = new WeakMap<Response, HttpFailureReason>();
   function failure(res: Response, reason: HttpFailureReason): void { responseReasons.set(res, reason); }
+  // Sessionless-but-expected arrivals (GET /mcp probes without a session
+  // header, notification-only POSTs) get the same fail-closed 400 session-error
+  // envelope, but a correct protocol rejection is handling, not an operational
+  // failure. Live clients re-probe GET /mcp after restarts and reconnects, and
+  // tunnel/toolbox health traffic does the same, so counting every such arrival
+  // as a missing_session fault makes connection diagnostics report healthy
+  // deployments as degraded. They are counted informationally under
+  // event:sessionless_arrival:<kind> and surfaced additively as
+  // sessionless_arrivals/sessionless_kinds. Response-expecting POSTs without a
+  // session, and unknown or invalid session ids, remain genuine failures.
+  type SessionlessArrivalKind = "sessionless_get" | "sessionless_notification" | "sessionless_discovery_probe";
+  const expectedSessionlessArrivals = new WeakMap<Response, SessionlessArrivalKind>();
+  function markSessionless(res: Response, kind: SessionlessArrivalKind): void { expectedSessionlessArrivals.set(res, kind); }
+  function sessionlessDiagnostics(snapshot: { counters: Record<string, number> }): { sessionless_arrivals: number; sessionless_kinds: Record<string, number> } {
+    const prefix = "event:sessionless_arrival:";
+    const kinds = Object.fromEntries(
+      Object.entries(snapshot.counters)
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, value]) => [key.slice(prefix.length), value])
+    );
+    return { sessionless_arrivals: Object.values(kinds).reduce((total, value) => total + value, 0), sessionless_kinds: kinds };
+  }
 
   function requestCorrelationId(req: Request): string | undefined {
     const value = (req as Request & { codexproRequestId?: string }).codexproRequestId;
@@ -2361,6 +2391,15 @@ async function main(): Promise<void> {
       const recordResponse = (interrupted: boolean) => {
         if (finished) return;
         finished = true;
+        const sessionlessKind = expectedSessionlessArrivals.get(res);
+        if (sessionlessKind) {
+          // The 400 session-error envelope is the protocol-correct answer for a
+          // sessionless probe; record the arrival as handled, not failed, so
+          // connection health is not degraded by expected client behavior.
+          telemetry.record({ stage: "response", status: "ok", backend: "http", entityId: requestId,
+            event: "sessionless_arrival:" + sessionlessKind, sessionState: sessionlessKind });
+          return;
+        }
         const reason = responseReasons.get(res) ?? (res.statusCode >= 500 ? "internal_error" : res.statusCode >= 400 ? "protocol_rejected" : interrupted ? "transport_interrupted" : undefined);
         telemetry.record({ stage: "response", status: reason ? "error" : "ok", backend: "http", entityId: requestId,
           ...(reason ? { event: "http_" + reason, reason } : req.method === "GET" && !res.writableFinished ? { sessionState: "stream_closed" } : {}) });
@@ -2370,9 +2409,9 @@ async function main(): Promise<void> {
     }
     if (!logRequests) { next(); return; }
     const started = Date.now();
-    console.error(`[CodexPro] ${req.method} ${req.path} received request_id=${requestId}`);
+    console.error(`[CodexPro Full] ${req.method} ${req.path} received request_id=${requestId}`);
     res.on("finish", () => {
-      console.error(`[CodexPro] ${req.method} ${req.path} -> ${res.statusCode} ${Date.now() - started}ms request_id=${requestId}`);
+      console.error(`[CodexPro Full] ${req.method} ${req.path} -> ${res.statusCode} ${Date.now() - started}ms request_id=${requestId}`);
     });
     next();
   });
@@ -2453,13 +2492,16 @@ async function main(): Promise<void> {
     createdAt: number;
     lastSeenAt: number;
     activeRequests: number;
+    activeTools: number;
+    requestIds: Set<string>;
+    closing?: boolean;
   };
 
   const transports = new Map<string, TransportRecord>();
   // Keep only bounded recent removal reasons; never expose session IDs in diagnostics.
-  const removedSessions = new Map<string, { reason: "session_expired" | "session_evicted"; at: number }>();
+  const removedSessions = new Map<string, { reason: "session_expired" | "session_evicted" | "session_history_exhausted"; at: number }>();
   let pendingInitializations = 0;
-  const workspaceRegistry = new WorkspaceRegistry();
+  const workspaceRegistry = new WorkspaceRegistry(config.allowedRoots);
   const runtimeState = new CodexProRuntimeState();
   const activityRegistry = new ActivityRegistry(new ActivityStore({
     baseDir: config.activityDir, maxRecords: config.maxActivityRecords, maxBytes: config.maxActivityBytes
@@ -2471,17 +2513,51 @@ async function main(): Promise<void> {
     return Array.isArray(value) ? value[0] : value;
   }
 
-  function sendSessionError(res: Response, sessionId: string | undefined): void {
-    const missing = !sessionId;
-    const malformed = Boolean(sessionId && !sessionIdPattern.test(sessionId));
-    failure(res, missing ? "missing_session" : malformed ? "invalid_session" : removedSessions.get(sessionId!)?.reason ?? "unknown_session");
+  // Mirrors the request/notification split used for session request-ID
+  // admission: a JSON-RPC message without a response id expects no answer.
+  function isNotificationOnlyRequest(body: unknown): boolean {
+    const items = Array.isArray(body) ? body : [body];
+    return items.length > 0 && items.every((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      const message = item as { jsonrpc?: unknown; method?: unknown; id?: unknown };
+      return message.jsonrpc === "2.0" && typeof message.method === "string" &&
+        typeof message.id !== "string" && !(typeof message.id === "number" && Number.isFinite(message.id));
+    });
+  }
+  // Modern MCP SDK clients in auto version-negotiation mode send exactly one
+  // id-bearing sessionless `server/discover` POST before any initialize and
+  // expect the protocol-correct 400 rejection as their legacy-detection signal:
+  // routine re-connection behavior, counted informationally.
+  function isEraNegotiationProbeRequest(body: unknown): boolean {
+    const items = Array.isArray(body) ? body : [body];
+    return items.length > 0 && items.every((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      return (item as { method?: unknown }).method === "server/discover";
+    });
+  }
+  function hasResponseExpectingItem(body: unknown): boolean {
+    const items = Array.isArray(body) ? body : [body];
+    return items.some((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      const id = (item as { id?: unknown }).id;
+      return typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+    });
+  }
+
+  function sendSessionError(res: Response, sessionId: string | undefined, expectedSessionless?: SessionlessArrivalKind, missingReason: HttpFailureReason = "missing_session"): void {
+    const missing = sessionId === undefined;
+    const malformed = !missing && !sessionIdPattern.test(sessionId!);
+    if (expectedSessionless) markSessionless(res, expectedSessionless);
+    else failure(res, missing ? missingReason : malformed ? "invalid_session" : removedSessions.get(sessionId!)?.reason ?? "unknown_session");
     res.status(missing || malformed ? 400 : 404).json({
       jsonrpc: "2.0",
       error: missing
         ? { code: -32000, message: "Bad Request: Mcp-Session-Id header is required" }
         : malformed
           ? { code: -32000, message: "Bad Request: invalid MCP session id" }
-          : { code: -32001, message: "Session not found" },
+          : { code: -32001, message: removedSessions.get(sessionId!)?.reason === "session_history_exhausted"
+            ? "MCP session request-ID history exhausted. Initialize a new session and reconcile earlier operation receipts before retrying mutations."
+            : "Session not found" },
       id: null
     });
   }
@@ -2490,7 +2566,7 @@ async function main(): Promise<void> {
     void record.transport.close?.();
   }
 
-  function removeIdle(sessionId: string, record: TransportRecord, reason: "session_expired" | "session_evicted"): void {
+  function removeIdle(sessionId: string, record: TransportRecord, reason: "session_expired" | "session_evicted" | "session_history_exhausted"): void {
     transports.delete(sessionId);
     removedSessions.set(sessionId, { reason, at: Date.now() });
     while (removedSessions.size > config.maxHttpSessions * 2) removedSessions.delete(removedSessions.keys().next().value!);
@@ -2501,14 +2577,14 @@ async function main(): Promise<void> {
     const now = Date.now();
     for (const [id, removed] of removedSessions) if (now - removed.at > config.httpSessionTtlMs) removedSessions.delete(id);
     for (const [sessionId, record] of transports) {
-      if (!record.activeRequests && now - record.lastSeenAt > config.httpSessionTtlMs) removeIdle(sessionId, record, "session_expired");
+      if (!record.activeRequests && !record.activeTools && now - record.lastSeenAt > config.httpSessionTtlMs) removeIdle(sessionId, record, "session_expired");
     }
   }
 
   function reserveInitialization(): boolean {
     pruneTransports();
     if (transports.size + pendingInitializations >= config.maxHttpSessions) {
-      const oldest = [...transports.entries()].filter(([, record]) => !record.activeRequests).sort((a,b) => a[1].lastSeenAt - b[1].lastSeenAt)[0];
+      const oldest = [...transports.entries()].filter(([, record]) => !record.activeRequests && !record.activeTools).sort((a,b) => a[1].lastSeenAt - b[1].lastSeenAt)[0];
       if (!oldest) return false;
       removeIdle(oldest[0], oldest[1], "session_evicted");
     }
@@ -2520,6 +2596,7 @@ async function main(): Promise<void> {
     if (!sessionId || !sessionIdPattern.test(sessionId)) return undefined;
     pruneTransports();
     const record = transports.get(sessionId);
+    if (record?.closing) return undefined;
     if (record) record.lastSeenAt = Date.now();
     return record;
   }
@@ -2542,6 +2619,55 @@ async function main(): Promise<void> {
     return () => { settled = true; release(); };
   }
 
+  // JSON-RPC request IDs cannot be reused within an MCP session. Reject before
+  // SDK dispatch, including after a disconnected response. Bound the history
+  // without evicting old IDs that might otherwise silently execute twice.
+  const maxSessionRequestIds = 4096;
+  function admitRequestIds(record: TransportRecord, body: unknown, res: Response, sessionId?: string): boolean {
+    // A transport-level rejection happens before dispatch. Reject an oversized
+    // batch here so its request IDs are never burned from the session history
+    // and the same IDs can be admitted again.
+    if (Array.isArray(body) && body.length > 100) {
+      failure(res, "protocol_rejected");
+      res.status(400).json({ jsonrpc: "2.0", error: { code: -32600, message: "MCP batch exceeds 100 entries; request not dispatched. Split the batch and retry." }, id: null });
+      return false;
+    }
+    const ids = new Set<string>();
+    for (const item of Array.isArray(body) ? body : [body]) {
+      if (!item || typeof item !== "object") continue;
+      const message = item as { jsonrpc?: unknown; method?: unknown; id?: unknown };
+      if (message.jsonrpc !== "2.0" || typeof message.method !== "string") continue;
+      if (typeof message.id !== "string" && !(typeof message.id === "number" && Number.isFinite(message.id))) continue;
+      const key = createHash("sha256").update(JSON.stringify(message.id)).digest("hex");
+      if (record.requestIds.has(key) || ids.has(key)) {
+        failure(res, "protocol_rejected");
+        res.status(400).json({ jsonrpc: "2.0", error: { code: -32600, message: "Duplicate MCP request ID; request not dispatched. Reconcile the original request before retrying." }, id: null });
+        return false;
+      }
+      ids.add(key);
+    }
+    if (record.requestIds.size + ids.size > maxSessionRequestIds) {
+      if (sessionId && !record.activeRequests && !record.activeTools) {
+        // A terminated MCP session returns 404, which directs conforming clients
+        // to initialize again. No request beyond this limit was dispatched.
+        removeIdle(sessionId, record, "session_history_exhausted");
+        sendSessionError(res, sessionId);
+      } else {
+        failure(res, "protocol_rejected");
+        res.setHeader("Retry-After", "1");
+        res.status(503).json({ jsonrpc: "2.0", error: { code: -32000, message: "MCP session request-ID history limit reached while work is active. Request not dispatched. Reconcile earlier operations; initialize a new session after active work settles." }, id: null });
+      }
+      return false;
+    }
+    for (const id of ids) record.requestIds.add(id);
+    return true;
+  }
+
+  function protectTool(record: TransportRecord): () => void {
+    record.activeTools++;
+    return () => { record.activeTools--; record.lastSeenAt = Date.now(); };
+  }
+
   const pruneTimer = setInterval(pruneTransports, Math.min(config.httpSessionTtlMs, 60_000));
   pruneTimer.unref();
 
@@ -2549,16 +2675,21 @@ async function main(): Promise<void> {
   // Use the same provider and policy checks as the status tool; never initialize or sync here.
   let providerProbe: { registry: WorkspacePolicyRegistry; promise: Promise<CapabilityExplanationInput["providerStatuses"]> } | undefined;
   async function defaultWorkspaceStatus(res: Response) {
-    const registry = policyRegistry;
     const registeredTools = latestRegisteredTools;
+    const registry = registeredTools.length ? policyRegistry : new WorkspacePolicyRegistry(config);
     let currentConfig: CodexProConfig;
-    try { currentConfig = registry.effectiveConfig(config.defaultRoot); }
+    let policyStatus: PolicySnapshotStatus;
+    try {
+      currentConfig = registry.effectiveConfig(config.defaultRoot);
+      policyStatus = registry.snapshotStatus(config.defaultRoot, registeredTools.length ? "last_initialized_mcp_session" : "next_session_preview");
+      if (policyStatus.freshness === "unavailable") throw new Error("Policy unavailable");
+    }
     catch {
       jsonError(res, 503, "workspace_policy_unavailable", "Applicable workspace policy is invalid or unavailable. Correct the local policy and reconnect.");
       return undefined;
     }
     const providerStatuses = await defaultProviderStatuses(registry);
-    return { currentConfig, providerStatuses, registeredTools };
+    return { currentConfig, providerStatuses, registeredTools, policyStatus };
   }
   async function defaultProviderStatuses(registry: WorkspacePolicyRegistry): Promise<CapabilityExplanationInput["providerStatuses"]> {
     if (!config.analysisEnabled || (!config.codeGraphEnabled && !config.lspEnabled)) return [];
@@ -2580,7 +2711,7 @@ async function main(): Promise<void> {
     res.setHeader("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'`);
     const status = await defaultWorkspaceStatus(res);
     if (!status) return;
-    res.type("html").send(onboardingPage(config, nonce, status.providerStatuses, status.currentConfig));
+    res.type("html").send(onboardingPage(config, nonce, status.providerStatuses, status.currentConfig, status.policyStatus));
   }
   app.get("/", serveOnboarding);
   app.get("/setup", serveOnboarding);
@@ -2588,10 +2719,12 @@ async function main(): Promise<void> {
   app.get("/healthz", (_req, res) => {
     res.json({
       ok: true,
-      name: "CodexPro",
+      name: "CodexPro Full",
       packageName: CODEXPRO_PACKAGE_NAME,
       version: CODEXPRO_VERSION,
       build: buildIdentity(),
+      runtimeGenerationId: runningGeneration ?? null,
+      runtimePid: process.pid,
       defaultRoot: config.defaultRoot,
       allowedRoots: config.allowedRoots,
       accessProfile: config.accessProfile ?? (config.bashMode === "full" ? "legacy-full" : "safe"),
@@ -2615,23 +2748,28 @@ async function main(): Promise<void> {
     const currentRuntime = readRuntimeConnection(config.defaultRoot);
     const status = await defaultWorkspaceStatus(res);
     if (!status) return;
+    const snapshotCounts = telemetry.snapshot();
     const snapshot = diagnosticsSnapshot(
-      status.currentConfig, telemetry.snapshot(), status.registeredTools, toolNamesForMode(status.currentConfig), transports.size,
+      status.currentConfig, snapshotCounts, status.registeredTools, toolNamesForMode(status.currentConfig), transports.size,
       {
-        runtimeGenerationId: typeof currentRuntime.runtimeGenerationId === "string" ? currentRuntime.runtimeGenerationId : undefined,
-        runtimeTransportState: String(currentRuntime.transportState ?? "unknown"),
+        runtimeGenerationId: ownsRuntimeRecord(currentRuntime) ? runningGeneration : undefined,
+        runtimeTransportState: ownsRuntimeRecord(currentRuntime) ? String(currentRuntime.transportState ?? "unknown") : "unknown",
         activeStructuredJobs,
         registrationObserved: status.registeredTools.length > 0,
         providerStatuses: status.providerStatuses
       }
     );
-    res.json(redactConfigPaths(config, snapshot, { labelUnknownPaths: true }));
+    // Additive truthfulness fields: sessionless-but-expected arrivals are
+    // counted informationally, never as http_failure_reasons.
+    const { connection: baseConnection, ...snapshotRest } = snapshot;
+    const connection = { ...(baseConnection as Record<string, unknown>), ...sessionlessDiagnostics(snapshotCounts) };
+    res.json(redactConfigPaths(config, { ...snapshotRest, connection, policy_snapshot: status.policyStatus }, { labelUnknownPaths: true }));
   });
 
   app.get("/admin/profile", async (_req, res) => {
     const status = await defaultWorkspaceStatus(res);
     if (!status) return;
-    res.json(profileResponse(config, status.providerStatuses, status.currentConfig));
+    res.json({ ...profileResponse(config, status.providerStatuses, status.currentConfig), policy_snapshot: status.policyStatus });
   });
 
   app.post("/admin/profile", sameOriginAdminRequest, adminRateLimit, adminBodyLimit, express.json({ limit: "32kb" }), async (req, res) => {
@@ -2657,9 +2795,10 @@ async function main(): Promise<void> {
       const profilePath = saveWorkspaceProfile(config.defaultRoot, payload, existing);
       res.json({
         ...profileResponse(config, status.providerStatuses, status.currentConfig),
+        policy_snapshot: status.policyStatus,
         saved: true,
         profile_path: profilePath,
-        message: "Saved. Restart CodexPro for these profile settings to apply."
+        message: "Saved. Restart CodexPro Full for these profile settings to apply."
       });
     } catch (error) {
       if (error instanceof SettingsConflictError) jsonError(res, 409, "profile_conflict", error.message);
@@ -2682,9 +2821,10 @@ async function main(): Promise<void> {
 
       const existingTransport = getTransport(sessionId);
       if (existingTransport) {
+        if (!admitRequestIds(existingTransport, req.body, res, sessionId)) return;
         transport = existingTransport.transport;
         settleRequest = protectRequest(existingTransport, res);
-      } else if (!sessionId && isInitializeRequestCompat(req.body)) {
+      } else if (sessionId === undefined && isInitializeRequestCompat(req.body)) {
         if (!reserveInitialization()) {
           failure(res, "capacity_rejected");
           res.setHeader("Retry-After", "1");
@@ -2703,7 +2843,8 @@ async function main(): Promise<void> {
           }
         } as any);
 
-        newRecord = { transport, createdAt: Date.now(), lastSeenAt: Date.now(), activeRequests: 0 };
+        newRecord = { transport, createdAt: Date.now(), lastSeenAt: Date.now(), activeRequests: 0, activeTools: 0, requestIds: new Set() };
+        if (!admitRequestIds(newRecord, req.body, res)) return;
         settleRequest = protectRequest(newRecord, res);
         (transport as any).onclose = () => {
           const closedSessionId = (transport as any).sessionId;
@@ -2717,11 +2858,19 @@ async function main(): Promise<void> {
           telemetryRegistry: telemetry,
           activityRegistry,
           activeSessionCount: () => transports.size,
+          beginToolExecution: () => protectTool(newRecord!),
+          // OpenAI Secure MCP Tunnel caps the whole serialized envelope at
+          // 10 MiB. Reserve 1 MiB for protocol/transport metadata; not a delivery guarantee.
+          ...(process.env.CODEXPRO_TUNNEL === "openai" ? { maxSerializedToolResultBytes: 9 * 1024 * 1024 } : {}),
           runtimeState,
         });
         await server.connect(transport);
       } else {
-        sendSessionError(res, sessionId);
+        sendSessionError(res, sessionId,
+          sessionId === undefined && isEraNegotiationProbeRequest(req.body) ? "sessionless_discovery_probe"
+          : sessionId === undefined && isNotificationOnlyRequest(req.body) ? "sessionless_notification"
+          : undefined,
+          sessionId === undefined && hasResponseExpectingItem(req.body) ? "missing_session_reinitialize" : "missing_session");
         return;
       }
 
@@ -2736,7 +2885,7 @@ async function main(): Promise<void> {
       if (!res.headersSent) {
         res.status(500).json({
           jsonrpc: "2.0",
-          error: { code: -32603, message: "Internal CodexPro MCP error. Check the local terminal for details." },
+          error: { code: -32603, message: "Internal CodexPro Full MCP error. Check the local terminal for details." },
           id: null
         });
       }
@@ -2752,11 +2901,19 @@ async function main(): Promise<void> {
     const sessionId = requestSessionId(req);
     const record = getTransport(sessionId);
     if (!record) {
-      sendSessionError(res, sessionId);
+      sendSessionError(res, sessionId, sessionId === undefined && req.method === "GET" ? "sessionless_get" : undefined);
+      return;
+    }
+    if (req.method === "DELETE" && (record.activeRequests || record.activeTools)) {
+      // Session deletion is not cancellation. Keep admitted work pinned and
+      // refuse termination until execution and response settlement are known.
+      failure(res, "protocol_rejected");
+      res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "MCP session has active execution. Termination is unavailable until work settles; reconcile operation receipts." }, id: null });
       return;
     }
     const dispatchStarted = Date.now();
     telemetry.record({ stage: "dispatch", status: "ok", backend: "http", ...(requestId ? { entityId: requestId } : {}) });
+    if (req.method === "DELETE") record.closing = true;
     const settleRequest = req.method === "DELETE" ? protectRequest(record, res) : undefined;
     try {
       await record.transport.handleRequest(req, res);
@@ -2766,7 +2923,10 @@ async function main(): Promise<void> {
       failure(res, "internal_error");
       telemetry.record({ stage: "completion", status: "error", backend: "http", errorBoundary: "MCP session handler failed", ...(requestId ? { entityId: requestId } : {}) });
       throw error;
-    } finally { settleRequest?.(); }
+    } finally {
+      if (req.method === "DELETE" && sessionId && transports.get(sessionId) === record) record.closing = false;
+      settleRequest?.();
+    }
   };
 
   app.get("/mcp", handleSessionRequest);
@@ -2808,12 +2968,19 @@ async function main(): Promise<void> {
   });
 
   const httpServer = app.listen(config.port, config.host, () => {
-    console.error(`[CodexPro] HTTP MCP listening on http://${config.host}:${config.port}/mcp`);
-    console.error(`[CodexPro] defaultRoot=${config.defaultRoot}`);
-    console.error(`[CodexPro] allowedRoots=${config.allowedRoots.join(", ")}`);
-    console.error(`[CodexPro] bashMode=${config.bashMode}`);
-    console.error(`[CodexPro] writeMode=${config.writeMode}`);
-    console.error(`[CodexPro] widgetDomain=${config.widgetDomain}`);
+    console.error(`[CodexPro Full] HTTP MCP listening on http://${config.host}:${config.port}/mcp`);
+    console.error(`[CodexPro Full] defaultRoot=${config.defaultRoot}`);
+    console.error(`[CodexPro Full] allowedRoots=${config.allowedRoots.join(", ")}`);
+    console.error(`[CodexPro Full] bashMode=${config.bashMode}`);
+    console.error(`[CodexPro Full] writeMode=${config.writeMode}`);
+    console.error(`[CodexPro Full] widgetDomain=${config.widgetDomain}`);
+  });
+  // A bind refusal (port in use or reserved) must surface as one bounded line
+  // and a non-zero exit, not an unhandled error-event stack.
+  httpServer.on("error", (error: NodeJS.ErrnoException) => {
+    console.error(`[CodexPro Full] HTTP listener failed on ${config.host}:${config.port}: ${redactSensitiveText(String(error.code ? `${error.code}: ${error.message}` : error.message)).slice(0, 300)}`);
+    process.exitCode = 1;
+    setImmediate(() => process.exit(1));
   });
 
   let shuttingDown = false;
@@ -2836,6 +3003,12 @@ async function main(): Promise<void> {
   };
   process.once("SIGINT", requestShutdown);
   process.once("SIGTERM", requestShutdown);
+  // Only launcher-spawned HTTP children have an IPC channel. Parent loss
+  // closes that channel without requiring PID scans or inferred ownership.
+  if (typeof process.send === "function") {
+    process.once("disconnect", requestShutdown);
+    if (!process.connected) requestShutdown();
+  }
 }
 
 main().catch((error) => {

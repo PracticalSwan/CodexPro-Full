@@ -27,9 +27,11 @@ export interface OperationReceipt {
   schemaVersion: 1;
   id: string;
   workspaceId: string;
+  workspaceRootIdentity?: string;
   kind: string;
   state: OperationState;
   idempotencyKeyHash?: string;
+  intentHash?: string;
   startedAt: string;
   updatedAt: string;
   summary?: OperationSummary;
@@ -40,6 +42,8 @@ export interface OperationReceipt {
 export interface OperationStartInput {
   kind: string;
   idempotencyKey?: string;
+  /** Canonical validated request parameters, never persisted in raw form. */
+  intent?: Record<string, unknown>;
 }
 export interface ChangeSetChange {
   path: string;

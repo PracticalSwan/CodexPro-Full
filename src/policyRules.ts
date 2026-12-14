@@ -35,26 +35,33 @@ function patchPaths(patch: unknown): string[] {
   return out;
 }
 
+function pathResource(value: unknown): string {
+  // Absolute path arguments are governed by the workspace guard, not by
+  // workspace-relative repository rules; they evaluate as the wildcard
+  // resource so a deny-all rule still applies.
+  try { return normalizePolicyResource("path", value); } catch { return "*"; }
+}
+
 export function policyResourcesForTool(action: string, args: Record<string, any> = {}): string[] {
   if (action === "bash" || action === "start_workspace_process") return [normalizePolicyResource("bash", args.command)];
   if (action === "git_push") return [normalizePolicyResource("git", `${args.remote ?? ""}/${args.branch ?? ""}`)];
-  if (action === "read_many" && Array.isArray(args.items)) return [...new Set(args.items.map((item: any) => normalizePolicyResource("path", item?.path)))];
-  if (action === "search_many" && Array.isArray(args.items)) return [...new Set(args.items.map((item: any) => normalizePolicyResource("path", item?.root ?? ".")))];
-  if (action === "search") return [normalizePolicyResource("path", args.path ?? ".")];
-  if (action === "tree") return [normalizePolicyResource("path", args.path ?? ".")];
+  if (action === "read_many" && Array.isArray(args.items)) return [...new Set(args.items.map((item: any) => pathResource(item?.path)))];
+  if (action === "search_many" && Array.isArray(args.items)) return [...new Set(args.items.map((item: any) => pathResource(item?.root ?? ".")))];
+  if (action === "search") return [pathResource(args.path ?? ".")];
+  if (action === "tree") return [pathResource(args.path ?? ".")];
   if (action === "challenge_tests" && Array.isArray(args.mutations)) {
-    return [...new Set(args.mutations.map((item: any) => normalizePolicyResource("path", item?.path)))];
+    return [...new Set(args.mutations.map((item: any) => pathResource(item?.path)))];
   }
   if (action === "prepare_change_set" && Array.isArray(args.changes)) {
-    return [...new Set(args.changes.map((item: any) => normalizePolicyResource("path", item?.path)))];
+    return [...new Set(args.changes.map((item: any) => pathResource(item?.path)))];
   }
   if (action === "apply_patch") {
     const paths = patchPaths(args.patch);
     return paths.length ? paths : ["*"];
   }
-  if (Array.isArray(args.paths)) return [...new Set(args.paths.map((item: unknown) => normalizePolicyResource("path", item)))];
-  if (typeof args.path === "string") return [normalizePolicyResource("path", args.path)];
-  if (typeof args.cwd === "string" && args.cwd.trim()) return [normalizePolicyResource("path", args.cwd)];
+  if (Array.isArray(args.paths)) return [...new Set(args.paths.map((item: unknown) => pathResource(item)))];
+  if (typeof args.path === "string") return [pathResource(args.path)];
+  if (typeof args.cwd === "string" && args.cwd.trim()) return [pathResource(args.cwd)];
   return ["*"];
 }
 

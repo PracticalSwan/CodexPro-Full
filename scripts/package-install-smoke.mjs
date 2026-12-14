@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { join, resolve } from "node:path";
 import { CODEXPRO_PACKAGE, assertCodexProReleaseEnvironment } from "./release-guard.mjs";
+import { fixtureDir } from "./smoke-fixtures.mjs";
 
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const npmCli = process.env.npm_execpath;
@@ -27,7 +27,7 @@ function requireSuccess(result, label) {
 }
 
 const release = assertCodexProReleaseEnvironment();
-const scratch = realpathSync(mkdtempSync(join(tmpdir(), "codexpro-package-smoke-")));
+const scratch = realpathSync(await fixtureDir("codexpro-package-smoke-"));
 const packDir = join(scratch, "pack");
 const consumerDir = join(scratch, "consumer");
 mkdirSync(packDir);

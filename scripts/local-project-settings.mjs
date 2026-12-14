@@ -3,6 +3,9 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isFullyQualifiedNativePath } from './native-path.mjs';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readWorkspaceProfile, saveWorkspaceProfile, codexProHome } from '../dist/profileStore.js';
 import { resolveBashRuntime } from '../dist/bashOps.js';
@@ -11,12 +14,14 @@ import { readSettingsJson, updateSettingsJson, SettingsConflictError } from './s
 const profiles = ['safe', 'full', 'unrestricted'];
 const LIMIT = 32;
 const BODY_LIMIT = 32768;
+const HOOK_ID = /^h[0-9a-f]{16}$/;
+const hooksCliPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'codexpro.mjs');
 const samePath = (a,b) => path.relative(a,b) === '';
 const inside = (root, target) => { const rel = path.relative(root,target); return !rel || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..'+path.sep)); };
 const revision = profile => createHash('sha256').update(JSON.stringify(profile)).digest('hex');
 const fail = (message, status=400) => { const error = new Error(message); error.status=status; throw error; };
 function canonical(input) {
-  if (typeof input !== 'string' || !path.isAbsolute(input) || input.length > 4096 || Array.from(input).some(c=>c.charCodeAt(0)<32 || c.charCodeAt(0)===127)) fail('Enter an absolute directory path.');
+  if (!isFullyQualifiedNativePath(input) || input.length > 4096 || Array.from(input).some(c=>c.charCodeAt(0)<32 || c.charCodeAt(0)===127)) fail('Enter an absolute directory path.');
   try {
     const real = fs.realpathSync.native(input);
     if (!fs.statSync(real).isDirectory()) fail('Not a directory.');
@@ -41,14 +46,14 @@ function protectedDirectory(target, profile) {
     return inside(expanded,target) || inside(real,target);
   }) || target.split(path.sep).some(n=>['.git','.ssh','.codexpro','.codex','.codegraph','.aws','.gnupg','.kube'].includes(n.toLowerCase()));
 }
-function directories(values, root, profile, hostScope=false) {
+function directories(values, root, profile) {
   if (!Array.isArray(values) || values.length>LIMIT) fail('Select at most 32 directories.');
   const result = [];
   for (const value of values) {
     const real = canonical(value);
     if (samePath(real,root)) fail('The primary workspace is already included.');
     if (protectedDirectory(real,profile)) fail('Protected directory cannot be selected: '+real);
-    if (!hostScope && (samePath(real,path.parse(real).root) || samePath(real,os.homedir()))) fail('Select an exact project directory, not a drive or home directory.');
+    if (samePath(real,path.parse(real).root) || samePath(real,os.homedir())) fail('Select an exact project directory, not a drive or home directory.');
     if (result.some(p=>samePath(p,real))) fail('Duplicate directory: '+real);
     result.push(real);
   }
@@ -59,7 +64,7 @@ function runtimeSelection(profile) {
 }
 function executablePath(input) {
   if(input==='')return '';
-  if(typeof input!=='string'||!path.isAbsolute(input)||input.length>4096||Array.from(input).some(c=>c.charCodeAt(0)<32||c.charCodeAt(0)===127))fail('Enter an absolute executable path or leave it blank.');
+  if(!isFullyQualifiedNativePath(input)||input.length>4096||Array.from(input).some(c=>c.charCodeAt(0)<32||c.charCodeAt(0)===127))fail('Enter an absolute executable path or leave it blank.');
   let real;
   try{real=fs.realpathSync.native(input);if(!fs.statSync(real).isFile())throw Error('Not a file');}catch{fail('Executable file is unavailable: '+input);}
   return real;
@@ -69,7 +74,7 @@ function validateRuntime(input,current) {
   if(input===undefined)return previous;
   if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!Object.hasOwn(previous,k)))fail('Invalid shell runtime settings.');
   const next={...previous,...input};
-  if(!['auto','native-bash','wsl'].includes(next.bashRuntime)||(next.bashRuntime==='wsl'&&process.platform!=='win32'))fail('Choose a supported Bash runtime.');
+  if(!['auto','native-bash','wsl','powershell','cmd'].includes(next.bashRuntime)||((next.bashRuntime==='wsl'||next.bashRuntime==='powershell'||next.bashRuntime==='cmd')&&process.platform!=='win32'))fail('Choose a supported shell runtime.');
   if(JSON.stringify(next)===JSON.stringify(previous))return previous;
   next.bashExecutable=executablePath(next.bashExecutable);
   next.gitExecutable=executablePath(next.gitExecutable);
@@ -88,7 +93,7 @@ function executableIdentity(file) {
 }
 function reviewIdentities(selection,profile) {
   const previous=runtimeSelection(profile);
-  const paths=[...selection.projects,...selection.hosts].map(directoryIdentity);
+  const paths=selection.projects.map(directoryIdentity);
   if(JSON.stringify(selection.runtime)!==JSON.stringify(previous)){
     for(const file of [selection.runtime.bashExecutable,selection.runtime.gitExecutable])if(file)paths.push(executableIdentity(file));
   }
@@ -99,6 +104,58 @@ function globalPreferences() {
   const raw=readSettingsJson(file)??{};
   return {file,raw,revision:revision(raw),selection:{autoUpdateEnabled:raw.autoUpdateEnabled===undefined||raw.autoUpdateEnabled===true,localServiceProbeEnabled:raw.localServiceProbeEnabled===true}};
 }
+// Hooks management bridges the local operator to the contract CLI surface.
+// The editor never grants hook execution trust; it only lists state and
+// persists individual on/off overrides through the same commands an operator
+// could run in their terminal.
+function terminalQuoted(value) {
+  if (process.platform==='win32') return "'"+value.replaceAll("'","''")+"'";
+  return "'"+value.replaceAll("'","'\\''")+"'";
+}
+function hooksCliError(text) {
+  const lines=String(text||'').split(/\r?\n/).map(line=>line.trim()).filter(Boolean).filter(line=>!line.startsWith('at '));
+  return lines[0]||'Hooks command failed.';
+}
+function hooksCli(args) {
+  return new Promise(resolve=>{
+    execFile(process.execPath,[hooksCliPath,...args],{timeout:20000,windowsHide:true,maxBuffer:1048576,encoding:'utf8'},(error,stdout,stderr)=>{
+      if(error)resolve({ok:false,error:hooksCliError(stderr||stdout||error.message)});
+      else resolve({ok:true,stdout:String(stdout||'')});
+    });
+  });
+}
+// Only the --json list commands return JSON; mutating commands report through
+// their exit status and a human-readable status line.
+async function hooksCliJson(args) {
+  const result=await hooksCli(args);
+  if(!result.ok)return result;
+  const text=result.stdout.trim();
+  let parsed;
+  try{parsed=JSON.parse(text);}
+  catch{
+    const start=text.indexOf('{'),end=text.lastIndexOf('}');
+    try{parsed=JSON.parse(text.slice(start,end+1));}
+    catch{return {ok:false,error:'Hooks command did not return JSON.'};}
+  }
+  return {ok:true,data:parsed};
+}
+function hooksCommands(root) {
+  const quoted=terminalQuoted(root);
+  return {
+    projectCommands:[
+      {title:'View project hooks',description:'Inspect hook configuration and its current trust fingerprint.',command:'codexpro hooks project status --root '+quoted},
+      {title:'Create hook configuration',description:'Create an empty, untrusted hook file without overwriting an existing file.',command:'codexpro hooks project init --root '+quoted},
+      {title:'Add a project hook',description:'Guided local setup: event, executable, argument array and timeout. Adding or editing hooks never grants trust.',command:'codexpro hooks project add --root '+quoted},
+      {title:'Enable reviewed project hooks',description:'Review the exact configuration and explicitly confirm its fingerprint locally.',command:'codexpro hooks project enable --root '+quoted},
+      {title:'Disable project hooks',description:'Revoke local execution trust without deleting the hook configuration.',command:'codexpro hooks project disable --root '+quoted}
+    ],
+    globalCommands:[
+      {title:'Staged-commit safety status',description:'Inspect the optional user-global commit gate.',command:'codexpro hooks staged-commit status'},
+      {title:'Enable staged-commit safety',description:'Enable the packaged commit check for all CodexPro Full workspaces.',command:'codexpro hooks staged-commit enable'},
+      {title:'Disable staged-commit safety',description:'Disable only the optional packaged global commit check.',command:'codexpro hooks staged-commit disable'}
+    ]
+  };
+}
 function readBody(req) {
   return new Promise((resolve,reject)=>{
     let size=0; const chunks=[];
@@ -107,22 +164,25 @@ function readBody(req) {
     req.on('error',reject);
   });
 }
-const page = String.raw`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CodexPro · Local settings</title><style nonce="NONCE">
-:root{color-scheme:light dark;--bg:#f5f6f8;--card:#fff;--ink:#172230;--muted:#536477;--line:#d5dce5;--accent:#245dcc;--button:#fff;--hover:#eef3ff}
-@media(prefers-color-scheme:dark){:root{--bg:#11161e;--card:#1c2531;--ink:#eef3fa;--muted:#acbacb;--line:#374353;--accent:#83adff;--button:#111b2d;--hover:#263850}}
+const page = String.raw`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CodexPro Full · Local settings</title><style nonce="NONCE">
+:root{color-scheme:light;--bg:#f5f6f8;--card:#fff;--ink:#172230;--muted:#536477;--line:#d5dce5;--accent:#245dcc;--button:#fff;--hover:#eef3ff}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,sans-serif}main{max-width:920px;margin:auto;padding:24px 16px 40px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}h1{font-size:22px;margin:0;letter-spacing:-.5px}h2{font-size:16px;margin:0 0 5px}p{margin:4px 0 12px;color:var(--muted)}.tag{font-size:12px;border:1px solid var(--line);border-radius:20px;padding:5px 10px;color:var(--muted)}section{border:1px solid var(--line);border-radius:12px;background:var(--card);padding:16px;margin-bottom:12px;min-width:0}label{display:block;font-weight:600;margin-bottom:6px}input,select,button{font:inherit;border:1px solid var(--line);border-radius:7px;min-height:40px;padding:8px 12px;background:var(--card);color:var(--ink)}input,select{width:100%;min-width:0}button{cursor:pointer;white-space:normal;font-weight:600}button:hover{background:var(--hover)}button:disabled{opacity:.5;cursor:not-allowed}.primary{background:var(--accent);color:var(--button);border-color:var(--accent)}.primary:hover{filter:brightness(.93);background:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.row{display:flex;gap:8px;align-items:center;margin:8px 0;min-width:0}.row input{flex:1}.check{display:flex;align-items:center;gap:8px}.check input{width:16px;min-height:16px;flex-shrink:0}#bash-runtime,#bash-executable,#git-executable{margin-bottom:10px}.paths{list-style:none;padding:0;margin:10px 0}.paths li{display:flex;align-items:center;gap:12px;justify-content:space-between;border-top:1px solid var(--line);padding:8px 0}.paths code,code{overflow-wrap:anywhere;min-width:0;font-size:12px}.paths button{flex-shrink:0;min-height:34px;padding:5px 10px}.empty{color:var(--muted);font-size:13px}.actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}.error{color:var(--ink);border-left:3px solid #c34f36;padding-left:8px}dialog{max-width:min(720px,calc(100% - 24px));width:100%;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px}dialog::backdrop{background:#0008}.browse-list{max-height:40vh;overflow:auto;display:grid;gap:5px;margin:10px 0}.browse-list button{text-align:left;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:12px;border-radius:8px;max-height:45vh;overflow:auto;font-size:12px}[hidden]{display:none!important}@media(max-width:480px){main{padding:15px 12px}.row{flex-wrap:wrap}.row input{flex:1 1 100%}.row button{flex:1}header{align-items:flex-start}.tag{white-space:nowrap}.actions button{flex:1}}
  .locations{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}.locations button{max-width:100%;overflow-wrap:anywhere;text-align:left;min-height:34px;padding:5px 9px}#running-profile{font-weight:600}#running-projects{margin-bottom:12px}dialog{max-height:calc(100dvh - 24px);overflow:auto}
+/* Hooks management view. Theme tokens only; dark values below adapt to an explicit dark preference while the light default stays authoritative. */
+@media(prefers-color-scheme:dark){:root{--bg:#11161e;--card:#1c2531;--ink:#eef3fa;--muted:#acbacb;--line:#374353;--accent:#83adff;--button:#111b2d;--hover:#263850}}
+.hook-note{color:var(--muted);font-size:13px;margin:6px 0}.hook-trustline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}.chip{font-size:11px;border:1px solid var(--line);border-radius:12px;padding:2px 8px;color:var(--muted);white-space:nowrap}.chip-trusted,.chip-on{border-color:var(--accent);color:var(--accent)}.chip-warn{border-color:#c34f36;color:#c34f36}.chip-off{border-style:dashed}.hook-event{margin:12px 0 2px;min-width:0}.hook-event h3{font-size:12px;letter-spacing:.4px;text-transform:uppercase;color:var(--muted);margin:0 0 2px}.hook-rows{list-style:none;padding:0;margin:0}.hook-row{display:flex;gap:12px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding:9px 0;min-width:0;flex-wrap:wrap}.hook-row.hook-off .hook-info{opacity:.62}.hook-info{min-width:0;flex:1 1 240px;display:grid;gap:4px}.hook-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.switch{position:relative;display:inline-flex;align-items:center;gap:8px;cursor:pointer;flex-shrink:0;font-weight:400;margin:0}.switch input{appearance:none;-webkit-appearance:none;width:40px;height:22px;min-height:22px;min-width:40px;padding:0;margin:0;border-radius:20px;border:1px solid var(--line);background:var(--hover);position:relative;cursor:pointer;transition:background .15s,border-color .15s;flex-shrink:0}.switch input::before{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform .15s,background .15s}.switch input:checked{background:var(--accent);border-color:var(--accent)}.switch input:checked::before{transform:translateX(18px);background:var(--button)}.switch input:disabled{opacity:.5;cursor:not-allowed}.hook-commands{display:grid;gap:10px;margin-top:10px}.hook-command-item{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}.hook-command-item>div{min-width:0;flex:1 1 240px}.hook-command-item strong{font-size:13px}.hook-command-item p{margin:2px 0;color:var(--muted);font-size:12px}.hook-command-item code{font-size:12px}.copy-mini{min-height:34px;padding:5px 10px;flex-shrink:0}
 </style></head><body><main><header><div><h1>Workspace settings</h1><p>Choose what this launcher can access on its next start.</p></div><span class="tag">Local operator</span></header>
 <section><h2>Primary workspace</h2><code id="root">Loading…</code><p id="current"></p></section>
 <section id="running-section" hidden><h2>Running connector — additional roots</h2><p id="running-profile"></p><p id="running-help">These folders are available now. Launch-only arguments are not automatically saved. Import them into the next-launch draft, then review and save.</p><ul class="paths" id="running-projects"></ul><button id="import-running" type="button">Include running project roots in draft</button></section>
 <div id="editor" hidden>
 <section><label for="profile">Next-launch access profile</label><select id="profile"><option value="">Keep existing default</option><option value="safe">Safe</option><option value="full">Full</option><option value="unrestricted">Unrestricted</option></select><p id="profile-help"></p></section>
 <section><h2 id="projects-title">Additional projects</h2><p id="projects-help">Saved independent absolute project folder roots, on any accessible drive. These are restored on the next Safe, Full or legacy launch.</p><ul class="paths" id="projects"></ul><div class="row"><input id="project-input" aria-label="Project directory" placeholder="Absolute project path"><button id="project-browse">Browse</button><button id="project-add">Add project</button></div></section>
-<section><h2 id="hosts-title">Unrestricted host scopes</h2><p id="hosts-help">Used only in Unrestricted. Ordinary project grants do not automatically become broad host scopes. Add the directories you intend to authorize here.</p><ul class="paths" id="hosts"></ul><div class="row"><input id="host-input" aria-label="Host directory" placeholder="Absolute directory path"><button id="host-browse">Browse</button><button id="host-add">Add scope</button></div></section>
 <section><h2>Shell and Git runtime</h2><p>Use automatic platform discovery or configure exact executable files. These settings do not enable Bash or unrestricted environment inheritance.</p><label for="bash-runtime">Bash runtime</label><select id="bash-runtime"><option value="auto">Automatic</option><option value="native-bash">Native Bash</option><option value="wsl">WSL (Windows)</option></select><label for="bash-executable">Custom Bash executable (optional)</label><input id="bash-executable" placeholder="Automatic discovery"><label for="git-executable">Custom Git executable (optional)</label><input id="git-executable" placeholder="Automatic discovery"></section>
 <section><p id="dirty">No unsaved changes.</p><div class="actions"><button id="discard">Discard</button><button id="review" class="primary">Review changes</button></div></section></div>
 <p role="status" aria-live="polite" id="message"></p><button id="reload" hidden>Reload saved settings</button>
-<section id="global-editor" hidden><h2>Global preferences</h2><p>These defaults apply to this OS user across workspaces. Existing workspace overrides and capability gates still apply.</p><label class="check"><input type="checkbox" id="auto-update"> Check for stable updates at startup</label><label class="check"><input type="checkbox" id="default-probe"> Enable the default local service probe for eligible workspaces</label><div class="actions"><button id="global-discard">Discard</button><button id="global-save" class="primary">Save global preferences</button></div><p id="global-message" role="status" aria-live="polite"></p></section></main>
+<section id="global-editor" hidden><h2>Global preferences</h2><p>These defaults apply to this OS user across workspaces. Existing workspace overrides and capability gates still apply.</p><label class="check"><input type="checkbox" id="auto-update"> Check for stable updates at startup</label><label class="check"><input type="checkbox" id="default-probe"> Enable the default local service probe for eligible workspaces</label><div class="actions"><button id="global-discard">Discard</button><button id="global-save" class="primary">Save global preferences</button></div><p id="global-message" role="status" aria-live="polite"></p></section>
+<section id="hooks-project" hidden><h2>Project hooks</h2><p>Switches persist individual enable or disable overrides for hooks in this workspace configuration. Every row states whether it is configured, whether the configuration fingerprint is trusted, and whether the hook is enabled. This page displays trust and never grants execution trust.</p><div id="hooks-project-state"></div><div id="hook-groups"></div><div class="actions"><button id="hooks-refresh" type="button">Refresh hooks</button></div><details id="hooks-commands"><summary>Local terminal commands</summary><p class="hook-note">Run these in your local terminal for this workspace. The page never executes them.</p><div id="hooks-project-commands" class="hook-commands"></div></details><p id="hooks-project-message" role="status" aria-live="polite"></p></section>
+<section id="hooks-global" hidden><h2>Staged-commit safety (user-global)</h2><p>The built-in gate runs the packaged staged-commit check before every <code>git_commit</code> for this OS user, across workspaces. It is off by default, independent of project-hook trust, and never enables any project hook.</p><div id="hooks-global-state"></div><details id="hooks-global-commands-block"><summary>Local terminal commands</summary><div id="hooks-global-commands" class="hook-commands"></div></details><p id="hooks-global-message" role="status" aria-live="polite"></p></section></main>
 <dialog id="folder" aria-labelledby="folder-title"><h2 id="folder-title">Select directory</h2><div id="folder-locations" class="locations" aria-label="Drives and locations"></div><label for="folder-path">Location</label><div class="row"><input id="folder-path"><button id="folder-go">Go</button><button id="folder-up">Up</button></div><p id="folder-error" role="status"></p><div class="browse-list" id="folder-list"></div><div class="actions"><button id="folder-cancel">Cancel</button><button id="folder-select" class="primary">Select this folder</button></div></dialog>
 <dialog id="confirm" aria-labelledby="review-title"><h2 id="review-title">Review exact changes</h2><p>These canonical directories will be saved for the next manual start. The running connector will not change.</p><pre id="review-text"></pre><div class="actions"><button id="cancel">Cancel</button><button id="save" class="primary">Save reviewed settings</button></div></dialog>
 <script nonce="NONCE">
@@ -138,20 +198,18 @@ let saved, draft, reviewId, folderTarget, folderPath, busy=false, globalSaved, g
 const tell=(msg,error=false)=>{$('message').textContent=msg;$('message').classList.toggle('error',error)};
 async function api(route,body){const options={headers:{Authorization:'Bearer '+key}};if(body!==undefined){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body)}const res=await fetch('/api/'+route,options);const value=await res.json();if(res.status===401){key='';try{sessionStorage.removeItem(sessionKey)}catch{}}if(!res.ok)throw Error(value.error||'Request failed');return value}
 const copy=x=>JSON.parse(JSON.stringify(x));
-function render(){for(const [field,id] of [['projects','projects'],['hosts','hosts']]){const list=$(id);list.replaceChildren();for(const [index,value] of draft[field].entries()){const li=document.createElement('li'), code=document.createElement('code'),button=document.createElement('button');code.textContent=value;button.textContent='Remove';button.setAttribute('aria-label','Remove '+value);button.onclick=()=>{draft[field].splice(index,1);render()};li.append(code,button);list.append(li)}if(!draft[field].length){const li=document.createElement('li');li.className='empty';li.textContent='No additional directories';list.append(li)}}
+function render(){const list=$('projects');list.replaceChildren();for(const [index,value] of draft.projects.entries()){const li=document.createElement('li'), code=document.createElement('code'),button=document.createElement('button');code.textContent=value;button.textContent='Remove';button.setAttribute('aria-label','Remove '+value);button.onclick=()=>{draft.projects.splice(index,1);render()};li.append(code,button);list.append(li)}if(!draft.projects.length){const li=document.createElement('li');li.className='empty';li.textContent='No additional directories';list.append(li)}
 $('profile').value=draft.profile;$('profile').querySelector('[value=""]').disabled=Boolean(saved.selection.profile);
 $('bash-runtime').value=draft.runtime.bashRuntime;$('bash-runtime').querySelector('[value="wsl"]').disabled=saved.platform!=='win32';
 $('bash-executable').value=draft.runtime.bashExecutable;$('git-executable').value=draft.runtime.gitExecutable;
 $('projects-title').textContent=draft.profile==='unrestricted'?'Projects saved for Safe / Full':'Additional projects';
-$('hosts-title').textContent=draft.profile==='unrestricted'?'Additional projects and host directories (active)':'Unrestricted host scopes';
-$('hosts-help').textContent=draft.profile==='unrestricted'?'Add your extra project folders here. This exact list is restored on the next Unrestricted start.':'Used only in Unrestricted. Ordinary project grants do not automatically become broad host scopes.';
-$('profile-help').textContent=draft.profile==='unrestricted'?'Use the host scopes below to authorize additional directories. Saved projects are retained for other profiles.':draft.profile==='full'?'Expanded native access within exact project roots.':draft.profile==='safe'?'Restricted access within configured workspaces.':'Keep the existing default and its independent Bash settings.';
-const dirty=JSON.stringify(draft)!==JSON.stringify(saved.selection);$('dirty').textContent=dirty?'Unsaved changes.':'No unsaved changes.';$('review').disabled=busy||!dirty;$('discard').disabled=busy||!dirty;renderRunning()}
-function renderRunning(){const live=saved.running;$('running-section').hidden=!live;if(!live)return;$('running-profile').textContent='Active access profile: '+live.profile;const list=$('running-projects');list.replaceChildren();for(const value of live.projects){const li=document.createElement('li'),code=document.createElement('code');code.textContent=value;li.append(code);list.append(li)}if(!live.projects.length){const li=document.createElement('li');li.textContent='No running additional roots';list.append(li)}$('running-help').textContent=live.profile==='unrestricted'?'These are running host scopes, not ordinary project grants. Review the separate host-scope list below; no scope is copied automatically.':'These folders are available now. Launch-only arguments are not automatically saved. Include them in the next-launch draft, then review and save.';$('import-running').hidden=live.profile==='unrestricted';$('import-running').disabled=live.profile==='unrestricted'||!live.projects.some(value=>!draft.projects.includes(value));}
+$('profile-help').textContent=draft.profile==='unrestricted'?'Native access to all accessible mounted filesystem roots. Protected paths, workspace numeric ceilings and independent operation safeguards remain enforced; a repository\x27s tool rules, mode restrictions and blocked globs do not bind this profile. Saved projects are retained for Safe and Full.'+(saved.needsUnrestrictedReview?' Your legacy scoped preference stays narrow until you review and save this selection.':''):draft.profile==='full'?'Expanded native access within exact project roots.':draft.profile==='safe'?'Restricted access within configured workspaces.':'Keep the existing default and its independent Bash settings.';
+const dirty=JSON.stringify(draft)!==JSON.stringify(saved.selection);const needsReview=saved.needsUnrestrictedReview&&draft.profile==='unrestricted';$('dirty').textContent=dirty?'Unsaved changes.':needsReview?'Review required to enable native filesystem access.':'No unsaved changes.';$('review').disabled=busy||(!dirty&&!needsReview);$('discard').disabled=busy||!dirty;renderRunning()}
+function renderRunning(){const live=saved.running;$('running-section').hidden=!live;if(!live)return;$('running-profile').textContent='Active access profile: '+live.profile;const list=$('running-projects');list.replaceChildren();for(const value of live.projects){const li=document.createElement('li'),code=document.createElement('code');code.textContent=value;li.append(code);list.append(li)}if(!live.projects.length){const li=document.createElement('li');li.textContent='No running additional roots';list.append(li)}$('running-help').textContent=live.profile==='unrestricted'?'These are running filesystem roots, not ordinary project grants. They are not copied into saved projects.':'These folders are available now. Launch-only arguments are not automatically saved. Include them in the next-launch draft, then review and save.';$('import-running').hidden=live.profile==='unrestricted';$('import-running').disabled=live.profile==='unrestricted'||!live.projects.some(value=>!draft.projects.includes(value));}
 $('import-running').onclick=()=>{if(!saved.running||saved.running.profile==='unrestricted')return;const merged=[...new Set([...draft.projects,...saved.running.projects])];if(merged.length>32)return tell('At most 32 directories. Remove unwanted entries first.',true);draft.projects=merged;render();tell('Running project roots added to draft. Review and save to persist them.')};
 async function load(){try{saved=await api('state');draft=copy(saved.selection);$('root').textContent=saved.root;$('current').textContent='Saved profile: '+(draft.profile||'Default / legacy')+' · Changes apply on next start.';$('editor').hidden=false;$('reload').hidden=true;render();tell('')}catch(e){tell(e.message+' Open a new local settings session from the launcher (o).',true)}}
 function add(field,id){const input=$(id),value=input.value.trim();if(!value)return tell('Enter a directory or choose Browse.',true);if(draft[field].includes(value))return tell('Directory is already listed.',true);if(draft[field].length>=32)return tell('At most 32 directories.',true);draft[field].push(value);input.value='';render();tell('')}
-$('project-add').onclick=()=>add('projects','project-input');$('host-add').onclick=()=>add('hosts','host-input');
+$('project-add').onclick=()=>add('projects','project-input');
 $('profile').onchange=()=>{draft.profile=$('profile').value;render()};
 $('bash-runtime').onchange=()=>{draft.runtime.bashRuntime=$('bash-runtime').value;render()};
 for(const [id,field] of [['bash-executable','bashExecutable'],['git-executable','gitExecutable']])$(id).oninput=()=>{draft.runtime[field]=$(id).value;render()};
@@ -170,17 +228,17 @@ async function browse(value){
     if(!current())return;
     folderPath=data.path;$('folder-path').value=data.path;$('folder-up').disabled=!data.parent;$('folder-up').onclick=()=>browse(data.parent);$('folder-list').replaceChildren();
     for(const dir of data.directories){const button=document.createElement('button');button.textContent=dir.name;button.onclick=()=>browse(dir.path);$('folder-list').append(button)}
-    const ineligible=data.path===saved.root||(folderTarget==='project-input'&&(data.path===data.driveRoot||data.path===data.home));
+    const ineligible=data.path===saved.root||data.path===data.driveRoot||data.path===data.home;
     $('folder-error').textContent=ineligible?'Choose a different, exact directory.':data.truncated?'Showing the first 200 directories. Enter a more specific location.':'';$('folder-select').disabled=ineligible;
   }catch(e){if(current()){$('folder-error').textContent=e.message;$('folder-select').disabled=true}}
 }
 async function openFolder(id){folderTarget=id;folderPath=undefined;const session=++folderSession;const current=()=>session===folderSession&&$('folder').open;$('folder-list').replaceChildren();$('folder-locations').replaceChildren();$('folder-path').value=$(id).value||'';$('folder').showModal();invalidateFolder('Choose a drive or location, or enter an absolute folder path.');const locationRequest=folderRevision;try{const data=await api('locations');if(!current())return;for(const dir of data.locations){const button=document.createElement('button');button.textContent=dir.name;button.onclick=()=>browse(dir.path);$('folder-locations').append(button)}}catch(e){if(current()&&locationRequest===folderRevision)$('folder-error').textContent=e.message}if(current()&&locationRequest===folderRevision&&$(id).value)browse($(id).value)}
-$('project-browse').onclick=()=>openFolder('project-input');$('host-browse').onclick=()=>openFolder('host-input');$('folder-go').onclick=()=>browse($('folder-path').value);
+$('project-browse').onclick=()=>openFolder('project-input');$('folder-go').onclick=()=>browse($('folder-path').value);
 $('folder-path').oninput=()=>invalidateFolder('Resolve the entered location with Go or Enter.');
 $('folder-path').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();browse($('folder-path').value)}};
 $('folder').addEventListener('close',()=>{if(!$('folder').open){folderSession++;folderRevision++;folderPath=undefined}});
 $('folder-cancel').onclick=()=>$('folder').close();$('folder-select').onclick=()=>{if(!folderPath||$('folder-select').disabled)return;$(folderTarget).value=folderPath;$('folder').close()};
-$('review').onclick=async()=>{busy=true;render();try{const result=await api('review',{revision:saved.revision,...draft});reviewId=result.id;$('review-text').textContent='Profile: '+(result.selection.profile||'Default / legacy')+'\n\nProjects:\n'+(result.selection.projects.join('\n')||'(none)')+'\n\nUnrestricted scopes:\n'+(result.selection.hosts.join('\n')||'(none)');$('review-text').textContent+='\n\nBash runtime: '+result.selection.runtime.bashRuntime+'\nBash executable: '+(result.selection.runtime.bashExecutable||'Automatic')+'\nGit executable: '+(result.selection.runtime.gitExecutable||'Automatic');$('confirm').showModal();tell('')}catch(e){tell(e.message,true);$('reload').hidden=false}finally{busy=false;render()}};
+$('review').onclick=async()=>{busy=true;render();try{const result=await api('review',{revision:saved.revision,...draft,unrestrictedHostAccess:draft.profile==='unrestricted'});reviewId=result.id;$('review-text').textContent='Profile: '+(result.selection.profile||'Default / legacy')+'\n\nProjects:\n'+(result.selection.projects.join('\n')||'(none)')+(result.selection.unrestrictedHostAccess?'\n\nFilesystem access: all accessible mounted roots. Protected paths and independent operation safeguards remain active.':'');$('review-text').textContent+='\n\nBash runtime: '+result.selection.runtime.bashRuntime+'\nBash executable: '+(result.selection.runtime.bashExecutable||'Automatic')+'\nGit executable: '+(result.selection.runtime.gitExecutable||'Automatic');$('confirm').showModal();tell('')}catch(e){tell(e.message,true);$('reload').hidden=false}finally{busy=false;render()}};
 $('cancel').onclick=()=>{$('confirm').close();reviewId=null};
 $('save').onclick=async()=>{$('save').disabled=true;try{await api('save',{id:reviewId});$('confirm').close();await load();tell('Saved. Your next manual codexpro start restores these selections. Press o again to refresh the main dashboard.')}catch(e){$('confirm').close();tell(e.message,true);$('reload').hidden=false}finally{$('save').disabled=false;reviewId=null}};
 function globalDraft(){return {autoUpdateEnabled:$('auto-update').checked,localServiceProbeEnabled:$('default-probe').checked}}
@@ -190,32 +248,144 @@ async function loadGlobals(){try{globalSaved=await api('global');$('auto-update'
 $('auto-update').onchange=renderGlobals;$('default-probe').onchange=renderGlobals;
 $('global-discard').onclick=()=>{$('auto-update').checked=globalSaved.selection.autoUpdateEnabled;$('default-probe').checked=globalSaved.selection.localServiceProbeEnabled;renderGlobals();$('global-message').textContent='Global edits discarded.'};
 $('global-save').onclick=async()=>{globalBusy=true;renderGlobals();try{await api('global',{revision:globalSaved.revision,...globalDraft()});await loadGlobals();if(saved&&draft&&JSON.stringify(draft)===JSON.stringify(saved.selection))await load();$('global-message').textContent='Global defaults saved. Reopen the main dashboard to refresh inherited workspace defaults.'}catch(e){$('global-message').textContent=e.message}finally{globalBusy=false;renderGlobals()}};
+let hooksData=null,hooksBusyIds=new Set(),hooksGlobalBusy=false,hooksLoadBusy=false;
+const HOOK_EVENTS=['session_start','before_tool','after_tool','task_end'],HOOK_ID_PATTERN=/^h[0-9a-f]{16}$/;
+const el=(tag,cls,text)=>{const node=document.createElement(tag);if(cls)node.className=cls;if(text!==undefined)node.textContent=text;return node};
+const chip=(label,cls)=>el('span','chip'+(cls?' '+cls:''),label);
+function commandItem(item){const wrap=el('div','hook-command-item'),info=el('div');info.append(el('strong',null,item.title),el('p',null,item.description),el('code',null,item.command));const button=el('button','copy-mini','Copy');button.type='button';button.dataset.copy=item.command;button.setAttribute('aria-label','Copy command: '+item.title);wrap.append(info,button);return wrap}
+function renderCommands(id,items){const host=$(id);host.replaceChildren();for(const item of items||[])if(item&&item.title&&item.command)host.append(commandItem(item))}
+function normalizeHooks(raw){const seen=new Set(),rows=[];if(!Array.isArray(raw))return rows;for(const item of raw){if(!item||typeof item!=='object')continue;const id=item.id,command=item.command;if(typeof id!=='string'||!HOOK_ID_PATTERN.test(id)||typeof command!=='string'||seen.has(id))continue;seen.add(id);rows.push({id,command,event:HOOK_EVENTS.includes(item.event)?item.event:'other',args:Array.isArray(item.args)?item.args.filter(value=>typeof value==='string'):[],disabled:item.disabled===true})}rows.sort((a,b)=>{const ea=HOOK_EVENTS.indexOf(a.event),eb=HOOK_EVENTS.indexOf(b.event);return (ea<0?HOOK_EVENTS.length:ea)-(eb<0?HOOK_EVENTS.length:eb)||a.id.localeCompare(b.id)});return rows}
+function renderHooks(){if(!hooksData)return;renderCommands('hooks-project-commands',hooksData.projectCommands);renderCommands('hooks-global-commands',hooksData.globalCommands);renderHooksProject();renderHooksGlobal()}
+function renderHooksProject(){
+  $('hooks-project').hidden=false;
+  const state=$('hooks-project-state');state.replaceChildren();
+  const groups=$('hook-groups');groups.replaceChildren();
+  const project=hooksData.project;
+  if(!project||!project.ok){state.append(el('p','hook-note','Hook management is unavailable right now: '+((project&&project.error)||'local hooks command failed')+' Use Refresh, or the local terminal commands below.'));return}
+  const data=project.data&&typeof project.data==='object'?project.data:{};
+  const trusted=data.trusted===true;
+  const fingerprint=typeof data.fingerprintSha256==='string'&&data.fingerprintSha256?data.fingerprintSha256:null;
+  const trustLine=el('div','hook-trustline');
+  trustLine.append(chip(trusted?'trusted':'trust required',trusted?'chip-trusted':'chip-warn'));
+  if(fingerprint){const code=el('code',null,'sha256 '+fingerprint);code.dataset.hookFingerprint='';trustLine.append(code)}
+  state.append(trustLine);
+  if(typeof data.configPath==='string'&&data.configPath){const line=el('p','hook-note','Configuration file: ');line.append(el('code',null,data.configPath));state.append(line)}
+  if(!trusted){
+    state.append(el('p','hook-note','This configuration is not trusted locally. Switches stay unavailable until you review and trust the exact fingerprint in your terminal; this page never grants trust.'));
+    const enable=(hooksData.projectCommands||[]).find(item=>item&&typeof item.command==='string'&&item.command.includes(' hooks project enable '));
+    if(enable)state.append(commandItem(enable));
+  }
+  const rows=normalizeHooks(data.hooks);
+  if(!rows.length){groups.append(el('p','empty','No hooks are configured for this workspace. Use the local terminal commands below to create or add one.'));return}
+  let currentEvent=null,list=null;
+  for(const row of rows){
+    if(row.event!==currentEvent){currentEvent=row.event;const block=el('div','hook-event');block.append(el('h3',null,currentEvent));list=el('ul','hook-rows');block.append(list);groups.append(block)}
+    const li=el('li','hook-row'+(row.disabled?' hook-off':''));li.dataset.hookRow=row.id;
+    const info=el('div','hook-info');
+    info.append(el('code',null,[row.command].concat(row.args).join(' ')));
+    const chips=el('div','hook-chips');
+    chips.append(chip('configured'));
+    chips.append(chip(trusted?'trusted':'untrusted',trusted?'chip-trusted':'chip-warn'));
+    chips.append(chip(row.disabled?'disabled by switch':'enabled',row.disabled?'chip-off':'chip-on'));
+    info.append(chips);li.append(info);
+    const label=el('label','switch');
+    const box=document.createElement('input');box.type='checkbox';box.dataset.hookToggle=row.id;box.checked=!row.disabled;box.disabled=!trusted||hooksBusyIds.has(row.id);
+    box.setAttribute('aria-label','Enable or disable '+row.event+' hook '+[row.command].concat(row.args).join(' '));
+    label.append(box);li.append(label);
+    box.addEventListener('change',()=>toggleHook(row.id,box.checked));
+    list.append(li);
+  }
+}
+async function toggleHook(id,enabled){
+  if(hooksBusyIds.has(id))return;
+  hooksBusyIds.add(id);$('hooks-project-message').textContent='';
+  try{const result=await api('hooks/project',{id,enabled});if(result&&result.project)hooksData={...hooksData,project:result.project};$('hooks-project-message').textContent='Hook switch saved.'}
+  catch(error){$('hooks-project-message').textContent=error.message}
+  finally{hooksBusyIds.delete(id);renderHooksProject()}
+}
+function stagedCommitSafetyOf(data){
+  if(!data||typeof data!=='object')return false;
+  if(data.stagedCommitSafety===true)return true;
+  if(data.stagedCommitSafety===false)return false;
+  if(Array.isArray(data.hooks)){const entry=data.hooks.find(item=>item&&item.name==='stagedCommitSafety');if(entry)return entry.enabled===true}
+  return false;
+}
+function renderHooksGlobal(){
+  $('hooks-global').hidden=false;
+  const state=$('hooks-global-state');state.replaceChildren();
+  const global=hooksData.global;
+  if(!global||!global.ok){state.append(el('p','hook-note','Staged-commit safety status is unavailable: '+((global&&global.error)||'local hooks command failed')+' Use the local terminal commands below.'));return}
+  const on=stagedCommitSafetyOf(global.data);
+  const row=el('div','hook-row');
+  const info=el('div','hook-info');
+  info.append(el('strong',null,on?'On: the packaged gate runs before every git_commit in this user\x27s workspaces.':'Off: git_commit is not gated for this user.'));
+  const chips=el('div','hook-chips');chips.append(chip(on?'enabled':'off',on?'chip-on':'chip-off'));
+  info.append(chips);
+  const label=el('label','switch');
+  const box=document.createElement('input');box.type='checkbox';box.id='staged-commit-toggle';box.checked=on;box.disabled=hooksGlobalBusy;
+  box.setAttribute('aria-label','Enable or disable staged-commit safety');
+  label.append(box);row.append(info,label);state.append(row);
+  box.addEventListener('change',()=>toggleGlobal(box.checked));
+}
+async function toggleGlobal(enabled){
+  if(hooksGlobalBusy)return;
+  hooksGlobalBusy=true;$('hooks-global-message').textContent='';
+  renderHooksGlobal();
+  try{const result=await api('hooks/global',{enabled});if(result&&result.global)hooksData={...hooksData,global:result.global};$('hooks-global-message').textContent='Staged-commit safety '+(enabled?'enabled.':'disabled.')}
+  catch(error){$('hooks-global-message').textContent=error.message}
+  finally{hooksGlobalBusy=false;renderHooksGlobal()}
+}
+async function loadHooks(){
+  if(hooksLoadBusy)return;hooksLoadBusy=true;
+  $('hooks-project').hidden=false;$('hooks-global').hidden=false;
+  $('hooks-project-state').replaceChildren(el('p','empty','Loading hooks…'));
+  $('hooks-global-state').replaceChildren(el('p','empty','Loading staged-commit safety status…'));
+  $('hook-groups').replaceChildren();
+  try{hooksData=await api('hooks')}
+  catch(error){hooksData={project:{ok:false,error:error.message},global:{ok:false,error:error.message},projectCommands:[],globalCommands:[]}}
+  renderHooks();hooksLoadBusy=false;
+}
+async function copyText(text,button){
+  const original=button.textContent;let copied=false;
+  try{await navigator.clipboard.writeText(text);copied=true}
+  catch{try{const area=document.createElement('textarea');area.value=text;area.setAttribute('readonly','');area.style.position='fixed';area.style.opacity='0';document.body.append(area);area.select();copied=document.execCommand('copy');area.remove()}catch{}}
+  button.textContent=copied?'Copied':'Copy failed';
+  setTimeout(()=>{button.textContent=original},1500);
+}
+document.addEventListener('click',event=>{const button=event.target instanceof Element?event.target.closest('[data-copy]'):null;if(button)copyText(button.dataset.copy,button)});
+$('hooks-refresh').onclick=()=>{if(!hooksLoadBusy)loadHooks()};
 $('reload').onclick=load;window.addEventListener('beforeunload',e=>{if((saved&&draft&&JSON.stringify(draft)!==JSON.stringify(saved.selection))||globalDirty()){e.preventDefault();e.returnValue=''}});
-load();loadGlobals();
+load();loadGlobals();loadHooks();
 </script></body></html>`;
 
 export async function startLocalProjectSettings(rootInput, runningAccess) {
   const root=canonical(rootInput);
   const rootIdentity=directoryIdentity(root);
   // Runtime roots are display/import candidates only, never implicit saved grants.
-  const running=runningAccess && Array.isArray(runningAccess.allowedRoots) ? {profile:runningAccess.accessProfile??'unknown',projects:[...new Set(runningAccess.allowedRoots.filter(dir=>typeof dir==='string'&&path.isAbsolute(dir)&&!samePath(dir,root)))]} : null;
+  const running=runningAccess && Array.isArray(runningAccess.allowedRoots) ? {profile:runningAccess.accessProfile??'unknown',projects:[...new Set(runningAccess.allowedRoots.filter(dir=>isFullyQualifiedNativePath(dir)&&!samePath(dir,root)))]} : null;
   const key=randomBytes(32).toString('hex');
   const nonce=randomBytes(16).toString('hex');
   const expires=Date.now()+30*60_000;
   let pending=null;
   let base;
+  function assertPrimaryIdentity() {
+    try { if(directoryIdentity(root)===rootIdentity)return; } catch { /* unavailable is not the reviewed directory */ }
+    fail('Primary workspace identity changed or is unavailable. Reopen the launcher.',409);
+  }
   function state() {
+    assertPrimaryIdentity();
     const profile=readWorkspaceProfile(root);
-    return {root,platform:process.platform,running,revision:revision(profile),selection:{profile:profile.accessProfile??'',projects:profile.allowedRoots??[],hosts:profile.hostScopeRoots??[],runtime:runtimeSelection(profile)}};
+    return {root,platform:process.platform,running,revision:revision(profile),needsUnrestrictedReview:profile.accessProfile==='unrestricted'&&profile.unrestrictedHostAccess!==true,selection:{profile:profile.accessProfile??'',projects:profile.allowedRoots??[],runtime:runtimeSelection(profile)}};
   }
   function validate(body) {
-    if(directoryIdentity(root)!==rootIdentity)fail('Primary workspace identity changed. Reopen the launcher.',409);
+    assertPrimaryIdentity();
     const current=readWorkspaceProfile(root);
     if(body.revision!==revision(current))fail('Saved settings changed. Reload and review again.',409);
     if(!profiles.includes(body.profile) && !(body.profile===''&&!current.accessProfile))fail('Invalid access profile.');
     const projects=directories(body.projects,root,current);
-    const hosts=directories(body.hosts,root,current,true);
-    return {profile:body.profile,projects,hosts,runtime:validateRuntime(body.runtime,current)};
+    if(Object.hasOwn(body,'hosts'))fail('Legacy directory-scope review is no longer supported. Reload the local editor.');
+    if(body.profile==='unrestricted'&&body.unrestrictedHostAccess!==true)fail('Review native filesystem access explicitly.');
+    return {profile:body.profile,projects,unrestrictedHostAccess:body.profile==='unrestricted',runtime:validateRuntime(body.runtime,current)};
   }
   function send(res,status,value){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(value))}
   const server=http.createServer({requestTimeout:10000,headersTimeout:5000,maxHeaderSize:8192},async(req,res)=>{
@@ -233,6 +403,7 @@ export async function startLocalProjectSettings(rootInput, runningAccess) {
       if(req.method==='GET'&&url.pathname==='/api/state'){send(res,200,state());return;}
       if(req.method==='GET'&&url.pathname==='/api/global'){const {revision,selection}=globalPreferences();send(res,200,{revision,selection});return;}
       if(req.method==='GET'&&url.pathname==='/api/locations'){
+        assertPrimaryIdentity();
         const current=readWorkspaceProfile(root);
         const candidates=process.platform==='win32'?Array.from({length:26},(_,i)=>String.fromCharCode(65+i)+':'+path.sep):[path.parse(root).root];
         const locations=[];
@@ -242,12 +413,22 @@ export async function startLocalProjectSettings(rootInput, runningAccess) {
         send(res,200,{locations});return;
       }
       if(req.method==='GET'&&url.pathname==='/api/folders'){
-        const current=readWorkspaceProfile(root), dir=canonical(url.searchParams.get('path')||root);
+        assertPrimaryIdentity();
+        const current=readWorkspaceProfile(root), dir=canonical(url.searchParams.get('path')??root);
         if(protectedDirectory(dir,current))fail('Protected directory cannot be browsed.');
         const result=[];let truncated=false,seen=0;const handle=fs.opendirSync(dir);
         try{for(let entry;(entry=handle.readSync())!==null;){if(++seen>5000||result.length>=200){truncated=true;break;}if(entry.isDirectory()&&!entry.isSymbolicLink()){const candidate=path.join(dir,entry.name);if(!protectedDirectory(candidate,current))result.push({name:entry.name,path:candidate});}}}finally{handle.closeSync()}
         result.sort((a,b)=>a.name.localeCompare(b.name));
         send(res,200,{path:dir,parent:path.dirname(dir)===dir?null:path.dirname(dir),driveRoot:path.parse(dir).root,home:os.homedir(),directories:result,truncated});return;
+      }
+      if(req.method==='GET'&&url.pathname==='/api/hooks'){
+        assertPrimaryIdentity();
+        const commands=hooksCommands(root);
+        const [project,global]=await Promise.all([
+          hooksCliJson(['hooks','project','list','--root',root,'--json']),
+          hooksCliJson(['hooks','global','list','--json'])
+        ]);
+        send(res,200,{project,global,...commands});return;
       }
       if(req.method!=='POST'||req.headers.origin!==base||!/^application\/json(?:;|$)/i.test(req.headers['content-type']??''))fail('Invalid local request.',403);
       const body=await readBody(req);
@@ -275,10 +456,25 @@ export async function startLocalProjectSettings(rootInput, runningAccess) {
         if(JSON.stringify(selection)!==JSON.stringify(review.selection)||JSON.stringify(reviewIdentities(selection,readWorkspaceProfile(root)))!==JSON.stringify(review.identities))fail('Directory or executable identity changed. Review again.',409);
         const existing=readWorkspaceProfile(root);
         if(revision(existing)!==review.revision)throw new SettingsConflictError();
-        const {updatedAt,profilePath,allowedRoots,hostScopeRoots,accessProfile,bashRuntime,bashExecutable,gitExecutable,...rest}=existing;
-        const next={...rest,...(selection.profile?{accessProfile:selection.profile}:{}),...(selection.projects.length?{allowedRoots:selection.projects}:{}),...(selection.hosts.length?{hostScopeRoots:selection.hosts}:{}),...(selection.profile==='safe'&&existing.bash==='full'?{bash:'safe'}:{}),...(selection.runtime.bashRuntime!=='auto'?{bashRuntime:selection.runtime.bashRuntime}:{}),...(selection.runtime.bashExecutable?{bashExecutable:selection.runtime.bashExecutable}:{}),...(selection.runtime.gitExecutable?{gitExecutable:selection.runtime.gitExecutable}:{})};
+        const {updatedAt,profilePath,allowedRoots,hostScopeRoots,unrestrictedHostAccess,accessProfile,bashRuntime,bashExecutable,gitExecutable,...rest}=existing;
+        const next={...rest,...(selection.profile?{accessProfile:selection.profile}:{}),...(selection.projects.length?{allowedRoots:selection.projects}:{}),...(selection.unrestrictedHostAccess?{unrestrictedHostAccess:true}:{}),...(selection.profile==='safe'&&existing.bash==='full'?{bash:'safe'}:{}),...(selection.runtime.bashRuntime!=='auto'?{bashRuntime:selection.runtime.bashRuntime}:{}),...(selection.runtime.bashExecutable?{bashExecutable:selection.runtime.bashExecutable}:{}),...(selection.runtime.gitExecutable?{gitExecutable:selection.runtime.gitExecutable}:{})};
         saveWorkspaceProfile(root,next,existing);
         send(res,200,{saved:true});return;
+      }
+      if(url.pathname==='/api/hooks/project'){
+        assertPrimaryIdentity();
+        if(typeof body.id!=='string'||!HOOK_ID.test(body.id)||typeof body.enabled!=='boolean')fail('Invalid hook switch request.');
+        const set=await hooksCli(['hooks','project','set-hook','--root',root,'--id',body.id,body.enabled?'--on':'--off']);
+        if(!set.ok)fail('Hook switch failed: '+set.error,502);
+        const list=await hooksCliJson(['hooks','project','list','--root',root,'--json']);
+        send(res,200,{saved:true,project:list});return;
+      }
+      if(url.pathname==='/api/hooks/global'){
+        if(typeof body.enabled!=='boolean')fail('Invalid staged-commit safety request.');
+        const set=await hooksCli(['hooks','global','set','--staged-commit-safety',body.enabled?'on':'off']);
+        if(!set.ok)fail('Staged-commit safety switch failed: '+set.error,502);
+        const list=await hooksCliJson(['hooks','global','list','--json']);
+        send(res,200,{saved:true,global:list});return;
       }
       fail('Not found.',404);
     }catch(error){send(res,error instanceof SettingsConflictError?409:error.status??400,{error:error instanceof Error?error.message:'Invalid request'});}

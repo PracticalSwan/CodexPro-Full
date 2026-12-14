@@ -1,4 +1,4 @@
-import { GoalStore } from "./store.js";
+import { GoalOwnershipLostError, GoalStore } from "./store.js";
 import { GoalScheduler } from "./scheduler.js";
 import { createGoalTaskExecutor } from "./runner.js";
 import { boundedGoalError } from "./types.js";
@@ -19,6 +19,8 @@ async function main():Promise<void>{
 }
 
 main().catch(async(error)=>{
+  // A replaced claim belongs to the execution that now holds this Goal; never record its state.
+  if(error instanceof GoalOwnershipLostError) { process.exitCode=1; return; }
   try{
     const goalDir=arg("--goal-dir"), goalId=arg("--goal-id");
     const store=new GoalStore({baseDir:goalDir});

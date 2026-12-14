@@ -2,7 +2,7 @@ import { captureSourceIdentity, compareSourceIdentity } from "../sourceEvidence.
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { CodexProConfig } from "../config.js";
-import { PathGuard, type Workspace } from "../guard.js";
+import { PathGuard, bindWorkspaceRootIdentity, assertWorkspaceRootIdentity, type Workspace } from "../guard.js";
 import {
   discoverTrustedChecks,
   finalizeVerificationResult,
@@ -45,7 +45,7 @@ function previousResults(record: JobRecord): CheckExecutionResult[] {
 }
 
 function workspaceFor(context: StructuredJobWorkerContext): Workspace {
-  return { id: context.record.workspaceId, root: context.record.workspaceRoot, openedAt: context.record.createdAt };
+  return bindWorkspaceRootIdentity({ id: context.record.workspaceId, root: context.record.workspaceRoot, openedAt: context.record.createdAt }, context.record.workspaceRootIdentity);
 }
 
 async function persistPartial(context: StructuredJobWorkerContext, payload: VerificationJobPayload, results: CheckExecutionResult[]): Promise<void> {
@@ -69,6 +69,7 @@ export async function executeVerificationJob(context: StructuredJobWorkerContext
     if (completedIds.has(check.id)) continue;
     if (await context.cancelRequested()) break;
     await context.setProgress({ phase: `check:${check.id}`, completed: results.length, total: payload.selectedChecks.length });
+    assertWorkspaceRootIdentity(workspace, context.record.workspaceRootIdentity);
     const executed = await runChecks({
       config: context.config,
       guard,

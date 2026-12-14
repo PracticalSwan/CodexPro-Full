@@ -23,7 +23,20 @@ class LspRpc {
   async close(){if(this.closed)return;try{await this.request("shutdown",null);}catch{}try{this.notify("exit",{});}catch{}this.child.stdin.end();await Promise.race([new Promise<void>(r=>this.child.once("close",()=>r())),new Promise<void>(r=>setTimeout(r,300))]);if(!this.closed){try{this.child.kill("SIGTERM");}catch{}await new Promise(r=>setTimeout(r,100));}if(!this.closed&&this.child.pid){if(process.platform==="win32")spawnSync("taskkill",["/PID",String(this.child.pid),"/T","/F"],{windowsHide:true,stdio:"ignore"});else{try{this.child.kill("SIGKILL");}catch{}}}}
 }
 
-function symbolPath(item:any):string|undefined { const uri=item?.location?.uri??item?.uri; if(typeof uri!=="string"||!uri.startsWith("file:"))return undefined;try{return fileURLToPath(uri);}catch{return undefined;} }
+function symbolPath(item:any):string|undefined { const uri=item?.location?.uri??item?.uri; if(typeof uri!=="string")return undefined;try{const parsed=new URL(uri);if(parsed.protocol!=="file:"||(parsed.hostname&&parsed.hostname!=="localhost"))return undefined;return fileURLToPath(parsed);}catch{return undefined;} }
+
+// SSRF boundary: this provider issues no server-side HTTP/network requests.
+// Its only endpoint is an operator-configured local executable (resolved by
+// resolveCommand) communicating over stdio JSON-RPC with a local file: rootUri
+// for the opened workspace root; returned symbol URIs are local file: only and
+// workspace-guard-filtered downstream. Fail closed before spawn on URL-shaped
+// executables or non-local/non-file rootUris.
+function assertLocalFileEndpoint(executable:string,rootUri:string):void{
+  if(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(executable))throw new Error(`LSP endpoint must be a local executable path, not a URL: ${executable}`);
+  let parsed:URL;
+  try{parsed=new URL(rootUri);}catch{throw new Error("LSP rootUri must be a valid local file: URL.");}
+  if(parsed.protocol!=="file:"||(parsed.hostname&&parsed.hostname!=="localhost"))throw new Error("LSP rootUri must be a local file: URL of the workspace root.");
+}
 
 export class LspProvider implements AnalysisProvider {
   readonly id="lsp";
@@ -35,8 +48,8 @@ export class LspProvider implements AnalysisProvider {
   }
   async search(request:{workspaceId:string;root:string;query:string;intent:AnalysisSearchIntent}):Promise<Partial<StructuredSearchResult>>{
     const availability=await this.availability({id:request.workspaceId,root:request.root});if(!availability.available)throw new Error(availability.detail??"LSP unavailable.");
-    const executable=resolveCommand(this.config.lspExecutable)!;const child=spawn(executable,this.config.lspArgs,{cwd:request.root,stdio:["pipe","pipe","pipe"],windowsHide:true,env:makeRestrictedBashEnv(this.config)});let stderr="";child.stderr.on("data",c=>{if(stderr.length<4000)stderr+=String(c).slice(0,4000-stderr.length);});const rpc=new LspRpc(child,this.config.lspTimeoutMs);
-    try {await rpc.request("initialize",{processId:null,rootUri:pathToFileURL(request.root).href,capabilities:{workspace:{symbol:{}}}});rpc.notify("initialized",{});const raw=await rpc.request("workspace/symbol",{query:request.query});const rows=Array.isArray(raw)?raw:Array.isArray(raw?.items)?raw.items:[];const matches:StructuredSearchMatch[]=rows.slice(0,Math.min(this.config.maxSearchResults,100)).map((item:any)=>{const p=symbolPath(item);if(!p)return null;const line=Math.max(1,Number(item?.location?.range?.start?.line??item?.range?.start?.line??0)+1);return {path:p,line,text:redactSensitiveText(String(item?.name??request.query)).slice(0,400),group:"definitions" as const,score:185,reasons:["LSP workspace symbol"],confidence:"strong" as const,source:"lsp"};}).filter((x:any):x is StructuredSearchMatch=>Boolean(x));return {matches,groups:{definitions:matches,references:[],tests:[],configuration:[],documentation:[],other:[]},warnings:stderr.trim()?[`LSP stderr: ${redactSensitiveText(stderr.trim()).slice(0,300)}`]:[]};}
+    const executable=resolveCommand(this.config.lspExecutable)!;const rootUri=pathToFileURL(request.root).href;assertLocalFileEndpoint(executable,rootUri);const child=spawn(executable,this.config.lspArgs,{cwd:request.root,stdio:["pipe","pipe","pipe"],windowsHide:true,env:makeRestrictedBashEnv(this.config)});let stderr="";child.stderr.on("data",c=>{if(stderr.length<4000)stderr+=String(c).slice(0,4000-stderr.length);});const rpc=new LspRpc(child,this.config.lspTimeoutMs);
+    try {await rpc.request("initialize",{processId:null,rootUri,capabilities:{workspace:{symbol:{}}}});rpc.notify("initialized",{});const raw=await rpc.request("workspace/symbol",{query:request.query});const rows=Array.isArray(raw)?raw:Array.isArray(raw?.items)?raw.items:[];const matches:StructuredSearchMatch[]=rows.slice(0,Math.min(this.config.maxSearchResults,100)).map((item:any)=>{const p=symbolPath(item);if(!p)return null;const line=Math.max(1,Number(item?.location?.range?.start?.line??item?.range?.start?.line??0)+1);return {path:p,line,text:redactSensitiveText(String(item?.name??request.query)).slice(0,400),group:"definitions" as const,score:185,reasons:["LSP workspace symbol"],confidence:"strong" as const,source:"lsp"};}).filter((x:any):x is StructuredSearchMatch=>Boolean(x));return {matches,groups:{definitions:matches,references:[],tests:[],configuration:[],documentation:[],other:[]},warnings:stderr.trim()?[`LSP stderr: ${redactSensitiveText(stderr.trim()).slice(0,300)}`]:[]};}
     finally {await rpc.close();}
   }
 }

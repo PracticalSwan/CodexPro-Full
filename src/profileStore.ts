@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isFullyQualifiedNativePath } from "../scripts/native-path.mjs";
 import type { AccessProfile, BashMode, BashRuntimePreference, BashTranscriptMode, CodexSessionsMode, ToolMode, WriteMode } from "./config.js";
 import { expandHome } from "./config.js";
 import { readSettingsJson, updateSettingsJson, SettingsConflictError } from "../scripts/settings-storage.mjs";
@@ -29,7 +30,10 @@ export interface WorkspaceProfile {
   cloudflareToken?: string;
   token?: string;
   accessProfile?: Exclude<AccessProfile, "legacy-full">;
+  /** Legacy scoped preference; never silently broaden it during migration. */
   hostScopeRoots?: string[];
+  /** Set only after local review of the native Unrestricted access model. */
+  unrestrictedHostAccess?: boolean;
   bash?: BashMode | string;
   bashRuntime?: BashRuntimePreference | string;
   bashExecutable?: string;
@@ -58,6 +62,8 @@ export interface WorkspaceProfile {
   connectionTest?: boolean;
   noInstallCloudflared?: boolean;
   allowedRoots?: string[];
+  /** Per-project-hook switches; key = stable hook id (h + 16 hex), value false = that individual hook is disabled. */
+  hookOverrides?: Record<string, boolean>;
 }
 
 export interface RuntimeConnection {
@@ -117,6 +123,7 @@ export function profileDir(): string {
 }
 
 function canonicalRootForIdentity(root: string): string {
+  if (!isFullyQualifiedNativePath(root)) throw new Error("Invalid saved workspace root. Review local settings.");
   const resolved = path.resolve(root);
   try {
     return fs.realpathSync.native(resolved);
@@ -141,29 +148,30 @@ export function runtimeStatusPathForRoot(root: string): string {
   return path.join(runtimeDir(), `${profileIdForRoot(root)}.json`);
 }
 
-function readJsonFile(filePath: string): unknown {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
-  } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return {};
-    throw error;
-  }
-}
-
 export function readWorkspaceProfile(root: string): WorkspaceProfile {
   const inherited = userDefaultProfile();
   const profilePath = profilePathForRoot(root);
   const typed = readSettingsJson<WorkspaceProfile>(profilePath);
   if (!typed) return inherited;
-  if (typed.root && canonicalRootForIdentity(typed.root) !== canonicalRootForIdentity(root)) throw new Error("Saved settings workspace identity mismatch. Review local settings.");
+  if (typed.root !== undefined && (!isFullyQualifiedNativePath(typed.root) || canonicalRootForIdentity(typed.root) !== canonicalRootForIdentity(root))) throw new Error("Saved settings workspace identity mismatch. Review local settings.");
   if (typed.accessProfile !== undefined && (!["safe", "full", "unrestricted"].includes(typed.accessProfile) || typed.root !== canonicalRootForIdentity(root))) {
     throw new Error("Invalid saved access preference or workspace identity. Review local settings.");
   }
-  if (typed.allowedRoots !== undefined && (!Array.isArray(typed.allowedRoots) || typed.allowedRoots.some(scope => typeof scope !== "string" || !path.isAbsolute(scope)))) {
+  if (typed.allowedRoots !== undefined && (!Array.isArray(typed.allowedRoots) || typed.allowedRoots.some(scope => !isFullyQualifiedNativePath(scope)))) {
     throw new Error("Invalid saved project roots. Review local settings.");
   }
-  if (typed.hostScopeRoots !== undefined && (!Array.isArray(typed.hostScopeRoots) || typed.hostScopeRoots.some(scope => typeof scope !== "string" || !path.isAbsolute(scope)))) {
+  if (typed.hostScopeRoots !== undefined && (!Array.isArray(typed.hostScopeRoots) || typed.hostScopeRoots.some(scope => !isFullyQualifiedNativePath(scope)))) {
     throw new Error("Invalid saved host scope roots. Review local settings.");
+  }
+  if (typed.unrestrictedHostAccess !== undefined && (typeof typed.unrestrictedHostAccess !== "boolean" || (typed.unrestrictedHostAccess && typed.accessProfile !== "unrestricted"))) {
+    throw new Error("Invalid saved Unrestricted preference. Review local settings.");
+  }
+  if (typed.hookOverrides !== undefined) {
+    const raw = typed.hookOverrides as unknown;
+    const entries = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? Object.entries(raw as Record<string, unknown>) : null;
+    if (!entries || entries.length > 64 || entries.some(([key, value]) => !/^h[0-9a-f]{16}$/.test(key) || typeof value !== "boolean")) {
+      throw new Error("Invalid saved hook overrides. Review local settings.");
+    }
   }
   const { syncCallDeadlineMode: _oldMode, syncCallDeadlineMs: _oldMs, ...active } = typed as WorkspaceProfile & { syncCallDeadlineMode?: unknown; syncCallDeadlineMs?: unknown };
   return { ...inherited, ...active, profilePath };
@@ -176,7 +184,18 @@ export function saveWorkspaceProfile(root: string, profile: WorkspaceProfile, ex
   updateSettingsJson<WorkspaceProfile>(filePath, () => {
     const current = readWorkspaceProfile(canonicalRoot);
     if (expected !== undefined && JSON.stringify(current) !== JSON.stringify(expected)) throw new SettingsConflictError();
-    return { ...userDefaultProfile(), ...rest, version: 1, root: canonicalRoot, updatedAt: new Date().toISOString() };
+    return {
+      ...userDefaultProfile(),
+      // Hook switches are managed by the hooks commands and are not known to
+      // every writer (the HTTP Settings save builds a profile from request
+      // fields that never include them): carry the recorded switches forward
+      // unless the incoming profile carries its own map — the hooks writer
+      // passes an explicit map, including deletions when a switch is turned
+      // back on. The carried map is the one validated by the read above.
+      ...(current.hookOverrides !== undefined ? { hookOverrides: current.hookOverrides } : {}),
+      ...rest,
+      version: 1, root: canonicalRoot, updatedAt: new Date().toISOString()
+    };
   });
   return filePath;
 }
@@ -193,20 +212,18 @@ export function sanitizeWorkspaceProfile(profile: WorkspaceProfile): WorkspacePr
 
 export function readRuntimeConnection(root: string): RuntimeConnection {
   const runtimePath = runtimeStatusPathForRoot(root);
-  if (!fs.existsSync(runtimePath)) return {};
-  const runtime = readJsonFile(runtimePath);
-  if (!runtime || typeof runtime !== "object" || Array.isArray(runtime)) return {};
-  const typed = runtime as RuntimeConnection;
-  if (typed.root && canonicalRootForIdentity(typed.root) !== canonicalRootForIdentity(root)) return {};
-  if (typeof typed.pid === "number" && !processIsAlive(typed.pid)) {
-    try {
-      fs.rmSync(runtimePath, { force: true });
-    } catch {
-      // Best-effort stale runtime cleanup.
-    }
+  // Status observation cannot establish that an orphaned child has exited.
+  // Preserve the record for explicit lifecycle reconciliation; never delete on read.
+  try {
+    const runtime = readSettingsJson<RuntimeConnection>(runtimePath);
+    if (!runtime || typeof runtime.pid !== "number" || !processIsAlive(runtime.pid)) return {};
+    if (typeof runtime.root !== "string" || canonicalRootForIdentity(runtime.root) !== canonicalRootForIdentity(root)) return {};
+    return runtime;
+  } catch {
+    // Concurrent replacement, malformed data or an unsafe storage identity is
+    // unverified runtime state, not evidence that the runtime has stopped.
     return {};
   }
-  return typed;
 }
 
 function processIsAlive(pid: number): boolean {

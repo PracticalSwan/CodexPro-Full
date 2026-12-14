@@ -67,31 +67,57 @@ export async function previewScratch(receipt: ScratchReceipt) {
   const entries = await inventory(receipt);
   return { entries: entries.length, files: entries.filter(e => !e.identity.directory).length };
 }
-export async function removeScratch(receipt: ScratchReceipt) {
-  const entries = await inventory(receipt);
-  const indexed = new Map(entries.map(entry => [entry.absolute, entry.identity]));
+export async function removeScratch(receipt: ScratchReceipt, allowedFiles?: readonly string[]) {
+  let entries = await inventory(receipt);
+  const confirmContents = () => {
+    if (allowedFiles && entries.some(entry => !equalPath(entry.absolute, receipt.root) &&
+        (entry.identity.directory || !allowedFiles.includes(path.relative(receipt.root, entry.absolute))))) {
+      fail("unexpected scratch contents");
+    }
+  };
+  confirmContents();
   const deadline = Date.now() + MAX_MS;
   // Confirm all identities before any deletion, then recheck each ancestor and
   // exact entry immediately before unlink/rmdir. Never recursively delete.
-  for (const entry of entries) await assertIdentity(entry.absolute, entry.identity);
-  for (const entry of entries) {
-    for (let attempt = 0; ; attempt++) {
-      if (Date.now() > deadline) fail("cleanup time limit exceeded");
-      await assertReceipt(receipt);
-      for (let ancestor = path.dirname(entry.absolute); !equalPath(ancestor, receipt.parent); ancestor = path.dirname(ancestor)) {
-        const expected = indexed.get(ancestor);
-        if (!expected) fail("unexpected ancestor");
-        await assertIdentity(ancestor, expected!);
+  // A fixture writer for this disposable scratch can flush AFTER inventory and
+  // repopulate a directory before its rmdir (ENOTEMPTY) or make an entry vanish
+  // mid-pass (ENOENT): those two signatures restart the pass — re-inventory,
+  // re-check every identity and receipt — bounded by the deadline and a pass
+  // cap, so a late writer is absorbed while any identity change stays fatal.
+  let pass = 0;
+  for (;;) {
+    pass += 1;
+    try {
+      const indexed = new Map(entries.map(entry => [entry.absolute, entry.identity]));
+      for (const entry of entries) await assertIdentity(entry.absolute, entry.identity);
+      for (const entry of entries) {
+        for (let attempt = 0; ; attempt++) {
+          if (Date.now() > deadline) fail("cleanup time limit exceeded");
+          await assertReceipt(receipt);
+          for (let ancestor = path.dirname(entry.absolute); !equalPath(ancestor, receipt.parent); ancestor = path.dirname(ancestor)) {
+            const expected = indexed.get(ancestor);
+            if (!expected) fail("unexpected ancestor");
+            await assertIdentity(ancestor, expected!);
+          }
+          await assertIdentity(entry.absolute, entry.identity);
+          try {
+            if (entry.identity.directory) await fs.rmdir(entry.absolute); else await fs.unlink(entry.absolute);
+            break;
+          } catch (error) {
+            if (process.platform !== "win32" || attempt >= 7 || !["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+            await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)));
+          }
+        }
       }
-      await assertIdentity(entry.absolute, entry.identity);
-      try {
-        if (entry.identity.directory) await fs.rmdir(entry.absolute); else await fs.unlink(entry.absolute);
-        break;
-      } catch (error) {
-        if (process.platform !== "win32" || attempt >= 7 || !["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-        await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)));
-      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== "ENOTEMPTY" && code !== "ENOENT") || Date.now() > deadline || pass >= 6) throw error;
+      await new Promise(resolve => setTimeout(resolve, 150 * pass));
+      entries = await inventory(receipt);
+      confirmContents();
+      continue;
     }
+    break;
   }
   try { await fs.lstat(receipt.root); fail("scratch root still exists"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }

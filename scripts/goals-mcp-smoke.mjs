@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { GoalStore } from "../dist/goals/store.js";
+import { fixtureDir } from "./smoke-fixtures.mjs";
 
 class Client {
   constructor(env,root){
@@ -20,8 +20,8 @@ class Client {
   close(){this.child.kill("SIGTERM");}
 }
 
-const root=await fs.mkdtemp(path.join(os.tmpdir(),"codexpro-goal-mcp-root-"));
-const goalBase=await fs.mkdtemp(path.join(os.tmpdir(),"codexpro-goal-mcp-store-"));
+const root=await fixtureDir("codexpro-goal-mcp-root-");
+const goalBase=await fixtureDir("codexpro-goal-mcp-store-");
 const operationDir=path.join(goalBase,"operations");
 const git=(args)=>{const r=spawnSync("git",args,{cwd:root,encoding:"utf8"});if(r.status!==0)throw new Error(r.stderr||r.stdout);return r.stdout.trim();};
 const baseEnv={...process.env,CODEXPRO_ROOT:root,CODEXPRO_ALLOWED_ROOTS:root,CODEXPRO_GOAL_DIR:goalBase,CODEXPRO_OPERATION_DIR:operationDir,CODEXPRO_GOALS:"1",CODEXPRO_TOOL_CARDS:"0"};

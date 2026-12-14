@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { assertBashCommandAllowed } from '../dist/bashOps.js';
+import { assertFullAccessSafety } from '../dist/fullAccessSafety.js';
 import { loadConfig } from '../dist/config.js';
 import { serverInstructions } from '../dist/server.js';
+import { CommandApprovalRequiredError, classifyBashCommandForCaller } from '../dist/commandClassification.js';
 
 const config = loadConfig(['--root', process.cwd(), '--bash', 'full', '--write', 'workspace', '--tool-mode', 'full']);
 for (const command of [
@@ -287,6 +289,53 @@ for (const [label, command, denied] of guardCases) {
 try { assertBashCommandAllowed({...config,bashMode:'safe'}, 'git branch -D fixture'); misses.push({label:'Safe Bash destructive branch',expectedDenied:true,actualDenied:false}); }
 catch (error) { assert.match(String(error), /safety|safe/i); }
 assert.deepEqual(misses, [], 'guard classifier regressions');
+
+// Full/Unrestricted verdict mapping: selected deny sites convert to approval
+// requirements; kept hard denies and Safe/legacy-full behavior are unchanged.
+const verdictProfile = loadConfig(['--root', process.cwd(), '--access-profile', 'full', '--bash', 'full', '--write', 'workspace']);
+for (const [command, category] of [
+  ['rm fixture.tmp', 'file_removal'],
+  ['rmdir empty-dir', 'directory_cleanup'],
+  ['git reset --hard', 'git_maintenance'],
+  ['git branch -D feature', 'git_maintenance'],
+  ['git commit --amend', 'git_maintenance'],
+  ['git stash drop', 'git_maintenance'],
+  ['git worktree prune', 'git_maintenance'],
+  ['Clear-RecycleBin', 'storage_destruction'],
+  ['npm cache clean --force', 'package_cache_pruning'],
+  ['robocopy src dst /MIR', 'destructive_synchronization'],
+  ['rsync --delete src/ dst/', 'destructive_synchronization'],
+  ['taskkill /F /PID 99', 'system_administration'],
+  ['net stop spooler', 'system_administration'],
+  ['reg add "HKCU\\Software\\Demo" /v Flag /d 1', 'windows_config_registry']
+]) {
+  let thrown;
+  try { assertBashCommandAllowed(verdictProfile, command); }
+  catch (error) { thrown = error; }
+  assert.ok(thrown instanceof CommandApprovalRequiredError, `expected approval requirement: ${command} (${thrown && thrown.message})`);
+  assert.equal(thrown.classification.verdict, 'require_approval', command);
+  assert.equal(thrown.classification.category, category, command);
+  assert.ok(Array.isArray(thrown.classification.advisories), command);
+}
+for (const command of [
+  'rm -rf build', 'find . -delete', 'git rebase main', 'git push --force origin main',
+  'git reflog expire --all', 'git stash clear', "pwsh -Command 'Clear-Disk -Number 99'",
+  'npm rm -g leftpad', 'reg add "HKLM\\Software\\Demo" /v Flag /d 1', 'taskkill /IM svchost.exe'
+]) {
+  let thrown;
+  try { assertBashCommandAllowed(verdictProfile, command); }
+  catch (error) { thrown = error; }
+  assert.ok(thrown && !(thrown instanceof CommandApprovalRequiredError), `kept hard deny must not become approval: ${command}`);
+  assert.match(String(thrown), /Full Access safety/i, command);
+}
+assert.deepEqual(assertBashCommandAllowed(verdictProfile, 'git status --short'), []);
+assert.deepEqual(assertBashCommandAllowed(verdictProfile, 'bash -c "printf fixture" | cat'), assertFullAccessSafety('bash -c "printf fixture" | cat', 'sh'));
+// classifyBashCommandForCaller: null off the verdict path, classification on it.
+assert.equal(classifyBashCommandForCaller(config, 'git reset', process.cwd()), null);
+assert.equal(classifyBashCommandForCaller(verdictProfile, 'git reset', process.cwd())?.verdict, 'require_approval');
+// Safe and legacy-full keep byte-identical deny behavior (classifier first, then safe layers).
+assert.throws(() => assertBashCommandAllowed(config, 'rm fixture.tmp'), /Full Access safety: raw removal command/);
+assert.throws(() => assertBashCommandAllowed({ ...verdictProfile, bashMode: 'safe' }, 'rm fixture.tmp'), /Full Access safety: raw removal command/);
 
 assert.match(serverInstructions(config), /verify_changes.*run_checks/i);
 assert.match(serverInstructions(config), /inspect_dependency/);

@@ -76,6 +76,6 @@ The private worktree path is not returned through Goal MCP responses.
 
 ## Platform behavior
 
-Goal tools are advertised only when CodexPro can resolve Git and find a writable existing ancestor for Goal storage. Windows is tested with detached Git worktrees and cross-process PID locks; unavailable platforms fail closed by hiding the Goal tools.
+Goal tools are advertised only when CodexPro Full can resolve Git and find a writable existing ancestor for Goal storage. Windows is tested with detached Git worktrees and cross-process PID locks; unavailable platforms fail closed by hiding the Goal tools.
 
 Goal execution currently requires the selected workspace root to be the Git repository root. Nested project roots inside a larger repository are rejected rather than silently executing against a wider source tree.

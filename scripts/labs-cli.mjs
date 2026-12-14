@@ -10,7 +10,7 @@ import { simulateContract, contractRequestShape } from '../dist/contractLab.js';
 
 export function labsHelp() {
   console.log([
-    'CodexPro Testing Labs',
+    'CodexPro Full Testing Labs',
     '',
     'Challenge tests: prove whether selected tests notice a deliberate code change.',
     '  codexpro labs challenge --root .',
@@ -25,7 +25,7 @@ export function labsHelp() {
     'These local commands do not start a tunnel or change settings. Saved modes and workspace policy apply.',
     'Challenge requires Full, workspace-write and host Bash access. Contract requires Full mode.',
     'Experiments run trusted project tests in disposable copies; dependencies are not installed or shared.',
-    'Guide: https://github.com/PracticalSwan/codexpro/blob/main/docs/testing-labs.md'
+    'Guide: https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/testing-labs.md'
   ].join('\n'));
 }
 

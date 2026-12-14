@@ -2,7 +2,6 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import {
   CLOUDFLARED_VERSION,
@@ -11,6 +10,7 @@ import {
   readCloudflaredAssetResponse,
   verifyCloudflaredAsset
 } from './cloudflared-release.mjs';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const pinnedCloudflared = cloudflaredReleaseAsset('darwin', 'arm64');
 if (
@@ -138,6 +138,7 @@ async function withStartedCodexPro(args, env, fn, options = {}) {
     stdio: ['pipe', 'pipe', 'pipe']
   });
   let output = '';
+  let ownedServerPid;
   let closed = false;
   const closedPromise = new Promise((resolve) => child.once('close', (code, signal) => {
     closed = true;
@@ -147,6 +148,14 @@ async function withStartedCodexPro(args, env, fn, options = {}) {
   child.stderr.on('data', (chunk) => { output += chunk; });
   try {
     await fn(child);
+    // The fixture's own ready record identifies its child before forced interruption.
+    if (options.forceKill) {
+      const rootIndex=args.indexOf('--root');
+      if(rootIndex<0)throw new Error('forced fixture launch must specify its root');
+      const record=JSON.parse(await fs.readFile(await runtimeStatusPath(args[rootIndex+1],env.CODEXPRO_HOME),'utf8'));
+      if(record.pid!==child.pid||!Number.isInteger(record.runtimePid)||!record.runtimePidStartKey)throw new Error('fixture server identity was not recorded');
+      ownedServerPid=record.runtimePid;
+    }
   } catch (error) {
     throw new Error(`${error.message}\nstart output:\n${output}`);
   } finally {
@@ -155,6 +164,10 @@ async function withStartedCodexPro(args, env, fn, options = {}) {
       else child.kill('SIGTERM');
     }
     await closedPromise;
+    if (ownedServerPid) await waitForProcessExit(ownedServerPid,'launcher-owned server');
+  }
+  if (options.expectLocalOnly && (!output.includes('use a local MCP client, or configure a tunnel') || !output.includes('Enter/o status') || output.includes('Next: press Enter to open ChatGPT'))) {
+    throw new Error('Local-only launcher gave public ChatGPT connection guidance');
   }
 }
 
@@ -244,15 +257,15 @@ raise SystemExit(proc.returncode or 0)
   return true;
 }
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-root-'));
+const root = await fixtureDir('codexpro-settings-root-');
 const realRoot = await fs.realpath(root);
-const reuseRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-reuse-'));
+const reuseRoot = await fixtureDir('codexpro-settings-reuse-');
 const realReuseRoot = await fs.realpath(reuseRoot);
-const policyRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-policy-'));
-const runtimeRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-runtime-'));
-const staleRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-stale-'));
-const ngrokRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-ngrok-'));
-const home = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-home-'));
+const policyRoot = await fixtureDir('codexpro-settings-policy-');
+const runtimeRoot = await fixtureDir('codexpro-settings-runtime-');
+const staleRoot = await fixtureDir('codexpro-settings-stale-');
+const ngrokRoot = await fixtureDir('codexpro-settings-ngrok-');
+const home = await fixtureDir('codexpro-settings-home-');
 const env = { ...process.env, CODEXPRO_HOME: home };
 function withoutProxyEnv(input) {
   const next = { ...input };
@@ -260,6 +273,9 @@ function withoutProxyEnv(input) {
   return next;
 }
 
+for (const flag of ['--root=', '--allow-root=', '--project=', '--allow-root=   ']) {
+  runFail(['settings','set','--root',root,'--tunnel','none',flag],env,/requires an explicit directory/i);
+}
 const empty = run(['settings', 'show', '--root', root], env);
 if (!empty.includes('No saved settings')) {
   throw new Error(`expected empty settings output, got:\n${empty}`);
@@ -560,7 +576,11 @@ await withStartedCodexPro([
   const savedProfile = await readProfile(runtimeRoot, home);
   if ('accessProfile' in savedProfile) throw new Error('launch-only selection was persisted as saved authority');
   firstRuntimeGeneration = runtime.runtimeGenerationId;
-}, { forceKill: true });
+}, { forceKill: true, expectLocalOnly: true });
+const runtimeAfterExit = await fs.readFile(runtimePath, 'utf8').catch(error => {
+  if (error?.code === 'ENOENT') return null;
+  throw error;
+});
 const previousCodexProHome = process.env.CODEXPRO_HOME;
 process.env.CODEXPRO_HOME = home;
 try {
@@ -573,11 +593,16 @@ try {
   if (previousCodexProHome === undefined) delete process.env.CODEXPRO_HOME;
   else process.env.CODEXPRO_HOME = previousCodexProHome;
 }
-try {
-  await fs.access(runtimePath);
-  throw new Error('runtime status was not cleared after launcher SIGTERM');
-} catch (error) {
-  if (error?.code !== 'ENOENT') throw error;
+// A forced Windows exit can leave a record behind. Status reads must preserve
+// it, rather than hide the interrupted lifecycle by deleting it.
+const runtimeAfterRead = await fs.readFile(runtimePath, 'utf8').catch(error => {
+  if (error?.code === 'ENOENT') return null;
+  throw error;
+});
+if (runtimeAfterRead !== runtimeAfterExit) throw new Error('status observation changed runtime recovery evidence');
+if (runtimeAfterRead !== null) {
+  const status = JSON.parse(run(['status', '--root', runtimeRoot, '--json'], env));
+  if (status.state !== 'stale') throw new Error('interrupted launcher record was not reported stale');
 }
 runFail(['start','--access-profile','unrestricted','--tunnel','none'],env,/explicit local --root/i);
 runFail(['start','--root',runtimeRoot,'--access-profile','unrestricted','--tunnel','none','--no-auth'],env,/requires HTTP authentication/i);
@@ -615,7 +640,7 @@ await withStartedCodexPro([
 // Persisted authority is exercised using a synthetic local profile in the
 // disposable Settings fixture, not by bypassing the real operator prompt.
 runFail(['settings','access','--root',runtimeRoot],env,/local interactive terminal/i);
-for (const field of ['--saved-access-profile','--saved-host-scope-roots']) {
+for (const field of ['--saved-access-profile','--saved-host-scope-roots','--unrestricted-host-access','--saved-unrestricted-host-access']) {
   runFail(['settings','set','--root',runtimeRoot,field,'fixture-only'],env,/internal access preference fields/i);
 }
 runFail(['settings','set','--root',runtimeRoot,'--access-profile','full'],env,/local interactive terminal/i);
@@ -645,8 +670,8 @@ await withStartedCodexPro(['--root',runtimeRoot,'--access-profile','safe','--tok
   if(denied.status!==400)throw new Error('HTTP accepted host scope mutation');
 },{forceKill:true});
 await fixturePreference('unrestricted',[await fs.realpath(reuseRoot)],[await fs.realpath(policyRoot)]);
-if(!run(['settings','show','--root',runtimeRoot],env).includes('Saved host scopes'))throw new Error('settings omitted reviewed host scopes');
-runFail(['settings','set','--root',runtimeRoot,'--allow-root',policyRoot],env,/local interactive terminal/i);
+if(!run(['settings','show','--root',runtimeRoot],env).includes('Legacy scoped preference'))throw new Error('settings omitted legacy migration guidance');
+runFail(['settings','set','--root',runtimeRoot,'--allow-root',policyRoot],env,/without a directory list/i);
 await withStartedCodexPro(['--root',runtimeRoot,'--token',fixtureHostToken],{...env,CODEXPRO_ALLOWED_ROOTS:policyRoot},async child=>{
   const data=await waitForJson(runtimePath,r=>r.pid===child.pid&&r.transportState==='ready','saved Unrestricted runtime');
   if(data.accessProfile!=='unrestricted')throw new Error('saved Unrestricted preference was not restored');
@@ -664,7 +689,7 @@ run(['settings','set','--root',runtimeRoot,'--access-profile','safe'],env);
 const downgraded=await readProfile(runtimeRoot,home);
 if(downgraded.accessProfile!=='safe'||downgraded.hostScopeRoots.length)throw new Error('saved Safe downgrade retained host scopes');
 
-const headlessRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-headless-'));
+const headlessRoot = await fixtureDir('codexpro-settings-headless-');
 const headlessPort = await getFreePort();
 const headlessRuntimePath = await runtimeStatusPath(headlessRoot, home);
 await withStartedCodexPro([
@@ -700,7 +725,7 @@ try {
   if (error?.code !== 'ENOENT') throw error;
 }
 
-const quitRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-quit-'));
+const quitRoot = await fixtureDir('codexpro-settings-quit-');
 const quitPort = await getFreePort();
 const quitRuntimePath = await runtimeStatusPath(quitRoot, home);
 if (runInteractiveQuit([
@@ -720,7 +745,7 @@ if (runInteractiveQuit([
   }
 }
 
-const cloudflareRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-cloudflare-'));
+const cloudflareRoot = await fixtureDir('codexpro-settings-cloudflare-');
 const cloudflarePort = await getFreePort();
 const cloudflarePath = await runtimeStatusPath(cloudflareRoot, home);
 const fakeCloudflaredPidPath = path.join(home, 'fake-cloudflared.pid');
@@ -762,10 +787,10 @@ if (process.platform === 'win32') {
   }
 }
 
-const proxyCloudflareRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-cloudflare-proxy-'));
+const proxyCloudflareRoot = await fixtureDir('codexpro-settings-cloudflare-proxy-');
 const proxyCloudflarePort = await getFreePort();
 const proxyCloudflarePath = await runtimeStatusPath(proxyCloudflareRoot, home);
-const fakeBin = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-fake-bin-'));
+const fakeBin = await fixtureDir('codexpro-settings-fake-bin-');
 const fakeCurlScript = path.join(fakeBin, process.platform === 'win32' ? 'curl.cjs' : 'curl');
 const curlArgsPath = path.join(home, 'fake-curl-args.json');
 const cloudflaredArgsPath = path.join(home, 'fake-cloudflared-proxy-args.json');
@@ -828,7 +853,7 @@ try {
   if (error?.code !== 'ENOENT') throw error;
 }
 
-const proxyCloudflareFailRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-cloudflare-proxy-fail-'));
+const proxyCloudflareFailRoot = await fixtureDir('codexpro-settings-cloudflare-proxy-fail-');
 const proxyCloudflareFailPort = await getFreePort();
 const fakeFailingProxyCloudflared = await writeNodeExecutable(path.join(home, 'fake-cloudflared-proxy-fail.mjs'), [
   '#!/usr/bin/env node',
@@ -860,7 +885,7 @@ if (!proxyFailure.includes('proxy tunnel startup failed')) {
   throw new Error(`proxy quick tunnel did not include cloudflared startup failure output\n${proxyFailure}`);
 }
 
-const namedCloudflareRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-cloudflare-named-'));
+const namedCloudflareRoot = await fixtureDir('codexpro-settings-cloudflare-named-');
 const namedCloudflarePort = await getFreePort();
 const cloudflareRawToken = 'cf_audit_secret_1234567890TOKEN';
 const fakeNamedCloudflared = await writeNodeExecutable(path.join(home, 'fake-cloudflared-named.mjs'), [
@@ -940,7 +965,7 @@ const fakeTailscale = await writeNodeExecutable(path.join(home, 'fake-tailscale.
   'process.exit(2);',
   ''
 ]);
-const tailscaleRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-tailscale-'));
+const tailscaleRoot = await fixtureDir('codexpro-settings-tailscale-');
 const tailscalePort = await getFreePort();
 const tailscaleFailure = runFail([
   'start',
@@ -961,7 +986,7 @@ const tailscaleFailure = runFail([
 if (!tailscaleFailure.includes(`funnel|http://127.0.0.1:${tailscalePort}`)) {
   throw new Error(`tailscale start did not invoke Funnel against the local server\n${tailscaleFailure}`);
 }
-const tailscalePortRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-settings-tailscale-port-'));
+const tailscalePortRoot = await fixtureDir('codexpro-settings-tailscale-port-');
 const tailscalePort8443 = await getFreePort();
 const tailscalePortFailure = runFail([
   'start',

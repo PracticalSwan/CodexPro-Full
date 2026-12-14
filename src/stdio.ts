@@ -6,7 +6,7 @@ import { CODEXPRO_VERSION } from "./packageIdentity.js";
 import { assertNoPackageUpdate } from "./updateGuard.js";
 
 function printHelp(): void {
-  console.log(`CodexPro MCP stdio server
+  console.log(`CodexPro Full MCP stdio server
 
 Usage:
   codexpro-mcp --root /path/to/repo [--allow-root /path]

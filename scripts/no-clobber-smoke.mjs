@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { fixtureDir } from "./smoke-fixtures.mjs";
 const dist=path.resolve(process.argv[2]||"dist");
 const {loadConfig}=await import(pathToFileURL(path.join(dist,"config.js")));
 const {PathGuard,WorkspaceManager}=await import(pathToFileURL(path.join(dist,"guard.js")));
 const {writeTextFile}=await import(pathToFileURL(path.join(dist,"fsOps.js")));
-const parent=await fsp.realpath(os.tmpdir());
-const root=await fsp.mkdtemp(path.join(parent,"codexpro-no-clobber-"));
+const root=await fixtureDir("codexpro-no-clobber-");
 const identity=await fsp.lstat(root);
 const config=loadConfig(["--root",root,"--allow-root",root,"--write","workspace","--bash","off"]);
 const workspace=new WorkspaceManager(config).defaultWorkspace();

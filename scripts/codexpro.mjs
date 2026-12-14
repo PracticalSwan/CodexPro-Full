@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { isFullyQualifiedNativePath, isUnambiguousDirectoryInput } from './native-path.mjs';
 import process from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -62,9 +63,9 @@ function usage() {
   console.log(`CodexPro Full launcher
 
 ${isRelease ? "Install this tagged build after its matching GitHub Release is published:" : "Install this candidate only after its matching GitHub Release is published:"}
-  npm install -g --engine-strict=true --force=false https://github.com/PracticalSwan/codexpro/releases/download/v${version}/codexpro-full-${version}.tgz
+  npm install -g --engine-strict=true --force=false https://github.com/PracticalSwan/CodexPro-Full/releases/download/v${version}/codexpro-full-${version}.tgz
 
-Release list: https://github.com/PracticalSwan/codexpro/releases
+Release list: https://github.com/PracticalSwan/CodexPro-Full/releases
 
 Usage:
   codexpro setup
@@ -91,8 +92,9 @@ Usage:
   codexpro openai-key save
   codexpro trust status --root /path/to/repo
   codexpro trust hooks --root /path/to/repo
+  codexpro hooks global list|set [--json] [--staged-commit-safety on|off]
   codexpro hooks staged-commit status|enable|disable
-  codexpro hooks project status|init|add|enable|disable --root /path/to/repo
+  codexpro hooks project status|init|add|list|set-hook|enable|disable --root /path/to/repo
   codexpro tailscale --hostname your-device.your-tailnet.ts.net
   codexpro stable --hostname codexpro.example.com --tunnel-name codexpro
   codexpro pro-bundle --root /path/to/repo --copy
@@ -123,7 +125,7 @@ Options:
   --bash-transcript <auto|compact|full>
                              Default Bash transcript: auto (compact success, detailed failure).
                              Each MCP Bash call can override with transcript; output remains bounded.
-  --bash-runtime <auto|native-bash|wsl>
+  --bash-runtime <auto|native-bash|wsl|powershell|cmd>
                              Windows Bash runtime. auto prefers Git for Windows and never silently uses WSL.
   --bash-executable <path>  Explicit bash.exe/wsl.exe path for the selected runtime.
   --git-executable <path>   Explicit Git executable; otherwise native Git follows Git for Windows Bash when available.
@@ -192,7 +194,7 @@ Options:
   --log-requests            Print redacted HTTP request and tool-call logs from the local MCP server.
   connection-test           Start a read-only connector with request logging and no bash or tool cards.
   --print-env               Print the environment used to launch the server.
-  --version, -v             Print the CodexPro version.
+  --version, -v             Print the CodexPro Full version.
   --help                    Show this message.
 
 Execute handoff options:
@@ -449,11 +451,12 @@ function parseArgs(argv) {
       const value = inlineValue ?? next;
       if (value === undefined || (inlineValue === undefined && value.startsWith('--'))) throw new Error(`Missing value for --${key}`);
       if (inlineValue === undefined) i += 1;
+      if (['root','allow-root','project'].includes(key) && !value.trim()) throw new Error(`--${key} requires an explicit directory.`);
       if (key === 'allow-root' || key === 'project') out.allowRoots.push(value);
       else {
         const aliases = { analysis: 'analysisEnabled', 'artifact-export': 'artifactExportEnabled', 'local-service-probe': 'localServiceProbeEnabled', goals: 'goalsEnabled', codegraph: 'codeGraphEnabled', lsp: 'lspEnabled', 'allow-git-push': 'allowGitPush', 'inherit-env': 'inheritEnv' };
         const field = aliases[key] ?? key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-        if (['savedAccessProfile','savedHostScopeRoots'].includes(field)) throw new Error('Internal access preference fields are not CLI options.');
+        if (['savedAccessProfile','savedHostScopeRoots','unrestrictedHostAccess','savedUnrestrictedHostAccess'].includes(field)) throw new Error('Internal access preference fields are not CLI options.');
         out[field] = value;
       }
     }
@@ -515,7 +518,7 @@ function printWorkspaceInspection(result, json) {
     return;
   }
   console.log([
-    'CodexPro Repository Analysis',
+    'CodexPro Full Repository Analysis',
     '',
     `Workspace: ${result.root}`,
     `Projects: ${result.projectTypes.join(', ') || 'unknown'}`,
@@ -545,7 +548,7 @@ function printChangeReview(result, json) {
     return;
   }
   console.log([
-    'CodexPro Change Review',
+    'CodexPro Full Change Review',
     '',
     `Changed files: ${result.changedPaths.join(', ') || 'none'}`,
     `Affected areas: ${result.affectedAreas.join(', ') || 'none'}`,
@@ -582,7 +585,10 @@ async function runAnalysisCli(command, argv) {
 }
 
 function realDir(input) {
-  const resolved = path.resolve(expandHome(input));
+  if (typeof input !== 'string' || !input.trim()) throw new Error('Directory requires an explicit path.');
+  const expanded = expandHome(input);
+  if (!isUnambiguousDirectoryInput(expanded)) throw new Error('Invalid directory path: use an unambiguous native path.');
+  const resolved = path.resolve(expanded);
   if (!fs.existsSync(resolved)) throw new Error(`Directory does not exist: ${resolved}`);
   const stat = fs.statSync(resolved);
   if (!stat.isDirectory()) throw new Error(`Not a directory: ${resolved}`);
@@ -597,7 +603,7 @@ function configuredProjectRoots(root, args = {}, profile = {}) {
       : [];
   const requested = Array.isArray(args.allowRoots) ? args.allowRoots : [];
   const verifiedSaved = saved.map(dir => {
-    if (typeof dir !== 'string' || !path.isAbsolute(dir)) throw new Error('Invalid saved project root. Review local settings.');
+    if (!isFullyQualifiedNativePath(dir)) throw new Error('Invalid saved project root. Review local settings.');
     const real = realDir(dir);
     if (path.relative(path.resolve(dir), real) !== '') throw new Error('Saved project root identity changed. Review local settings: ' + dir);
     return real;
@@ -727,7 +733,7 @@ function handoffRemoteMutationEnvironment(args) {
 
   const guardDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codexpro-handoff-remote-guard-'));
   const gitCommand = commandPaths('git')[0] || 'git';
-  const message = 'CodexPro blocked remote Git/GitHub mutation for this handoff. Re-run with --allow-remote-mutations only when that side effect is explicitly authorized.';
+  const message = 'CodexPro Full blocked remote Git/GitHub mutation for this handoff. Re-run with --allow-remote-mutations only when that side effect is explicitly authorized.';
   const gitGuardSource = `#!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 const argv = process.argv.slice(2);
@@ -807,85 +813,87 @@ function processStartIdentity(pid) {
   return result.status === 0 && value ? `${process.platform}:${value}` : null;
 }
 
-let activeOpenAiTunnelLeasePath = '';
+let activeOpenAiTunnelLease;
 
 function openAiTunnelLeasePath(tunnelId) {
+  if (typeof tunnelId !== 'string' || !/^tunnel_[0-9a-f]{32}$/.test(tunnelId)) throw new Error('Invalid OpenAI tunnel ID.');
   return path.join(runtimeDir(), 'openai-tunnels', `${tunnelId}.json`);
 }
 
-function releaseOpenAiTunnelLease() {
-  const filePath = activeOpenAiTunnelLeasePath;
-  activeOpenAiTunnelLeasePath = '';
-  if (!filePath) return;
-  try {
-    const lease = readJsonFile(filePath);
-    if (Number(lease?.pid) === process.pid) fs.rmSync(filePath, { force: true });
-  } catch {}
+function sameTunnelLease(current, expected) {
+  return current && current.version === 1 && current.tunnelId === expected.tunnelId &&
+    current.pid === expected.pid && current.pidStartKey === expected.pidStartKey &&
+    current.root === expected.root && current.leaseId === expected.leaseId &&
+    current.runtimeGenerationId === expected.runtimeGenerationId;
 }
 
-function acquireOpenAiTunnelLease(tunnelId, root, port) {
-  const filePath = openAiTunnelLeasePath(tunnelId);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const payload = {
-    version: 1,
-    tunnelId,
-    pid: process.pid,
-    pidStartKey: processStartIdentity(process.pid),
-    root,
-    port: String(port),
-    createdAt: new Date().toISOString()
-  };
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const fd = fs.openSync(filePath, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, `${JSON.stringify(payload, null, 2)}
-`, 'utf8');
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      try { fs.chmodSync(filePath, 0o600); } catch {}
-      activeOpenAiTunnelLeasePath = filePath;
-      return filePath;
-    } catch (error) {
-      if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EEXIST') throw error;
-      let existing;
-      try {
-        existing = readJsonFile(filePath);
-      } catch {
-        const ageMs = (() => { try { return Date.now() - fs.statSync(filePath).mtimeMs; } catch { return 0; } })();
-        if (ageMs > 30_000) { fs.rmSync(filePath, { force: true }); continue; }
-        throw new Error(`OpenAI tunnel ${tunnelId} lease is currently being acquired by another CodexPro launcher. Retry after that launch finishes.`);
-      }
-      const existingPid = Number(existing?.pid);
-      const ownerRoot = typeof existing?.root === 'string' && existing.root ? existing.root : '';
-      const existingAlive = runtimeProcessAlive(existingPid);
-      const livePidStartKey = existingAlive ? processStartIdentity(existingPid) : null;
-      let matchingRuntime = false;
-      if (ownerRoot && existingAlive) {
-        try {
-          const runtime = readJsonFile(runtimeStatusPathForRoot(ownerRoot));
-          const runtimeIdentityMatches = typeof runtime?.pidStartKey !== 'string' ||
-            !livePidStartKey || livePidStartKey === runtime.pidStartKey;
-          matchingRuntime = Number(runtime?.pid) === existingPid &&
-            runtimeIdentityMatches &&
-            runtime?.tunnel === 'openai' && runtime?.endpoint === tunnelId;
-        } catch {}
-      }
-      const createdMs = Date.parse(String(existing?.createdAt ?? ''));
-      const leaseIdentityMatches = typeof existing?.pidStartKey !== 'string' ||
-        !livePidStartKey || livePidStartKey === existing.pidStartKey;
-      const recentlyAcquired = existingAlive && leaseIdentityMatches && Number.isFinite(createdMs) && Date.now() - createdMs < 300_000;
-      if (matchingRuntime || recentlyAcquired) {
-        const ownerLabel = ownerRoot || 'another workspace';
-        const ownerPort = existing?.port ? ` on local port ${existing.port}` : '';
-        throw new Error(`OpenAI tunnel ${tunnelId} is already active in CodexPro launcher PID ${existingPid} for ${ownerLabel}${ownerPort}. One OpenAI tunnel ID can serve only one local CodexPro runtime at a time. Use that runtime with additional allowed roots, or create a separate OpenAI tunnel ID for another simultaneous runtime.`);
-      }
-      fs.rmSync(filePath, { force: true });
-    }
+function releaseOpenAiTunnelLease() {
+  const lease = activeOpenAiTunnelLease;
+  if (!lease) return;
+  try {
+    updateSettingsJson(openAiTunnelLeasePath(lease.tunnelId), current => sameTunnelLease(current, lease) ? null : undefined);
+    activeOpenAiTunnelLease = undefined;
+  } catch {
+    statusLine('warn', 'Tunnel lease cleanup could not be verified; retained ownership evidence.');
   }
-  throw new Error(`Could not acquire the OpenAI tunnel lease for ${tunnelId}. Retry after the other CodexPro launcher exits.`);
+}
+
+function acquireOpenAiTunnelLease(tunnelId, root, port, runtimeGenerationId) {
+  const filePath = openAiTunnelLeasePath(tunnelId);
+  const pidStartKey = processStartIdentity(process.pid);
+  if (!pidStartKey) throw new Error('Cannot establish OpenAI tunnel launcher identity.');
+  const payload = {
+    version: 1, tunnelId, pid: process.pid, pidStartKey, root, port: String(port),
+    leaseId: randomBytes(16).toString('hex'), runtimeGenerationId,
+    tunnelPid: null, tunnelPidStartKey: null, createdAt: new Date().toISOString()
+  };
+  // No age-based takeover: an unreadable, incomplete or unverifiable owner
+  // is not proof that the tunnel client has stopped. A lease that recorded no
+  // tunnel client at all is reconcilable once the owner identity is gone.
+  // Ownership verdicts need OS identity probes that can take seconds, so they
+  // run against a lock-free snapshot and the locked commit stays ms-scale.
+  const existing = readSettingsJson(filePath);
+  if (existing && (
+    existing.version !== 1 || existing.tunnelId !== tunnelId ||
+    !isFullyQualifiedNativePath(existing.root) ||
+    recordedProcessState(existing.pid, existing.pidStartKey) !== 'gone' ||
+    (existing.tunnelPid != null && recordedProcessState(existing.tunnelPid, existing.tunnelPidStartKey) !== 'gone')
+  )) {
+    throw new Error(`OpenAI tunnel ${tunnelId} is already active or its ownership is unverified. Inspect the existing runtime; reconcile a stale lease with codexpro stop on its workspace; use a separate tunnel ID for a simultaneous runtime.`);
+  }
+  updateSettingsJson(filePath, current => {
+    const unchanged = candidate => Boolean(candidate) &&
+      candidate.version === (existing?.version ?? null) && candidate.tunnelId === existing?.tunnelId &&
+      candidate.pid === existing?.pid && candidate.pidStartKey === existing?.pidStartKey &&
+      candidate.tunnelPid === existing?.tunnelPid && candidate.tunnelPidStartKey === existing?.tunnelPidStartKey;
+    if (existing && !unchanged(current)) throw new SettingsConflictError('OpenAI tunnel lease changed during evaluation. Retry the start.');
+    return payload;
+  });
+  activeOpenAiTunnelLease = payload;
+  return filePath;
+}
+
+function recordOpenAiTunnelChild(child) {
+  const lease = activeOpenAiTunnelLease;
+  const startKey = child.pid ? processStartIdentity(child.pid) : null;
+  if (!lease || !child.pid || !startKey) throw new Error('Cannot establish OpenAI tunnel-client process identity.');
+  // The previous tunnel-client verdict uses OS identity probes; evaluate them
+  // from a lock-free snapshot so the exclusive lock is held only briefly.
+  const currentLease = readSettingsJson(openAiTunnelLeasePath(lease.tunnelId));
+  if (!sameTunnelLease(currentLease, lease)) throw new Error('OpenAI tunnel lease ownership changed.');
+  if (currentLease.tunnelPid !== null && recordedProcessState(currentLease.tunnelPid, currentLease.tunnelPidStartKey) !== 'gone') {
+    throw new Error('Previous OpenAI tunnel-client teardown is unverified.');
+  }
+  let next;
+  updateSettingsJson(openAiTunnelLeasePath(lease.tunnelId), current => {
+    if (!sameTunnelLease(current, currentLease)) throw new SettingsConflictError('OpenAI tunnel lease changed during evaluation. Retry the start.');
+    next = { ...current, tunnelPid: child.pid, tunnelPidStartKey: startKey };
+    return next;
+  });
+  activeOpenAiTunnelLease = next;
+  if (!updateOwnedRuntime(lease.root, lease.runtimeGenerationId, current => ({
+    ...current, tunnelPid:child.pid, tunnelPidStartKey:startKey, updatedAt:new Date().toISOString()
+  }))) throw new Error('Runtime ownership changed while recording the tunnel client.');
 }
 
 function userProbePreference() {
@@ -941,13 +949,14 @@ function loadWorkspaceProfile(root) {
   const profilePath = profilePathForRoot(root);
   const profile = readSettingsJson(profilePath);
   if (!profile) return inherited;
-  if (profile.root && profile.root !== root) throw new Error('Saved settings workspace identity mismatch. Review local settings.');
+  if (profile.root !== undefined && (!isFullyQualifiedNativePath(profile.root) || profile.root !== root)) throw new Error('Saved settings workspace identity mismatch. Review local settings.');
   if (profile.accessProfile !== undefined) {
     validateChoice('saved access-profile', profile.accessProfile, ['safe', 'full', 'unrestricted']);
     if (profile.root !== root) throw new Error('Saved access preference requires an exact workspace identity.');
   }
-  if (profile.allowedRoots !== undefined && (!Array.isArray(profile.allowedRoots) || profile.allowedRoots.some(scope=>typeof scope !== 'string' || !path.isAbsolute(scope)))) throw new Error('Invalid saved project roots. Review local settings.');
-  if (profile.hostScopeRoots !== undefined && (!Array.isArray(profile.hostScopeRoots) || profile.hostScopeRoots.some(scope=>typeof scope !== 'string' || !path.isAbsolute(scope)))) throw new Error('Invalid saved host scope roots. Review local settings.');
+  if (profile.allowedRoots !== undefined && (!Array.isArray(profile.allowedRoots) || profile.allowedRoots.some(scope=>!isFullyQualifiedNativePath(scope)))) throw new Error('Invalid saved project roots. Review local settings.');
+  if (profile.hostScopeRoots !== undefined && (!Array.isArray(profile.hostScopeRoots) || profile.hostScopeRoots.some(scope=>!isFullyQualifiedNativePath(scope)))) throw new Error('Invalid saved host scope roots. Review local settings.');
+  if (profile.unrestrictedHostAccess !== undefined && (typeof profile.unrestrictedHostAccess !== 'boolean' || (profile.unrestrictedHostAccess && profile.accessProfile !== 'unrestricted'))) throw new Error('Invalid saved Unrestricted preference. Review local settings.');
   return { ...inherited, ...profile, profilePath };
 }
 
@@ -987,12 +996,99 @@ function saveWorkspaceProfile(root, profile, expected = loadWorkspaceProfile(roo
       ...userDefaultProfile(),
       ...(existing.accessProfile ? { accessProfile: existing.accessProfile } : {}),
       ...(existing.hostScopeRoots !== undefined ? { hostScopeRoots: existing.hostScopeRoots } : {}),
+      ...(existing.unrestrictedHostAccess !== undefined ? { unrestrictedHostAccess: existing.unrestrictedHostAccess } : {}),
+      // Hook switches are managed by the hooks commands and are not known to
+      // every writer: carry the recorded switches forward unless the incoming
+      // profile carries its own map (set-hook writes it explicitly, including
+      // deletions when a switch is turned back on).
+      ...(existing.hookOverrides !== undefined ? { hookOverrides: existing.hookOverrides } : {}),
       ...profile,
       version: 1, root, updatedAt: new Date().toISOString()
     };
   });
   return filePath;
 }
+
+// One canonical profile owns one launcher generation, irrespective of port.
+function recordedProcessState(pid, startKey) {
+  if (!Number.isInteger(pid) || pid <= 0) return 'unknown';
+  try { process.kill(pid, 0); }
+  catch (error) { if (error?.code === 'ESRCH') return 'gone'; if (error?.code !== 'EPERM') return 'unknown'; }
+  if (typeof startKey !== 'string' || !startKey) return 'unknown';
+  const actual = processStartIdentity(pid);
+  return !actual ? 'unknown' : actual === startKey ? 'live' : 'gone';
+}
+function reserveRuntimeConnection(root, localBase, tunnel) {
+  const generation = randomBytes(16).toString('hex');
+  const pidStartKey = processStartIdentity(process.pid);
+  if (!pidStartKey) throw new Error('Cannot establish launcher process identity.');
+  const recordPath = runtimeStatusPathForRoot(root);
+  // Concurrent starts serialize on the runtime record's Settings lock. Losing
+  // that race is reported by the record check below, not by a generic busy
+  // error, so the reserve briefly retries while another writer holds the lock;
+  // a single save holds it for milliseconds and a refused start must still
+  // exit promptly. Ownership verdicts probe process identity by spawning a
+  // helper for up to seconds, so they are computed from a lock-free snapshot
+  // before each save: probing inside the save lock stalled every concurrent
+  // settings writer and crashed the winning starter's own follow-up saves
+  // with a spurious busy error. The save commits only when the record still
+  // matches the evaluated snapshot, and a refusal stands as long as the
+  // recorded launcher identity is unchanged, because a helper that was live
+  // when the verdicts were computed keeps the workspace blocked.
+  const deadline = Date.now() + 1200;
+  const converge = deadline + 3600;
+  const reserveIdentity = (record) => [record.version, record.root, record.phase, record.pid,
+    record.pidStartKey, record.tunnel, record.tunnelPid, record.tunnelPidStartKey].join('\n');
+  for (;;) {
+    const snapshot = readSettingsJson(recordPath);
+    const blocked = Boolean(snapshot) && (
+      snapshot.version !== 1 || snapshot.root !== root || snapshot.phase === 'cleanup_unverified' ||
+      recordedProcessState(snapshot.pid, snapshot.pidStartKey) !== 'gone' ||
+      (snapshot.runtimePid != null && recordedProcessState(snapshot.runtimePid, snapshot.runtimePidStartKey) !== 'gone') ||
+      (snapshot.tunnel === 'openai' && snapshot.tunnelPid != null && recordedProcessState(snapshot.tunnelPid, snapshot.tunnelPidStartKey) !== 'gone'));
+    let stale = false;
+    try {
+      updateSettingsJson(recordPath, existing => {
+        const evaluated = JSON.stringify(existing) === JSON.stringify(snapshot);
+        if (blocked && (evaluated || (existing && reserveIdentity(existing) === reserveIdentity(snapshot)))) {
+          throw new Error('This workspace already has an active or unverified runtime. Inspect status; run codexpro stop to reconcile a record awaiting recovery, then start again.');
+        }
+        if (!evaluated) { stale = true; return undefined; }
+        return { version:1, root, pid:process.pid, pidStartKey, runtimePid:null,
+          runtimePidStartKey:null, runtimeGenerationId:generation, transportState:'unknown',
+          phase:'starting', localBase, tunnel, updatedAt:new Date().toISOString() };
+      });
+      if (!stale) return generation;
+    } catch (error) {
+      if (!(error instanceof SettingsConflictError && /busy/.test(error.message)) || Date.now() >= deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    }
+    if (Date.now() >= converge) throw new SettingsConflictError();
+  }
+}
+function updateOwnedRuntime(root, generation, mutate) {
+  let updated = false;
+  // The mutation itself is millisecond-scale; a concurrent writer (for example
+  // codexpro stop) may still hold the record lock at the moment of the call.
+  // Retry that busy window briefly instead of failing an otherwise healthy
+  // start; ownership is still enforced by the locked compare.
+  const deadline = Date.now() + 1200;
+  for (;;) {
+    try {
+      updateSettingsJson(runtimeStatusPathForRoot(root), current => {
+        if (!current || current.root !== root || current.pid !== process.pid ||
+            current.runtimeGenerationId !== generation) return undefined;
+        updated = true;
+        return mutate(current);
+      });
+      return updated;
+    } catch (error) {
+      if (!(error instanceof SettingsConflictError && /busy/.test(error.message)) || Date.now() >= deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    }
+  }
+}
+let activeRuntimeCleanup;
 
 function saveRuntimeConnection(root, details, options = {}) {
   const filePath = runtimeStatusPathForRoot(root);
@@ -1001,9 +1097,6 @@ function saveRuntimeConnection(root, details, options = {}) {
     version: 1,
     root,
     pid: process.pid,
-    pidStartKey: processStartIdentity(process.pid),
-    runtimePid: options.runtimePid ?? null,
-    runtimePidStartKey: options.runtimePid ? processStartIdentity(options.runtimePid) : null,
     updatedAt: new Date().toISOString(),
     endpoint: details.endpoint,
     localBase: options.localBase ?? '',
@@ -1020,6 +1113,7 @@ function saveRuntimeConnection(root, details, options = {}) {
     toolMode: options.toolMode ?? '',
     toolCards: Boolean(options.toolCards),
     runtimeGenerationId: options.runtimeGenerationId ?? '',
+    runningBuild: options.runningBuild ?? null,
     transportState: options.transportState ?? 'ready',
     analysisEnabled: Boolean(options.analysisEnabled),
     artifactExportEnabled: Boolean(options.artifactExportEnabled),
@@ -1029,84 +1123,45 @@ function saveRuntimeConnection(root, details, options = {}) {
     lspEnabled: Boolean(options.lspEnabled),
     allowGitPush: Boolean(options.allowGitPush),
     inheritEnv: Boolean(options.inheritEnv),
-    openAiHealthRoot: ownedOpenAiHealthRoot(options.openAiHealthRoot)
+    openAiHealthRoot: options.openAiHealthRoot ?? ''
   };
-  fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {}
+  if (!updateOwnedRuntime(root, options.runtimeGenerationId, current => ({
+    ...payload, pidStartKey:current.pidStartKey, runtimePid:current.runtimePid,
+    runtimePidStartKey:current.runtimePidStartKey, tunnelPid:current.tunnelPid,
+    tunnelPidStartKey:current.tunnelPidStartKey, phase:'ready'
+  }))) throw new Error('Runtime ownership changed before readiness could be recorded.');
   return filePath;
 }
 
 function updateRuntimeTransportState(root, runtimeGenerationId, transportState) {
   if (!['ready', 'unavailable', 'unknown'].includes(transportState)) return false;
   try {
-    const filePath = runtimeStatusPathForRoot(root);
-    const runtime = readJsonFile(filePath);
-    if (runtime?.pid !== process.pid || runtime?.runtimeGenerationId !== runtimeGenerationId) return false;
-    const payload = { ...runtime, updatedAt: new Date().toISOString(), transportState };
-    fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-    try { fs.chmodSync(filePath, 0o600); } catch {}
-    return true;
+    return updateOwnedRuntime(root, runtimeGenerationId, current => ({
+      ...current, updatedAt:new Date().toISOString(), transportState
+    }));
   } catch {
     return false;
   }
 }
 
 function updateRuntimeOpenAiHealthRoot(root, runtimeGenerationId, healthRoot) {
-  const ownedRoot = ownedOpenAiHealthRoot(healthRoot);
-  if (!ownedRoot) return false;
+  if (!isFullyQualifiedNativePath(healthRoot)) return false;
   try {
-    const filePath = runtimeStatusPathForRoot(root);
-    const runtime = readJsonFile(filePath);
-    if (runtime?.pid !== process.pid || runtime?.runtimeGenerationId !== runtimeGenerationId) return false;
-    const payload = { ...runtime, updatedAt: new Date().toISOString(), openAiHealthRoot: ownedRoot };
-    fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-    try { fs.chmodSync(filePath, 0o600); } catch {}
-    return true;
+    return updateOwnedRuntime(root, runtimeGenerationId, current => ({
+      ...current, updatedAt:new Date().toISOString(), openAiHealthRoot:healthRoot
+    }));
   } catch {
     return false;
   }
 }
 
-function clearRuntimeConnection(root) {
-  try {
-    const filePath = runtimeStatusPathForRoot(root);
-    const runtime = readJsonFile(filePath);
-    if (runtime?.pid === process.pid) fs.rmSync(filePath, { force: true });
-  } catch {}
+function clearRuntimeConnection(root, generation) {
+  try { return updateOwnedRuntime(root, generation, () => null); }
+  catch { return false; }
 }
 
 function canonicalRoot(root) {
   try { return fs.realpathSync.native(root); } catch { return path.resolve(root); }
-}
-
-function ownedOpenAiHealthRoot(value) {
-  if (typeof value !== 'string' || !value.trim()) return '';
-  const resolved = path.resolve(value);
-  const tempRoot = path.resolve(os.tmpdir());
-  const parent = path.dirname(resolved);
-  const sameTempRoot = process.platform === 'win32' ? parent.toLowerCase() === tempRoot.toLowerCase() : parent === tempRoot;
-  if (!sameTempRoot) return '';
-  if (!path.basename(resolved).startsWith('codexpro-openai-tunnel-')) return '';
-  try {
-    const stat = fs.lstatSync(resolved);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return '';
-  } catch (error) {
-    if (error?.code !== 'ENOENT') return '';
-  }
-  return resolved;
-}
-
-function removeOwnedOpenAiHealthRoot(value) {
-  const ownedRoot = ownedOpenAiHealthRoot(value);
-  if (!ownedRoot) return false;
-  try {
-    fs.rmSync(ownedRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function runtimeStatusForRoot(root) {
@@ -1126,30 +1181,29 @@ function runtimeStatusForRoot(root) {
     package_version: packageVersion(),
     build_revision: buildIdentity().revision,
     build_channel: buildIdentity().channel,
+    installed_build: buildIdentity(),
+    running_build: null,
     reason: ''
   };
-  if (!fs.existsSync(filePath)) return base;
   let runtime;
-  try { runtime = readJsonFile(filePath); }
-  catch { return { ...base, state: 'stale', reason: 'runtime record is malformed' }; }
-  if (!runtime || typeof runtime !== 'object' || Array.isArray(runtime)) return { ...base, state: 'stale', reason: 'runtime record is malformed' };
-  if (runtime.root && canonicalRoot(runtime.root) !== selectedRoot) return { ...base, state: 'stale', reason: 'runtime record belongs to another workspace' };
-  const launcherPid = Number(runtime.pid);
-  const runtimePid = runtime.runtimePid === null || runtime.runtimePid === undefined ? null : Number(runtime.runtimePid);
-  const launcherAlive = runtimeProcessAlive(launcherPid);
-  const runtimeAlive = runtimePid ? runtimeProcessAlive(runtimePid) : true;
-  const launcherIdentity = runtime.pidStartKey ? processStartIdentity(launcherPid) : null;
-  const runtimeIdentity = runtimePid && runtime.runtimePidStartKey ? processStartIdentity(runtimePid) : null;
-  const identityMismatch = Boolean(runtime.pidStartKey && (!launcherIdentity || launcherIdentity !== runtime.pidStartKey));
-  const runtimeIdentityMismatch = Boolean(runtime.runtimePidStartKey && (!runtimeIdentity || runtimeIdentity !== runtime.runtimePidStartKey));
+  try { runtime = readSettingsJson(filePath); }
+  catch { return { ...base, state: 'stale', reason: 'runtime record is malformed or unavailable' }; }
+  if (!runtime) return base;
+  if (runtime.version !== 1) return { ...base, state: 'stale', reason: 'runtime record is malformed' };
+  if (typeof runtime.root !== 'string' || runtime.root !== selectedRoot) return { ...base, state: 'stale', reason: 'runtime record belongs to another workspace' };
+  const launcherPid = runtime.pid;
+  const runtimePid = runtime.runtimePid ?? null;
+  const launcherState = recordedProcessState(launcherPid, runtime.pidStartKey);
+  const serverState = recordedProcessState(runtimePid, runtime.runtimePidStartKey);
   const transport = ['ready', 'unavailable', 'unknown'].includes(runtime.transportState) ? runtime.transportState : 'unknown';
   let state = 'running';
   let reason = '';
-  if (!Number.isInteger(launcherPid) || launcherPid <= 0 || !launcherAlive) { state = 'stale'; reason = 'recorded launcher is not alive'; }
-  else if (identityMismatch || runtimeIdentityMismatch) { state = 'stale'; reason = 'recorded process identity no longer matches'; }
-  else if (!runtimeAlive) { state = 'degraded'; reason = 'launcher is alive but the recorded MCP server is not'; }
+  if (launcherState === 'gone') { state = 'stale'; reason = 'recorded launcher is gone or its PID was reused'; }
+  else if (launcherState === 'unknown') { state = 'degraded'; reason = 'launcher identity is unverified'; }
+  else if (runtime.phase === 'starting') { state = 'degraded'; reason = 'launcher is starting; readiness is not established'; }
+  else if (serverState === 'gone') { state = 'degraded'; reason = 'launcher is alive but the recorded MCP server is gone or its PID was reused'; }
+  else if (serverState === 'unknown') { state = 'degraded'; reason = 'MCP server identity is unverified'; }
   else if (transport !== 'ready') { state = 'degraded'; reason = transport === 'unavailable' ? 'transport is unavailable' : 'transport readiness is unknown'; }
-  else if (!runtime.pidStartKey) { state = 'degraded'; reason = 'legacy runtime record has no start identity'; }
   return {
     ...base,
     state,
@@ -1159,6 +1213,11 @@ function runtimeStatusForRoot(root) {
     tunnel: typeof runtime.tunnel === 'string' ? runtime.tunnel : '',
     local_port: (() => { try { return new URL(String(runtime.localBase || '')).port ? Number(new URL(String(runtime.localBase)).port) : null; } catch { return null; } })(),
     generation_id: typeof runtime.runtimeGenerationId === 'string' && /^[A-Za-z0-9._:-]{1,160}$/.test(runtime.runtimeGenerationId) ? runtime.runtimeGenerationId : null,
+    running_build: launcherState === 'live' && serverState === 'live' && runtime.runningBuild &&
+      runtime.runningBuild.packageName === 'codexpro-full' && typeof runtime.runningBuild.version === 'string' &&
+      (runtime.runningBuild.revision === null || /^[0-9a-f]{7,64}$/i.test(runtime.runningBuild.revision)) &&
+      ['release','main','source','unknown'].includes(runtime.runningBuild.channel)
+      ? runtime.runningBuild : null,
     access_profile: state === 'running' ? (['safe','full','unrestricted','legacy-full'].includes(runtime.accessProfile) ? runtime.accessProfile : runtime.bash === 'full' ? 'legacy-full' : ['safe','off'].includes(runtime.bash) ? 'safe' : null) : null,
     reason
   };
@@ -1170,10 +1229,12 @@ function printRuntimeStatus(status, json = false) {
     console.log(JSON.stringify(publicStatus, null, 2));
     return;
   }
-  printBox('CodexPro runtime status', [
+  printBox('CodexPro Full runtime status', [
     labelValue('State', status.state),
-    labelValue('Package', `${status.package_version}${status.build_channel !== 'unknown' ? ` (${status.build_channel})` : ''}`),
-    labelValue('Revision', status.build_revision || 'unknown'),
+    labelValue('Installed package', `${status.package_version}${status.build_channel !== 'unknown' ? ` (${status.build_channel})` : ''}`),
+    labelValue('Installed revision', status.build_revision || 'unknown'),
+    labelValue('Running package', status.running_build ? status.running_build.version : 'unverified'),
+    labelValue('Running revision', status.running_build?.revision || 'unknown'),
     labelValue('Workspace', status.root),
     labelValue('Launcher PID', status.launcher_pid ?? 'none'),
     labelValue('Runtime PID', status.runtime_pid ?? 'none'),
@@ -1192,13 +1253,14 @@ async function runStatus(argv) {
   printRuntimeStatus(runtimeStatusForRoot(root), Boolean(args.json));
 }
 
-function waitForRecordedProcessExit(pid, timeoutMs = 3000) {
+function waitForRecordedProcessExit(pid, startKey, timeoutMs = 3000) {
+  if (recordedProcessState(pid, startKey) === 'gone') return true;
   const started = Date.now();
   while (runtimeProcessAlive(pid) && Date.now() - started < timeoutMs) {
     const wait = spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 50)'], { stdio: 'ignore', windowsHide: true, timeout: 200 });
     if (wait.error) break;
   }
-  return !runtimeProcessAlive(pid);
+  return recordedProcessState(pid, startKey) === 'gone';
 }
 
 function runtimePortTarget(localBase) {
@@ -1244,39 +1306,91 @@ async function runStop(argv) {
   const root = realDir(args.root ?? process.env.CODEXPRO_ROOT ?? process.cwd());
   const filePath = runtimeStatusPathForRoot(root);
   let runtime;
-  try { runtime = readJsonFile(filePath); } catch { throw new Error('Refusing to stop: runtime record is malformed.'); }
+  try { runtime = readSettingsJson(filePath); } catch { throw new Error('Refusing to stop: runtime record is malformed.'); }
+  // A cleanup_unverified record keeps recovery evidence from an interrupted
+  // stop. Reconcile it by actual process identity: settle what remains, then
+  // clear the record or refuse with the recovery path.
+  const reconciling = Boolean(runtime) && runtime.version === 1 && runtime.root === root && runtime.phase === 'cleanup_unverified';
   const status = runtimeStatusForRoot(root);
-  if (!['running', 'degraded'].includes(status.state)) throw new Error(`Refusing to stop: ${status.state} runtime cannot be proven owned (${status.reason || 'no active owned runtime'}).`);
-  const launcherPid = Number(runtime?.pid);
-  if (!runtime?.pidStartKey || processStartIdentity(launcherPid) !== runtime.pidStartKey) throw new Error('Refusing to stop: launcher process identity could not be verified.');
-  const runtimePid = runtime.runtimePid ? Number(runtime.runtimePid) : null;
-  if (runtimePid && runtimeProcessAlive(runtimePid) && (!runtime.runtimePidStartKey || processStartIdentity(runtimePid) !== runtime.runtimePidStartKey)) throw new Error('Refusing to stop: server process identity could not be verified.');
-  try { process.kill(launcherPid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw new Error(`Graceful runtime stop failed: ${error.message}`); }
-  let stopped = waitForRecordedProcessExit(launcherPid);
-  if (!stopped && process.platform === 'win32') {
-    const result = spawnSync('taskkill.exe', ['/PID', String(launcherPid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
-    if (result.status !== 0 && runtimeProcessAlive(launcherPid)) throw new Error('Refusing to stop: exact owned process tree did not terminate.');
-    stopped = waitForRecordedProcessExit(launcherPid, 3000);
+  if (!reconciling && !['running', 'degraded'].includes(status.state)) throw new Error(`Refusing to stop: ${status.state} runtime cannot be proven owned (${status.reason || 'no active owned runtime'}).`);
+  const launcherPid = runtime?.pid;
+  const runtimePid = runtime?.runtimePid ?? null;
+  const launcherState = recordedProcessState(launcherPid, runtime.pidStartKey);
+  if (!runtime || runtime.root !== root || runtime.version !== 1 ||
+      (launcherState !== 'live' && !(reconciling && launcherState === 'gone'))) throw new Error('Refusing to stop: launcher process identity could not be verified.');
+  if (runtimePid !== null && recordedProcessState(runtimePid, runtime.runtimePidStartKey) === 'unknown') throw new Error('Refusing to stop: server process identity could not be verified.');
+  const beforeSignal = readSettingsJson(filePath);
+  if (!beforeSignal || beforeSignal.root !== root || beforeSignal.pid !== launcherPid ||
+      beforeSignal.pidStartKey !== runtime.pidStartKey || beforeSignal.runtimeGenerationId !== runtime.runtimeGenerationId ||
+      beforeSignal.runtimePid !== runtime.runtimePid || beforeSignal.runtimePidStartKey !== runtime.runtimePidStartKey ||
+      (launcherState === 'live' && recordedProcessState(launcherPid, runtime.pidStartKey) !== 'live')) throw new Error('Refusing to stop: runtime ownership changed before signaling.');
+  let stopped = launcherState !== 'live';
+  if (!stopped) {
+    try { process.kill(launcherPid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw new Error(`Graceful runtime stop failed: ${error.message}`); }
+    stopped = waitForRecordedProcessExit(launcherPid, runtime.pidStartKey);
+    if (!stopped && process.platform === 'win32') {
+      if (recordedProcessState(launcherPid, runtime.pidStartKey) !== 'live') throw new Error('Refusing to force-stop: launcher identity changed or is unverified.');
+      const result = spawnSync('taskkill.exe', ['/PID', String(launcherPid), '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+      if (result.status !== 0 && runtimeProcessAlive(launcherPid)) throw new Error('Refusing to stop: exact owned process tree did not terminate.');
+      stopped = waitForRecordedProcessExit(launcherPid, runtime.pidStartKey, 3000);
+    }
   }
   // On Windows the launcher may exit before its owned MCP server finishes teardown.
   // Wait boundedly for that child; never signal a PID whose ownership may have changed.
-  if (!stopped || (runtimePid && !waitForRecordedProcessExit(runtimePid, 5000))) throw new Error('Refusing to clean runtime state: an owned process is still alive.');
-  if (runtime.tunnel === 'openai' && runtime.openAiHealthRoot) {
-    const healthRoot = ownedOpenAiHealthRoot(runtime.openAiHealthRoot);
-    if (!healthRoot) statusLine('warn', 'Skipped invalid OpenAI tunnel health scratch path from runtime state.');
-    else if (!removeOwnedOpenAiHealthRoot(healthRoot)) statusLine('warn', 'Could not remove the owned OpenAI tunnel health scratch directory after stop.');
+  if (!stopped || (runtimePid !== null && !waitForRecordedProcessExit(runtimePid, runtime.runtimePidStartKey, 8000))) throw new Error('Refusing to clean runtime state: an owned process is still alive.');
+  if (runtime.tunnel === 'openai' && runtime.tunnelPid != null) {
+    // Settle the recorded tunnel client; the interrupted launcher can no
+    // longer stop it. Signal only after the recorded identity still matches,
+    // and take the whole child tree: the recorded PID may be a shell wrapper.
+    const tunnelPid = runtime.tunnelPid;
+    if (recordedProcessState(tunnelPid, runtime.tunnelPidStartKey) === 'live') {
+      let tunnelStopped = false;
+      if (process.platform === 'win32') {
+        spawnSync('taskkill.exe', ['/PID', String(tunnelPid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+        tunnelStopped = waitForRecordedProcessExit(tunnelPid, runtime.tunnelPidStartKey, 3000);
+        if (!tunnelStopped && runtimeProcessAlive(tunnelPid)) {
+          if (recordedProcessState(tunnelPid, runtime.tunnelPidStartKey) !== 'live') throw new Error('Refusing to stop: tunnel-client identity changed or is unverified.');
+          try { process.kill(tunnelPid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw new Error(`Tunnel-client stop failed: ${error.message}`); }
+          tunnelStopped = waitForRecordedProcessExit(tunnelPid, runtime.tunnelPidStartKey, 3000);
+        }
+      } else {
+        try { process.kill(tunnelPid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw new Error(`Tunnel-client stop failed: ${error.message}`); }
+        tunnelStopped = waitForRecordedProcessExit(tunnelPid, runtime.tunnelPidStartKey, 3000);
+        if (!tunnelStopped && runtimeProcessAlive(tunnelPid)) {
+          if (recordedProcessState(tunnelPid, runtime.tunnelPidStartKey) !== 'live') throw new Error('Refusing to stop: tunnel-client identity changed or is unverified.');
+          try { process.kill(tunnelPid, 'SIGKILL'); } catch (error) { if (error?.code !== 'ESRCH') throw new Error(`Tunnel-client stop failed: ${error.message}`); }
+          tunnelStopped = waitForRecordedProcessExit(tunnelPid, runtime.tunnelPidStartKey, 3000);
+        }
+      }
+      if (!tunnelStopped) throw new Error('Refusing to stop: the recorded tunnel client did not terminate.');
+    }
+    if (recordedProcessState(runtime.tunnelPid, runtime.tunnelPidStartKey) !== 'gone') {
+      updateSettingsJson(filePath, current => current?.pid === launcherPid && current?.pidStartKey === runtime.pidStartKey &&
+        current?.runtimeGenerationId === runtime.runtimeGenerationId && current?.root === runtime.root
+        ? {...current,phase:'cleanup_unverified',transportState:'unknown'} : undefined);
+      throw new Error('Launcher and MCP server stopped; tunnel-client exit is unverified. Re-run codexpro stop to reconcile; retained recovery evidence is cleared only after every recorded process is verified gone.');
+    }
   }
+  // Only the launcher has a live scratch receipt. A persisted pathname or
+  // matching prefix cannot authorize deletion after an interrupted launcher, so
+  // a retained scratch is reported for review instead of being deleted here.
+  const scratchRetained = runtime.tunnel === 'openai' && Boolean(runtime.openAiHealthRoot &&
+    (!isFullyQualifiedNativePath(runtime.openAiHealthRoot) || fs.existsSync(runtime.openAiHealthRoot)));
   const portRelease = await waitForRuntimePortRelease(runtime.localBase);
-  const current = readJsonFile(filePath);
-  if (Number(current?.pid) === launcherPid && current?.pidStartKey === runtime.pidStartKey) fs.rmSync(filePath, { force: true });
+  updateSettingsJson(filePath, current => current?.pid === launcherPid && current?.pidStartKey === runtime.pidStartKey &&
+    current?.runtimeGenerationId === runtime.runtimeGenerationId && current?.root === runtime.root ? null : undefined);
   if (runtime.tunnel === 'openai' && typeof runtime.endpoint === 'string') {
     const leasePath = openAiTunnelLeasePath(runtime.endpoint);
     try {
-      const lease = readJsonFile(leasePath);
-      if (Number(lease?.pid) === launcherPid && canonicalRoot(lease?.root || '') === canonicalRoot(root)) fs.rmSync(leasePath, { force: true });
+      updateSettingsJson(leasePath, lease => lease?.pid === launcherPid && lease?.pidStartKey === runtime.pidStartKey &&
+        lease.root === root && lease.runtimeGenerationId === runtime.runtimeGenerationId &&
+        (lease.tunnelPid == null || recordedProcessState(lease.tunnelPid, lease.tunnelPidStartKey) === 'gone') ? null : undefined);
     } catch {}
   }
-  printRuntimeStatus({ ...status, state: 'stopped', launcher_pid: null, runtime_pid: null, port_release: portRelease, reason: portRelease === 'occupied' ? 'owned runtime stopped; local port remains occupied by another process' : portRelease === 'released' ? 'owned runtime stopped; local port released' : 'owned runtime stopped; local port release could not be verified' }, Boolean(args.json));
+  if (scratchRetained) {
+    statusLine('warn', `OpenAI tunnel health scratch could not be verified for deletion by this process; retained for review at ${runtime.openAiHealthRoot}.`);
+  }
+  printRuntimeStatus({ ...status, state: 'stopped', launcher_pid: null, runtime_pid: null, port_release: portRelease, reason: portRelease === 'occupied' ? 'owned runtime stopped; local port remains occupied by another process' : portRelease === 'released' ? 'owned runtime stopped; local port released' : scratchRetained ? 'owned runtime stopped; the tunnel health scratch is retained for review' : 'owned runtime stopped; local port release could not be verified' }, Boolean(args.json));
 }
 
 function sanitizedProfile(profile) {
@@ -1298,6 +1412,7 @@ function reusableProfilePayload(profile, overrides = {}, destination = {}) {
     allowedRoots,
     accessProfile: _accessProfile,
     hostScopeRoots: _hostScopeRoots,
+    unrestrictedHostAccess: _unrestrictedHostAccess,
     syncCallDeadlineMode: _obsoleteMode,
     syncCallDeadlineMs: _obsoleteMs,
     ...rest
@@ -1408,8 +1523,8 @@ function bashTranscriptOption(args, profile = {}) {
 
 function bashRuntimeOption(args, profile = {}) {
   const value = optionValue(args, profile, 'bashRuntime', ['CODEXPRO_BASH_RUNTIME'], 'auto');
-  if (value === 'auto' || value === 'native-bash' || value === 'wsl') return value;
-  throw new Error('--bash-runtime must be auto, native-bash, or wsl.');
+  if (value === 'auto' || value === 'native-bash' || value === 'wsl' || value === 'powershell' || value === 'cmd') return value;
+  throw new Error('--bash-runtime must be auto, native-bash, wsl, powershell, or cmd.');
 }
 
 function bashExecutableOption(args, profile = {}) {
@@ -1674,18 +1789,42 @@ async function sleep(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForHealth(url, token, timeoutMs = 15000) {
-  const started = Date.now();
+async function waitForHealth(url, token, timeoutMs = 15000, expected, child) {
+  const deadline = Date.now() + timeoutMs;
   let lastError = '';
-  while (Date.now() - started < timeoutMs) {
+  while (Date.now() < deadline) {
+    if (child && (child.exitCode !== null || child.signalCode !== null || child.codexproSpawnError)) {
+      throw new Error('Owned process exited or failed before health was verified.');
+    }
     try {
-      const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
-      if (res.ok) return await res.json();
-      lastError = `${res.status} ${await res.text()}`;
+      const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {},
+        redirect:'error', signal:AbortSignal.timeout(Math.max(1, Math.min(2000, deadline-Date.now()))) });
+      if (!res.ok) { lastError = 'HTTP ' + res.status; await res.body?.cancel(); }
+      else {
+        const chunks = []; let bytes = 0;
+        const reader = res.body?.getReader();
+        if (!reader) throw new Error('Empty health response');
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > 262144) throw new Error('Oversized health response');
+            chunks.push(Buffer.from(value));
+          }
+        } finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
+        const health = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
+        if (!health || health.ok !== true || health.name !== 'CodexPro Full' ||
+            (expected && (health.runtimeGenerationId !== expected.generation || health.runtimePid !== expected.pid ||
+              health.defaultRoot !== expected.root || health.build?.packageName !== expected.build.packageName ||
+              health.build?.version !== expected.build.version || health.build?.revision !== expected.build.revision ||
+              health.build?.channel !== expected.build.channel))) throw new Error('Health response does not identify the owned runtime/build');
+        return health;
+      }
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
     }
-    await sleep(250);
+    await sleep(Math.min(250,Math.max(0,deadline-Date.now())));
   }
   throw new Error(`Timed out waiting for ${url}. Last error: ${lastError}`);
 }
@@ -1736,11 +1875,11 @@ async function assertPortAvailable(host, port) {
 const spawnedChildren = new Set();
 
 function spawnLogged(name, command, args, options = {}) {
-  const { verbose = false, ...spawnOptions } = options;
+  const { verbose = false, ipc = false, ...spawnOptions } = options;
   const invocation = processInvocation(command, args);
   const child = spawn(invocation.command, invocation.args, {
     ...spawnOptions,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ipc ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
     windowsVerbatimArguments: invocation.windowsVerbatimArguments
   });
   child.codexproKillTree = Boolean(invocation.killTree);
@@ -1755,6 +1894,11 @@ function spawnLogged(name, command, args, options = {}) {
   spawnedChildren.add(child);
   child.stdout.on('data', (chunk) => record(process.stdout, chunk));
   child.stderr.on('data', (chunk) => record(process.stderr, chunk));
+  child.on('error', error => {
+    child.codexproSpawnError = error;
+    spawnedChildren.delete(child);
+    record(process.stderr, error.message);
+  });
   child.on('exit', (code, signal) => {
     spawnedChildren.delete(child);
     if (verbose) console.error(`[${name}] exited code=${code} signal=${signal}`);
@@ -1830,20 +1974,35 @@ async function waitForOpenAiTunnelReady(healthUrlFile, child, timeoutMs = 30000)
   const started = Date.now();
   let lastError = 'health URL file not written yet';
   while (Date.now() - started < timeoutMs) {
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (child.exitCode !== null || child.signalCode !== null || child.codexproSpawnError) {
       const tail = typeof child.codexproLogTail === 'function' ? child.codexproLogTail() : '';
       throw new Error(`OpenAI tunnel-client exited before it became ready, code=${child.exitCode} signal=${child.signalCode}${tail ? `\n\nRecent tunnel-client output:\n${tail}` : ''}`);
     }
     try {
-      const healthBase = fs.readFileSync(healthUrlFile, 'utf8').trim().replace(/\/+$/, '');
-      if (healthBase) {
-        const parsed = new URL(healthBase);
-        if (parsed.protocol !== 'http:' || !['127.0.0.1', 'localhost', '::1'].includes(parsed.hostname)) {
-          throw new Error(`tunnel-client health URL must be loopback HTTP, got ${healthBase}`);
+      const before = fs.lstatSync(healthUrlFile,{bigint:true});
+      if (!before.isFile() || before.nlink !== 1n || before.size > 2048n || before.ino === 0n)
+        throw new Error('Unverified tunnel health URL file');
+      const fd = fs.openSync(healthUrlFile,'r');
+      let healthText;
+      try {
+        const same = stat => stat.dev === before.dev && stat.ino === before.ino && stat.birthtimeNs === before.birthtimeNs &&
+          stat.size === before.size && stat.mtimeNs === before.mtimeNs && stat.ctimeNs === before.ctimeNs;
+        if (!same(fs.fstatSync(fd,{bigint:true}))) throw new Error('Tunnel health URL file identity changed');
+        const bytes = Buffer.alloc(2049);
+        const length = fs.readSync(fd,bytes,0,bytes.length,0);
+        if (length > 2048 || BigInt(length) !== before.size || !same(fs.fstatSync(fd,{bigint:true})) ||
+            !same(fs.lstatSync(healthUrlFile,{bigint:true}))) throw new Error('Tunnel health URL file changed');
+        healthText = new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,length)).trim();
+      } finally { fs.closeSync(fd); }
+      if (healthText) {
+        const parsed = new URL(healthText);
+        if (parsed.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) ||
+            parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+          throw new Error('Tunnel health URL must be a loopback HTTP origin');
         }
-        const response = await fetch(`${healthBase}/readyz`);
-        if (response.ok) return { healthBase, uiUrl: `${healthBase}/ui` };
-        lastError = `/readyz returned HTTP ${response.status}`;
+        const healthBase = parsed.origin;
+        await probeOpenAiTunnelReady(healthBase,Math.max(1,Math.min(2000,timeoutMs-(Date.now()-started))));
+        return { healthBase, uiUrl: `${healthBase}/ui` };
       }
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
@@ -1866,7 +2025,8 @@ async function probeOpenAiTunnelReady(healthBase, timeoutMs = 5000) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref();
   try {
-    const response = await fetch(`${healthBase}/readyz`, { signal: controller.signal });
+    const response = await fetch(`${healthBase}/readyz`, { signal: controller.signal, redirect:'error' });
+    await response.body?.cancel();
     if (!response.ok) throw new Error(`/readyz returned HTTP ${response.status}`);
   } finally {
     clearTimeout(timer);
@@ -1912,7 +2072,10 @@ async function superviseOpenAiTunnel(initialTunnel, startTunnel, setTransportSta
       killProcess(current.child);
       await Promise.race([exited, sleep(5000)]);
     }
-    current.cleanupHealth();
+    if (current.child.exitCode === null && current.child.signalCode === null) {
+      throw new Error('Tunnel-client teardown could not be verified; refusing automatic recovery and retaining ownership evidence.');
+    }
+    if (!(await current.cleanupHealth())) throw new Error('Tunnel health scratch cleanup is unverified; refusing automatic recovery.');
     while (!shouldStop()) {
       await sleep(backoffMs);
       if (shouldStop()) return;
@@ -1998,9 +2161,15 @@ function killProcess(child) {
   }, 1500).unref();
 }
 
-function cleanupChildren() {
-  for (const child of spawnedChildren) killProcess(child);
+async function cleanupChildren() {
+  const children = [...spawnedChildren];
+  for (const child of children) killProcess(child);
+  const deadline = Date.now() + 6000;
+  const stillRunning = () => children.some(child => child.pid && child.exitCode === null && child.signalCode === null);
+  while (stillRunning() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+  if (stillRunning()) return false;
   releaseOpenAiTunnelLease();
+  return true;
 }
 
 function endpointWithToken(endpoint, token) {
@@ -2098,12 +2267,9 @@ function waitForProcessExit(child) {
   });
 }
 
-async function waitForPublicHealth(publicBase, token, tunnelChild, tunnelLabel = 'tunnel') {
-  const health = waitForHealth(`${publicBase}/healthz`, token, 60000);
-  const exit = waitForProcessExit(tunnelChild).then(({ code, signal }) => {
-    throw new Error(`${tunnelLabel} exited before ${publicBase}/healthz was reachable, code=${code} signal=${signal}`);
-  });
-  return Promise.race([health, exit]);
+async function waitForPublicHealth(publicBase, token, tunnelChild, tunnelLabel = 'tunnel', expected) {
+  try { return await waitForHealth(`${publicBase}/healthz`, token, 60000, expected, tunnelChild); }
+  catch (error) { throw new Error(tunnelLabel + ' readiness unverified: ' + error.message); }
 }
 
 function isSubpath(child, parent) {
@@ -2556,7 +2722,7 @@ async function confirmLocalExecution(args, root, commandInfo) {
     labelValue('Agent', commandInfo.agent),
     ...(commandInfo.model ? [labelValue('Model', commandInfo.model)] : []),
     labelValue('Command', executorCommandPreview(commandInfo)),
-    'This runs a local process in the workspace. CodexPro will collect status, logs, and git diff into .ai-bridge.'
+    'This runs a local process in the workspace. CodexPro Full will collect status, logs, and git diff into .ai-bridge.'
   ]);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -2594,7 +2760,7 @@ function loadHandoffExecution(args) {
   };
 }
 
-function printHandoffDryRun(request, title = 'CodexPro execute-handoff dry run') {
+function printHandoffDryRun(request, title = 'CodexPro Full execute-handoff dry run') {
   printBox(title, [
     labelValue('Workspace', request.root),
     labelValue('Plan', path.relative(request.root, request.planPath)),
@@ -2854,7 +3020,7 @@ async function runWatchHandoff(argv) {
     }
   }
 
-  printBox('CodexPro watch-handoff', [
+  printBox('CodexPro Full watch-handoff', [
     labelValue('Workspace', root),
     labelValue('Plan', path.relative(root, planPath)),
     labelValue('State', path.relative(root, statePath)),
@@ -2903,7 +3069,7 @@ async function runWatchHandoff(argv) {
     }
 
     if (args.dryRun) {
-      printHandoffDryRun(request, 'CodexPro watch-handoff dry run');
+      printHandoffDryRun(request, 'CodexPro Full watch-handoff dry run');
       lastDryRunHash = currentHash;
       if (args.once) return;
       await sleep(pollIntervalMs);
@@ -3352,7 +3518,7 @@ async function confirmLoopIteration(args, root, iteration, planPath) {
 }
 
 function printLoopDryRun(request, reviewCommand, testCommand, maxIters) {
-  printBox('CodexPro loop-handoff dry run', [
+  printBox('CodexPro Full loop-handoff dry run', [
     labelValue('Workspace', request.root),
     labelValue('Plan', path.relative(request.root, request.planPath)),
     labelValue('Agent', request.commandInfo.agent),
@@ -3405,7 +3571,7 @@ async function runLoopHandoff(argv) {
     return;
   }
 
-  printBox('CodexPro loop-handoff', [
+  printBox('CodexPro Full loop-handoff', [
     labelValue('Workspace', root),
     labelValue('Plan', path.relative(root, paths.planPath)),
     labelValue('Agent', request.commandInfo.agent),
@@ -3612,9 +3778,15 @@ function createConnectorDetails(endpoint, token, localBase = '') {
 }
 
 function printCreateAppFields(details) {
+  if (details.connectionType === 'local') {
+    console.log('Local MCP client settings (not a public ChatGPT endpoint):');
+    console.log(`  Server URL: ${details.serverUrl}`);
+    console.log('  Configure a tunnel for ChatGPT access.');
+    return;
+  }
   console.log('Create App fields:');
   console.log('');
-  console.log('  Name: CodexPro');
+  console.log('  Name: CodexPro Full');
   console.log('  Description: Local coding workspace bridge for ChatGPT.');
   if (details.connectionType === 'tunnel') {
     console.log('  Connection: Tunnel');
@@ -3652,7 +3824,7 @@ function printOpenAiTunnelBlock(tunnelId, token, options = {}) {
   const mode = options.mode ?? 'agent';
   const modeTitle = mode === 'agent' ? 'Agent' : mode === 'handoff' ? 'Handoff' : 'Pro planning';
   console.log('');
-  console.log(paint('bold', 'CodexPro ready'));
+  console.log(paint('bold', 'CodexPro Full ready'));
   if (options.root) console.log(`  Workspace  ${options.root}`);
   console.log(`  Mode       ${modeTitle}  tools=${options.toolMode ?? 'standard'}  write=${options.write ?? 'workspace'}  bash=${options.bash ?? 'safe'}`);
   console.log('  Connector  OpenAI Secure MCP Tunnel');
@@ -3677,14 +3849,15 @@ function printConnectorBlock(endpoint, token, options = {}) {
   const details = createConnectorDetails(endpoint, token, options.localBase ?? '');
   const { serverUrl } = details;
   const publicHttps = serverUrl.startsWith('https://');
+  details.connectionType = publicHttps ? 'server-url' : 'local';
   const shouldCopy = !options.headless && (options.copyUrl === true || (options.copyUrl !== false && publicHttps));
   const copied = shouldCopy ? copyToClipboard(serverUrl) : { ok: false, command: '' };
-  const opened = !options.headless && options.openChatgpt ? openUrl(details.chatgptSettingsUrl) : false;
+  const opened = publicHttps && !options.headless && options.openChatgpt ? openUrl(details.chatgptSettingsUrl) : false;
 
   const mode = options.mode ?? 'agent';
   const modeTitle = mode === 'agent' ? 'Agent' : mode === 'handoff' ? 'Handoff' : 'Pro planning';
   console.log('');
-  console.log(paint('bold', 'CodexPro ready'));
+  console.log(paint('bold', 'CodexPro Full ready'));
   if (options.root) console.log(`  Workspace  ${options.root}`);
   console.log(`  Mode       ${modeTitle}  tools=${options.toolMode ?? 'standard'}  write=${options.write ?? 'workspace'}  bash=${options.bash ?? 'safe'}`);
   console.log(`  Transcript bash=${options.bashTranscript ?? 'auto'}`);
@@ -3704,40 +3877,45 @@ function printConnectorBlock(endpoint, token, options = {}) {
     console.log(serverUrl);
   }
   if (options.openChatgpt && !options.headless) {
-    statusLine(opened ? 'ok' : 'warn', opened ? 'Opened ChatGPT connector settings' : 'Could not open ChatGPT automatically');
+    if (!publicHttps) statusLine('warn', 'Local HTTP is not a public ChatGPT endpoint; configure a tunnel first.');
+    else statusLine(opened ? 'ok' : 'warn', opened ? 'Opened ChatGPT connector settings' : 'Could not open ChatGPT automatically');
   }
   console.log('');
-  if (options.connectionTest) {
+  if (options.connectionTest && publicHttps) {
     console.log(paint('bold', 'Connection test'));
     console.log('  1. In ChatGPT, open Settings -> Plugins and create a development plugin.');
     console.log('  2. Paste the Server URL above and choose Authentication: No Authentication.');
-    console.log('  3. Watch this terminal for: [CodexPro] POST /mcp received');
+    console.log('  3. Watch this terminal for: [CodexPro Full] POST /mcp received');
     console.log('');
-    console.log('  No POST /mcp     ChatGPT or the tunnel did not reach CodexPro.');
+    console.log('  No POST /mcp     ChatGPT or the tunnel did not reach CodexPro Full.');
     console.log('  POST /mcp -> 401 The full Server URL, including codexpro_token, was not used.');
-    console.log('  POST /mcp -> 2xx The MCP connection reached CodexPro successfully.');
+    console.log('  POST /mcp -> 2xx The MCP connection reached CodexPro Full successfully.');
     console.log('');
   }
   if (options.headless) {
     console.log(`CODEXPRO_READY ${serverUrl}`);
-  } else {
-    console.log('Next: press Enter to open ChatGPT, paste the copied Server URL, choose Authentication: None.');
+  } else if (publicHttps) {
+    console.log('Next: press Enter to open ChatGPT, paste the Server URL, choose Authentication: None.');
     console.log('Keys: Enter open | c copy | o status | h help | q quit');
+  } else {
+    console.log('Next: use a local MCP client, or configure a tunnel for ChatGPT access.');
+    console.log('Keys: Enter/o status | c copy local URL | p local fields | h help | q quit');
   }
   return { ...details, copied, opened, mode, toolMode: options.toolMode ?? 'standard' };
 }
 
-function printControlHelp() {
+function printControlHelp(details) {
+  const localOnly = details.connectionType === 'local';
   console.log('');
   console.log('Controls');
-  console.log('  Enter  open ChatGPT connector settings in your browser');
-  console.log('  c      copy connector value (Tunnel ID or Server URL)');
+  console.log(localOnly ? '  Enter  open local setup/status page' : '  Enter  open ChatGPT connector settings in your browser');
+  console.log(localOnly ? '  c      copy local MCP URL' : '  c      copy connector value (Tunnel ID or Server URL)');
   console.log('  u      print connector value only');
   console.log('  o      open local setup/status page');
-  console.log('  p      print Create App fields');
+  console.log(localOnly ? '  p      print local MCP client settings' : '  p      print Create App fields');
   console.log('  m      print mode help');
   console.log('  h      show controls');
-  console.log('  q      stop CodexPro');
+  console.log('  q      stop CodexPro Full');
   console.log('');
 }
 
@@ -3876,7 +4054,7 @@ async function runDoctor(argv) {
   }
 
   console.log('');
-  printBox('CodexPro doctor', [
+  printBox('CodexPro Full doctor', [
     labelValue('Workspace', root),
     labelValue('Mode', `${mode}  tools=${toolMode}  write=${write}  bash=${bash}`),
     labelValue('Tunnel', tunnel),
@@ -3907,7 +4085,7 @@ async function runDoctor(argv) {
     const active = portOccupied ? runtimeStatusForRoot(root) : null;
     if (active?.state === 'running' && active.runtime_pid && active.local_port === Number(port)) {
       existingRuntimeOnPort = true;
-      record('warn', 'Local port', `${host}:${port} is occupied while this workspace has a recorded running CodexPro runtime (PID ${active.runtime_pid}). Do not launch a second instance; verify ownership with codexpro status.`);
+      record('warn', 'Local port', `${host}:${port} is occupied while this workspace has a recorded running CodexPro Full runtime (PID ${active.runtime_pid}). Do not launch a second instance; verify ownership with codexpro status.`);
     } else {
       record('fail', 'Local port', error instanceof Error ? error.message.split('\n')[0] : String(error));
     }
@@ -4133,7 +4311,7 @@ async function maybeConfigureFirstRun(root, args, profile) {
   if (reusableProfiles.length) {
     const shown = reusableProfiles.slice(0, 9);
     printBox('Saved setups', [
-      'No saved settings exist for this workspace, but CodexPro found saved setups from other workspaces.',
+      'No saved settings exist for this workspace, but CodexPro Full found saved setups from other workspaces.',
       ...shown.map((item, index) => profileOneLine(item, index + 1)),
       'Use a number to reuse one here, or type new to choose a fresh tunnel.'
     ]);
@@ -4159,7 +4337,7 @@ async function maybeConfigureFirstRun(root, args, profile) {
 
   printBox('First run setup', [
     'No saved tunnel preference exists for this workspace.',
-    'Choose once now. CodexPro will reuse this choice on future codexpro start runs until you change or delete it with codexpro settings.'
+    'Choose once now. CodexPro Full will reuse this choice on future codexpro start runs until you change or delete it with codexpro settings.'
   ]);
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -4189,7 +4367,7 @@ async function runSetupWizard(argv) {
   const defaults = parseArgs(argv);
   const defaultRoot = path.resolve(expandHome(defaults.root ?? process.env.CODEXPRO_ROOT ?? process.cwd()));
 
-  printBox('CodexPro setup', [
+  printBox('CodexPro Full setup', [
     'This wizard prepares a ChatGPT connector for the folder you choose.',
     'Press Enter to accept defaults. Stable tunnel choices are saved per workspace under ~/.codexpro.'
   ]);
@@ -4222,14 +4400,14 @@ async function runSetupWizard(argv) {
     const defaultPort = String(optionValue(defaults, profile, 'port', ['CODEXPRO_PORT'], '8787'));
     const defaultMode = normalizeSetupChoice(optionValue(defaults, profile, 'mode', ['CODEXPRO_MODE'], 'agent'), ['agent', 'handoff', 'pro'], 'agent');
 
-    const port = normalizePort(await ask(rl, 'Which local port should CodexPro use?', defaultPort));
+    const port = normalizePort(await ask(rl, 'Which local port should CodexPro Full use?', defaultPort));
     const modeAnswer = await ask(rl, 'Mode: agent, handoff, or pro?', defaultMode);
     const mode = normalizeSetupChoice(modeAnswer, ['agent', 'handoff', 'pro'], defaultMode);
 
     printBox('ChatGPT connection', [
       'OpenAI Secure MCP Tunnel is the recommended default and does not expose a public inbound MCP URL.',
       'openai = use OpenAI Secure MCP Tunnel with a Platform tunnel ID.',
-      'quick  = CodexPro creates a Cloudflare quick tunnel for demos and local work.',
+      'quick  = CodexPro Full creates a Cloudflare quick tunnel for demos and local work.',
       'stable = use your own domain with a Cloudflare named tunnel so the ChatGPT app URL does not change.',
       'ngrok  = use your ngrok free dev domain, for example https://name.ngrok-free.dev.',
       'tailscale = use Tailscale Funnel, for example https://device.tailnet.ts.net.',
@@ -4331,7 +4509,7 @@ async function runSetupWizard(argv) {
     }
 
     if (profileTunnel !== 'none') {
-      profileToken = await ask(rl, 'CodexPro auth token for this workspace', stableToken(profileToken));
+      profileToken = await ask(rl, 'CodexPro Full auth token for this workspace', stableToken(profileToken));
       if (profileToken) args.push('--token', profileToken);
     }
 
@@ -4371,7 +4549,7 @@ async function runSetupWizard(argv) {
       statusLine('ok', `Saved workspace profile: ${savedPath}`);
     }
 
-    const startAnswer = await ask(rl, 'Start CodexPro now?', 'yes');
+    const startAnswer = await ask(rl, 'Start CodexPro Full now?', 'yes');
     const shouldStart = !['n', 'no'].includes(startAnswer.trim().toLowerCase());
     console.log('');
     console.log(paint('bold', 'Command'));
@@ -4392,7 +4570,7 @@ function printProfile(root, profile) {
   const nextAccessProfile = profile.accessProfile ?? (bash === 'full' ? 'legacy-full' : ['safe', 'off'].includes(bash) ? 'safe' : 'invalid Bash setting');
   const accessRows = [labelValue('Next-launch access profile', nextAccessProfile), 'Set a persistent preference locally with settings set --access-profile safe|full|unrestricted; start flags override once.'];
   if (!profile.profilePath) {
-    printBox('CodexPro settings', [
+    printBox('CodexPro Full settings', [
       labelValue('Workspace', root),
       'No saved settings for this workspace.',
       ...accessRows,
@@ -4401,11 +4579,11 @@ function printProfile(root, profile) {
     return;
   }
   const safe = sanitizedProfile(profile);
-  printBox('CodexPro settings', [
+  printBox('CodexPro Full settings', [
     labelValue('Workspace', root),
     labelValue('Profile', profile.profilePath),
     ...accessRows,
-    ...(safe.accessProfile === 'unrestricted' ? [labelValue('Saved host scopes', [root,...(safe.hostScopeRoots ?? [])].join(', '))] : []),
+    ...(safe.accessProfile === 'unrestricted' ? [labelValue('Saved filesystem access', safe.unrestrictedHostAccess === true ? 'Accessible mounted filesystem roots' : 'Legacy scoped preference; review Unrestricted locally to enable native filesystem access.')] : []),
     labelValue('Tunnel', safe.tunnel ?? 'openai'),
     ...(safe.openaiTunnelId ? [labelValue('OpenAI tunnel ID', safe.openaiTunnelId)] : []),
     ...(safe.tunnelClient ? [labelValue('Tunnel client', safe.tunnelClient)] : []),
@@ -4448,13 +4626,13 @@ function printProfile(root, profile) {
 
 function printProfileList(profiles = listWorkspaceProfiles()) {
   if (!profiles.length) {
-    printBox('CodexPro saved setups', [
+    printBox('CodexPro Full saved setups', [
       'No saved workspace settings found.',
       'Run codexpro setup or codexpro settings set to create one.'
     ]);
     return;
   }
-  printBox('CodexPro saved setups', profiles.slice(0, 50).map((profile, index) => profileOneLine(profile, index + 1)));
+  printBox('CodexPro Full saved setups', profiles.slice(0, 50).map((profile, index) => profileOneLine(profile, index + 1)));
 }
 
 function printProfilesJson(profiles) {
@@ -4605,7 +4783,7 @@ async function runTrust(argv) {
   const trustDir = process.env.CODEXPRO_TRUST_DIR || undefined;
   if (action === 'status') {
     const status = await trustModule.projectTrustStatus(root, undefined, trustDir);
-    printBox('CodexPro project trust', [
+    printBox('CodexPro Full project trust', [
       labelValue('Workspace', root),
       labelValue('Hook file', status.hookPresent ? '.codexpro-hooks.json' : 'not present'),
       labelValue('Trusted', status.trusted ? 'yes' : 'no'),
@@ -4622,16 +4800,95 @@ async function runTrust(argv) {
   throw new Error(`Unknown trust action: ${action}`);
 }
 
+// Saved per-hook disable switches live in the workspace's saved profile under
+// hookOverrides. Validate exactly like src/profileStore.ts so corrupt or
+// hand-edited settings fail closed with the standard local-settings error.
+// Callers that already hold a loaded profile pass it as `saved` so validation
+// and the following compare-and-save observe one atomic snapshot.
+function readSavedHookOverrides(root, saved = loadWorkspaceProfile(root)) {
+  const overrides = saved.hookOverrides;
+  if (overrides === undefined) return {};
+  const entries = overrides !== null && typeof overrides === 'object' && !Array.isArray(overrides) ? Object.entries(overrides) : null;
+  if (!entries || entries.length > 64 || entries.some(([key, value]) => !/^h[0-9a-f]{16}$/.test(key) || typeof value !== 'boolean')) {
+    throw new Error('Invalid saved hook overrides. Review local settings.');
+  }
+  return overrides;
+}
+
+// set-hook parses its own flags: --off/--on are bare switches the shared
+// argument parser cannot represent.
+async function runProjectHookSetOverride(argv) {
+  let rootInput, hookId;
+  let off = false, on = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const raw = argv[i];
+    if (raw === '--off') { off = true; continue; }
+    if (raw === '--on') { on = true; continue; }
+    if (raw.startsWith('--')) {
+      const eq = raw.indexOf('=');
+      const key = eq > 0 ? raw.slice(2, eq) : raw.slice(2);
+      if (!['root', 'id'].includes(key)) throw new Error(`Unknown set-hook option: ${raw}`);
+      const value = eq > 0 ? raw.slice(eq + 1) : argv[i + 1];
+      if (eq < 0) i += 1;
+      if (key === 'root') rootInput = value; else hookId = value;
+      continue;
+    }
+    throw new Error(`Unexpected set-hook argument: ${raw}`);
+  }
+  if (off === on) throw new Error('set-hook requires exactly one of --off or --on.');
+  if (!hookId || !/^h[0-9a-f]{16}$/.test(hookId)) throw new Error('set-hook requires --id with a hook id of the form h<16 hexadecimal characters>.');
+  const root = realDir(rootInput ?? process.env.CODEXPRO_ROOT ?? process.cwd());
+  const store = await import(pathToFileURL(path.join(projectRoot, 'dist', 'hooks', 'store.js')).href);
+  const types = await import(pathToFileURL(path.join(projectRoot, 'dist', 'hooks', 'types.js')).href);
+  const loaded = await store.readHookConfig(root);
+  if (!loaded) throw new Error(`No ${store.PROJECT_HOOK_FILE} exists in ${root}; nothing to switch.`);
+  // One walk over the configured hooks yields the live-id set used to prune
+  // stale overrides below, and counts how many entries match the target id.
+  const liveIds = new Set();
+  let matches = 0;
+  for (const event of ['session_start', 'before_tool', 'after_tool', 'task_end']) {
+    for (const command of loaded.config.hooks[event] ?? []) {
+      const id = types.hookIdOf(event, command);
+      liveIds.add(id);
+      if (id === hookId) matches += 1;
+    }
+  }
+  if (!matches) throw new Error('No configured hook matches that id. List current ids with: codexpro hooks project list --root <workspace> --json');
+  // ONE atomic snapshot feeds both the saved overrides and the compare-and-save
+  // baseline below: a settings change made after this line makes the save
+  // refuse honestly (SettingsConflictError) instead of silently reverting it.
+  const saved = loadWorkspaceProfile(root);
+  const overrides = readSavedHookOverrides(root, saved);
+  const { profilePath: _drop, ...profile } = saved;
+  // Stale overrides are inert, so prune them at the write site: only ids still
+  // present in the configured hook set survive. Hook configs hold at most
+  // 4 x 16 entries, so pruning keeps the map within the 64-key saved-profile
+  // cap no matter how often the trusted file is rewritten with new ids.
+  const next = {};
+  for (const [id, value] of Object.entries(overrides)) {
+    if (liveIds.has(id)) next[id] = value;
+  }
+  if (on) delete next[hookId]; else next[hookId] = false;
+  // Exclusive-lock compare-and-save through the shared settings storage:
+  // refuses honestly when another writer changed the profile meanwhile.
+  saveWorkspaceProfile(root, { ...profile, hookOverrides: next }, saved);
+  statusLine('ok', `${on ? 'Enabled' : 'Disabled'} ${matches === 1 ? '1 configured hook' : `${matches} identical configured hooks`} for ${root}.`);
+}
+
 async function runProjectHooksCommand(argv) {
   const action = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'status';
+  const trustDir = process.env.CODEXPRO_TRUST_DIR || undefined;
+  if (action === 'set-hook') return runProjectHookSetOverride(argv.slice(1));
   const args = parseArgs(argv.slice(action === argv[0] ? 1 : 0));
   const root = realDir(args.root ?? process.env.CODEXPRO_ROOT ?? process.cwd());
-  const trustDir = process.env.CODEXPRO_TRUST_DIR || undefined;
   const store = await import(pathToFileURL(path.join(projectRoot, 'dist', 'hooks', 'store.js')).href);
+  const types = await import(pathToFileURL(path.join(projectRoot, 'dist', 'hooks', 'types.js')).href);
   const trust = await import(pathToFileURL(path.join(projectRoot, 'dist', 'projectTrust.js')).href);
   if (args.help) {
-    console.log('Usage: codexpro hooks project status|init|add|enable|disable --root <workspace>');
+    console.log('Usage: codexpro hooks project status|init|add|list|set-hook|enable|disable --root <workspace>');
     console.log('add: --event <event> --exec <executable> --args-json <JSON-array> [--timeout-ms <ms>]');
+    console.log('list: --json emits configPath, trusted, fingerprintSha256 and one entry per configured hook (id, event, command, args, disabled)');
+    console.log('set-hook: --id <hookId> --off|--on persists the per-hook disable switch into the saved workspace profile');
     console.log('enable: --sha256 <reviewed fingerprint> or interactive confirmation');
     return;
   }
@@ -4666,7 +4923,24 @@ async function runProjectHooksCommand(argv) {
   }
   const loaded = await store.readHookConfig(root);
   const status = await trust.projectTrustStatus(root, loaded?.bytes, trustDir);
-  if (action === 'status' || action === 'list') {
+  if (action === 'list') {
+    const overrides = readSavedHookOverrides(root);
+    const hooks = [];
+    for (const event of ['session_start', 'before_tool', 'after_tool', 'task_end']) {
+      for (const command of loaded?.config.hooks[event] ?? []) {
+        const id = types.hookIdOf(event, command);
+        hooks.push({ id, event, command: command.command, args: command.args, disabled: overrides[id] === false });
+      }
+    }
+    console.log(JSON.stringify({
+      configPath: loaded?.path ?? path.join(root, store.PROJECT_HOOK_FILE),
+      trusted: status.trusted,
+      fingerprintSha256: status.hookSha256 ?? loaded?.sha256 ?? null,
+      hooks
+    }, null, 2));
+    return;
+  }
+  if (action === 'status') {
     console.log(JSON.stringify({ ...status, config: loaded?.config ?? null }, null, 2));
     return;
   }
@@ -4687,12 +4961,45 @@ async function runProjectHooksCommand(argv) {
   statusLine('ok', 'Enabled exact reviewed project hook fingerprint.');
 }
 
+// Group surface for the built-in global hooks (persistent CodexPro-wide switches).
+async function runGlobalHookGroup(argv) {
+  const action = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'list';
+  const args = parseArgs(argv.slice(action === argv[0] ? 1 : 0));
+  const hooks = await import(pathToFileURL(path.join(projectRoot, 'dist', 'hooks', 'globalSettings.js')).href);
+  if (args.help || action === 'help') {
+    console.log('Usage: codexpro hooks global list [--json] | codexpro hooks global set --staged-commit-safety on|off');
+    return;
+  }
+  if (action === 'list') {
+    const settings = hooks.readGlobalHookSettings();
+    if (args.json) {
+      console.log(JSON.stringify({ hooks: [{ name: 'stagedCommitSafety', enabled: settings.stagedCommitSafety }] }, null, 2));
+    } else {
+      printBox('CodexPro Full global hooks', [
+        labelValue('Staged-commit safety', settings.stagedCommitSafety ? 'enabled' : 'disabled'),
+        labelValue('Scope', 'all CodexPro Full workspaces for this user'),
+        labelValue('Other global hooks', 'none')
+      ]);
+    }
+    return;
+  }
+  if (action === 'set') {
+    const requested = args.stagedCommitSafety;
+    if (requested !== 'on' && requested !== 'off') throw new Error('hooks global set requires --staged-commit-safety on|off.');
+    hooks.saveGlobalHookSettings({ stagedCommitSafety: requested === 'on' });
+    statusLine('ok', `Staged-commit safety ${requested === 'on' ? 'enabled' : 'disabled'} for all CodexPro Full workspaces of this user.`);
+    return;
+  }
+  throw new Error(`Unknown global hook action: ${action}`);
+}
+
 async function runGlobalHooksCommand(argv) {
   if (argv[0] === 'project') return runProjectHooksCommand(argv.slice(1));
+  if (argv[0] === 'global') return runGlobalHookGroup(argv.slice(1));
   const feature = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'status';
   const action = feature === 'staged-commit' ? (argv[1] ?? 'status') : feature;
   if (argv.includes('--help') || argv.includes('-h') || feature === 'help') {
-    console.log('Usage: codexpro hooks status | codexpro hooks staged-commit status|enable|disable | codexpro hooks project status|init|add|enable|disable');
+    console.log('Usage: codexpro hooks status | codexpro hooks global list|set | codexpro hooks staged-commit status|enable|disable | codexpro hooks project status|init|add|list|set-hook|enable|disable');
     return;
   }
   if (feature !== 'status' && feature !== 'staged-commit') throw new Error(`Unknown global hook: ${feature}`);
@@ -4701,9 +5008,9 @@ async function runGlobalHooksCommand(argv) {
   if (action === 'enable') hooks.saveGlobalHookSettings({ stagedCommitSafety: true });
   if (action === 'disable') hooks.saveGlobalHookSettings({ stagedCommitSafety: false });
   const settings = hooks.readGlobalHookSettings();
-  printBox('CodexPro global hooks', [
+  printBox('CodexPro Full global hooks', [
     labelValue('Staged-commit safety', settings.stagedCommitSafety ? 'enabled' : 'disabled'),
-    labelValue('Scope', 'all CodexPro workspaces for this user'),
+    labelValue('Scope', 'all CodexPro Full workspaces for this user'),
     labelValue('Other global hooks', 'none')
   ]);
 }
@@ -4729,18 +5036,16 @@ async function runSettings(argv) {
       if (selection === 'cancel') return;
       const selected = validateChoice('access-profile', selection, ['safe','full','unrestricted']);
       next.push('--access-profile', selected);
-      if (selected !== 'safe') {
-        const scopeMode = (await ask(rl, 'Additional directory scopes: keep or replace?', 'keep')).toLowerCase();
+      if (selected === 'full') {
+        const scopeMode = (await ask(rl, 'Additional projects: keep or replace?', 'keep')).toLowerCase();
         if (!['keep','replace'].includes(scopeMode)) throw new Error('Choose keep or replace.');
         if (scopeMode === 'replace') next.push('--clear-projects');
-        console.log(selected === 'full'
-          ? 'Enter exact project directories. A blank answer finishes the list.'
-          : 'Enter explicitly authorized host directories. A blank answer finishes the list; no other directories are added automatically.');
+        console.log('Enter exact project directories. A blank answer finishes the list.');
         for (let i = 0; i < 32; i++) {
           const input = await ask(rl, 'Additional absolute directory (blank to finish)');
           if (!input) break;
           const expanded = expandHome(input);
-          if (!path.isAbsolute(expanded)) throw new Error('Use an absolute directory path.');
+          if (!isFullyQualifiedNativePath(expanded)) throw new Error('Use an absolute directory path.');
           next.push('--allow-root', realDir(expanded));
           if (i === 31) throw new Error('Too many directory entries. Review and use fewer scopes.');
         }
@@ -4807,22 +5112,22 @@ async function runSettings(argv) {
     const selectedPreference = args.accessProfile ?? (scopeChange && ['full','unrestricted'].includes(persisted.accessProfile) ? persisted.accessProfile : undefined);
     if (selectedPreference !== undefined) {
       const selected = validateChoice('access-profile', selectedPreference, ['safe','full','unrestricted']);
-      const previousScopes = selected === 'unrestricted' && persisted.accessProfile === 'unrestricted' && !args.clearProjects ? (persisted.hostScopeRoots ?? []) : [];
-      const hostScopeRoots = selected === 'unrestricted' ? [...new Set([...previousScopes.map(scope=>{if(realDir(scope)!==scope)throw new Error('Saved host scope identity changed; review local settings.');return scope;}), ...args.allowRoots.map(realDir), ...(args.allowHome ? [realDir(os.homedir())] : [])])].filter(dir=>dir!==root) : [];
-      const reviewedRoots = selected === 'full' ? configuredProjectRoots(root,args,persisted) : hostScopeRoots;
+      if (selected === 'unrestricted' && (scopeChange || args.clearProjects)) throw new Error('Unrestricted uses native filesystem access without a directory list. Review the profile alone; manage saved project roots in the local editor.');
+      const reviewedRoots = selected === 'full' ? configuredProjectRoots(root,args,persisted) : [];
       if (selected !== 'safe') {
         if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Expanded profile persistence requires a local interactive terminal.');
-        printBox('Save local access preference', [labelValue('Workspace',root),labelValue('Access profile',selected),...(reviewedRoots.length?[labelValue(selected === 'full' ? 'Projects' : 'Host scopes',reviewedRoots.join(', '))]:[]),'This selection persists for future manual launches. Existing operation safeguards remain active.']);
+        printBox('Save local access preference', [labelValue('Workspace',root),labelValue('Access profile',selected),...(reviewedRoots.length?[labelValue('Projects',reviewedRoots.join(', '))]:[]),...(selected === 'unrestricted' ? ['Native access to all accessible mounted filesystem roots. Protected paths, workspace policies and independent operation gates remain active.'] : []),'This selection persists for future manual launches. Existing operation safeguards remain active.']);
         const rl = createInterface({input:process.stdin,output:process.stdout});
         try { if ((await ask(rl,'Save this exact preference? (yes/no)','no')).trim().toLowerCase() !== 'yes') return; } finally { rl.close(); }
       }
-      accessPreference = { accessProfile: selected, hostScopeRoots };
+      accessPreference = { accessProfile: selected, unrestrictedHostAccess: selected === 'unrestricted', hostScopeRoots: [] };
       if (selected === 'safe') {
         if (args.bash === 'full') throw new Error('Safe access profile cannot use Full Bash.');
         if (args.bash === undefined) args.bash = profile.bash === 'off' ? 'off' : 'safe';
       }
-    } else if (persisted.accessProfile === 'unrestricted' && args.clearProjects) {
-      accessPreference = { accessProfile: 'unrestricted', hostScopeRoots: [] };
+    } else if (persisted.accessProfile === 'unrestricted' && args.clearProjects && persisted.unrestrictedHostAccess !== true) {
+      // Legacy clear remains narrow; it cannot manufacture native consent.
+      accessPreference = { accessProfile: 'unrestricted', unrestrictedHostAccess: false, hostScopeRoots: [] };
     }
     await saveSettingsFromArgs(root, args, profile, accessPreference, persisted);
     return;
@@ -4926,11 +5231,10 @@ function runControlPanel(details, cleanup = cleanupChildren, root) {
     process.stdin.setEncoding('utf8');
     process.stdin.resume();
     return new Promise(() => {
-      process.stdin.on('data', (input) => {
+      process.stdin.on('data', async (input) => {
         const normalized = String(input).trim().toLowerCase();
         if (normalized === 'q') {
-          cleanup();
-          process.exit(0);
+          process.exit(await cleanup() === false ? 1 : 0);
         }
       });
     });
@@ -4943,31 +5247,31 @@ function runControlPanel(details, cleanup = cleanupChildren, root) {
   process.stdin.resume();
 
   return new Promise(() => {
-    process.stdin.on('data', (key) => {
+    process.stdin.on('data', async (key) => {
       if (key === '\u0003') {
-        console.log('\nStopping CodexPro...');
-        cleanup();
+        console.log('\nStopping CodexPro Full...');
+        await cleanup();
         process.exit(130);
       }
       const normalized = key.toLowerCase();
-      if (key === '\r' || key === '\n') {
+      if ((key === '\r' || key === '\n') && details.connectionType !== 'local') {
         const opened = openUrl(details.chatgptSettingsUrl);
         console.log(opened
           ? details.connectionType === 'tunnel'
             ? '\nOpened ChatGPT connector settings. Choose Connection: Tunnel and use the displayed Tunnel ID.'
-            : '\nOpened ChatGPT connector settings. The Server URL is already copied; paste it into Server URL.'
+            : '\nOpened ChatGPT connector settings. Use the displayed Server URL or press c to copy it.'
           : '\nCould not open ChatGPT automatically.');
         writeControlPrompt();
       } else if (normalized === 'c') {
         const value = details.connectionType === 'tunnel' ? details.tunnelId : details.serverUrl;
         const copied = copyToClipboard(value);
-        const label = details.connectionType === 'tunnel' ? 'Tunnel ID' : 'Server URL';
+        const label = details.connectionType === 'tunnel' ? 'Tunnel ID' : details.connectionType === 'local' ? 'Local MCP URL' : 'Server URL';
         console.log(copied.ok ? `\n${label} copied with ${copied.command}.` : '\nCould not copy automatically.');
         writeControlPrompt();
       } else if (normalized === 'u') {
         console.log(`\n${details.connectionType === 'tunnel' ? details.tunnelId : details.serverUrl}`);
         writeControlPrompt();
-      } else if (normalized === 'o') {
+      } else if (normalized === 'o' || (details.connectionType === 'local' && (key === '\r' || key === '\n'))) {
         if (!details.localStatusUrl) {
           console.log('\nNo local status page URL is available for this run.');
         } else {
@@ -4983,7 +5287,7 @@ function runControlPanel(details, cleanup = cleanupChildren, root) {
               const statusUrl = new URL(details.localStatusUrl);
               statusUrl.hash = 'local-settings=' + localUrl.port + '.' + localUrl.hash.slice(1);
               const opened = openUrl(statusUrl.href);
-              console.log(opened ? '\nOpened local CodexPro setup/status page. Manage projects in Settings.' : '\nCould not open the browser. Press o to try again.');
+              console.log(opened ? '\nOpened local CodexPro Full setup/status page. Manage projects in Settings.' : '\nCould not open the browser. Press o to try again.');
             } catch (error) {
               console.log('\nLocal settings unavailable: ' + error.message);
               openUrl(details.localStatusUrl);
@@ -5003,21 +5307,20 @@ function runControlPanel(details, cleanup = cleanupChildren, root) {
         console.log('');
         writeControlPrompt();
       } else if (normalized === 'h' || normalized === '?') {
-        printControlHelp();
+        printControlHelp(details);
         writeControlPrompt();
       } else if (normalized === 'q') {
-        console.log('\nStopping CodexPro...');
-        cleanup();
-        process.exit(0);
+        console.log('\nStopping CodexPro Full...');
+        process.exit(await cleanup() === false ? 1 : 0);
       }
     });
   });
 }
 
-function waitForUnexpectedRuntimeExit(server, cleanup = cleanupChildren, label = 'CodexPro HTTP runtime') {
+function waitForUnexpectedRuntimeExit(server, cleanup = cleanupChildren, label = 'CodexPro Full HTTP runtime') {
   return new Promise((_, reject) => {
-    const fail = (code, signal, error) => {
-      cleanup();
+    const fail = async (code, signal, error) => {
+      await cleanup();
       const detail = error
         ? error instanceof Error ? error.message : String(error)
         : `code=${code ?? 'null'} signal=${signal ?? 'null'}`;
@@ -5228,10 +5531,10 @@ async function main() {
   // A saved global opt-out always wins. Connection tests never initiate updates.
   const update = await runAutoUpdate({ packageRoot: projectRoot, userHome: codexProHome(),
     enabled: !connectionTest && args.autoUpdate !== 'off' && autoUpdateEnabled(codexProHome()) });
-  if (update.state === 'locked') throw new Error('A CodexPro update lock is present. Do not start another runtime until the update has settled.');
+  if (update.state === 'locked') throw new Error('A CodexPro Full update lock is present. Do not start another runtime until the update has settled.');
   if (update.state === 'failed') throw new Error(update.reason + ' Inspect the installed package before starting.');
   if (update.state === 'updated') {
-    statusLine('ok', `CodexPro updated to ${update.version}. Run codexpro start again to use the new release.`);
+    statusLine('ok', `CodexPro Full updated to ${update.version}. Run codexpro start again to use the new release.`);
     return;
   }
   if (update.state === 'unavailable') statusLine('warn', 'Auto-update unavailable; continuing with the current installation.');
@@ -5279,9 +5582,14 @@ async function main() {
     throw new Error('--mode must be agent, handoff, or pro');
   }
 
+  // Keep legacy saved scope narrow until an explicit new local review.
+  const nativeUnrestricted = accessProfile === 'unrestricted' && !args.allowRoots.length && !args.allowHome &&
+    (explicitAccessProfile === 'unrestricted' || profile.unrestrictedHostAccess === true);
   const allowRoots = accessProfile === 'unrestricted'
-    ? [...new Set([root, ...(explicitAccessProfile === undefined && !args.clearProjects ? (profile.hostScopeRoots ?? []).map(scope=>{if(realDir(scope)!==scope)throw new Error('Saved host scope identity changed; review local settings.');return scope;}) : []), ...args.allowRoots.map(realDir), ...(args.allowHome ? [realDir(os.homedir())] : [])])]
-    : [root, ...configuredProjectRoots(root, args, profile)];
+    ? nativeUnrestricted
+      ? (await import(pathToFileURL(path.join(projectRoot, 'dist', 'config.js')).href)).nativeFilesystemRoots(root)
+      : [...new Set([root, ...(explicitAccessProfile === undefined && profile.unrestrictedHostAccess !== true && !args.clearProjects ? (profile.hostScopeRoots ?? []).map(scope=>{if(realDir(scope)!==scope)throw new Error('Legacy saved directory identity changed; review local settings.');return scope;}) : []), ...args.allowRoots.map(realDir), ...(args.allowHome ? [realDir(os.homedir())] : [])])]
+    : [...new Set([root, ...configuredProjectRoots(root, args, profile), ...(args.allowHome ? [realDir(os.homedir())] : [])])];
   const host = optionValue(args, profile, 'host', ['CODEXPRO_HOST'], '127.0.0.1');
   if (args.noAuth && (tunnel !== 'none' || !isLoopbackHost(host))) {
     throw new Error('--no-auth is only allowed with --tunnel none on a loopback host.');
@@ -5330,6 +5638,8 @@ async function main() {
     ...process.env,
     CODEXPRO_ROOT: root,
     CODEXPRO_ALLOWED_ROOTS: '',
+    CODEBASE_BRIDGE_ALLOWED_ROOTS: '',
+    CODEXPRO_ALLOW_HOME: '0',
     CODEXPRO_ALLOWED_ROOTS_JSON: JSON.stringify(allowRoots),
     CODEXPRO_HOST: host,
     CODEXPRO_PORT: port,
@@ -5367,7 +5677,6 @@ async function main() {
   if (lspExecutable) serverEnv.CODEXPRO_LSP_EXECUTABLE = lspExecutable;
   else delete serverEnv.CODEXPRO_LSP_EXECUTABLE;
   if (args.logRequests || process.env.CODEXPRO_LOG_REQUESTS === '1') serverEnv.CODEXPRO_LOG_REQUESTS = '1';
-  if (args.allowHome) serverEnv.CODEXPRO_ALLOW_HOME = '1';
   if (token) serverEnv.CODEXPRO_HTTP_TOKEN = token;
   else delete serverEnv.CODEXPRO_HTTP_TOKEN;
 
@@ -5381,13 +5690,38 @@ async function main() {
   }
 
   await assertPortAvailable(host, port);
-  if (tunnel === 'openai') acquireOpenAiTunnelLease(openaiTunnelId, root, port);
+  const localBase = `http://${host}:${port}`;
+  const runtimeGenerationId = reserveRuntimeConnection(root, localBase, tunnel);
+  serverEnv.CODEXPRO_RUNTIME_GENERATION_ID = runtimeGenerationId;
+  let cleanupTunnelCredentials = () => {};
+  let cleanupAfterChildren = async () => true;
+  let cleaning;
+  let runtimeStopping = false;
+  const cleanup = () => cleaning ??= (async () => {
+    runtimeStopping = true;
+    cleanupTunnelCredentials();
+    const stopped = await cleanupChildren();
+    if (!stopped) {
+      statusLine('warn', 'Could not verify child teardown; retained runtime ownership record.');
+      return false;
+    }
+    if (!(await cleanupAfterChildren())) {
+      try { updateOwnedRuntime(root,runtimeGenerationId,current=>({...current,phase:'cleanup_unverified',transportState:'unknown'})); } catch {}
+      statusLine('warn', 'Health scratch cleanup is unverified; retained runtime ownership evidence.');
+      return false;
+    }
+    return clearRuntimeConnection(root, runtimeGenerationId);
+  })();
+  activeRuntimeCleanup = cleanup;
+  process.on('SIGINT', async () => { await cleanup(); process.exit(130); });
+  process.on('SIGTERM', async () => { await cleanup(); process.exit(143); });
+  if (tunnel === 'openai') acquireOpenAiTunnelLease(openaiTunnelId, root, port, runtimeGenerationId);
 
-  printBox('CodexPro start', [
+  printBox('CodexPro Full start', [
     labelValue('Workspace', root),
-    ...(allowRoots.length > 1 ? [labelValue(accessProfile === 'unrestricted' ? 'Authorized host scopes' : 'Projects', allowRoots.slice(1).join(', '))] : []),
+    ...(accessProfile !== 'unrestricted' && allowRoots.length > 1 ? [labelValue('Projects', allowRoots.slice(1).join(', '))] : []),
     labelValue('Access profile', accessProfile ?? (bash === 'full' ? 'legacy-full' : 'safe')),
-    ...(accessProfile === 'unrestricted' ? ['Host scopes are explicitly selected or locally saved; protected state, workspace policies and independent operation gates remain enforced. Shell execution is not an OS sandbox.'] : []),
+    ...(accessProfile === 'unrestricted' ? [nativeUnrestricted ? 'Native filesystem access to accessible mounted roots.' : 'Legacy scoped access; review Unrestricted locally for native filesystem access.', 'Protected state, workspace numeric ceilings and independent operation gates remain enforced; a repository\'s tool rules, mode restrictions and blocked globs do not bind this profile. Shell execution is not an OS sandbox.'] : []),
     labelValue('Mode', `${mode}  tools=${toolMode}  write=${write}  bash=${bash}`),
     labelValue('Bash transcript', bashTranscript),
     labelValue('Bash runtime', `${bashRuntime}${bashExecutable ? ` (${bashExecutable})` : ''}`),
@@ -5412,25 +5746,22 @@ async function main() {
 
   const verboseLogs = Boolean(args.logRequests || process.env.CODEXPRO_LOG_REQUESTS === '1');
   statusLine('wait', 'Starting local MCP server');
-  const server = spawnLogged('codexpro', process.execPath, [httpPath, ...(accessProfile ? ['--access-profile', accessProfile] : []), ...(accessProfile === 'unrestricted' ? ['--root',root,...allowRoots.filter(dir=>dir!==root).flatMap(dir=>['--allow-root',dir])] : [])], { cwd: projectRoot, env: serverEnv, verbose: verboseLogs });
+  const server = spawnLogged('codexpro', process.execPath, [httpPath, ...(accessProfile ? ['--access-profile', accessProfile] : []), ...(accessProfile === 'unrestricted' ? ['--root',root,...allowRoots.flatMap(dir=>['--allow-root',dir])] : [])], { cwd: projectRoot, env: serverEnv, verbose: verboseLogs, ipc: true });
   let cloudflared;
-  let cleanupTunnelCredentials = () => {};
-  const cleanup = () => {
-    cleanupTunnelCredentials();
-    cleanupChildren();
-    clearRuntimeConnection(root);
-  };
-  process.on('SIGINT', () => { cleanup(); process.exit(130); });
-  process.on('SIGTERM', () => { cleanup(); process.exit(143); });
-
-  const localBase = `http://${host}:${port}`;
-  const runningAccess = await waitForHealth(`${localBase}/healthz`, token);
+  const serverStartKey = server.pid ? processStartIdentity(server.pid) : null;
+  if (!server.pid || !serverStartKey) throw new Error('Cannot establish MCP server process identity.');
+  if (!updateOwnedRuntime(root, runtimeGenerationId, current => ({
+    ...current, runtimePid:server.pid, runtimePidStartKey:serverStartKey, updatedAt:new Date().toISOString()
+  }))) throw new Error('Runtime ownership changed during server startup.');
+  const expectedHealth = {generation:runtimeGenerationId,pid:server.pid,root,build:buildIdentity()};
+  const runningAccess = await waitForHealth(`${localBase}/healthz`, token, 15000, expectedHealth, server);
   statusLine('ok', `Local MCP ready at ${localBase}/mcp`);
   const runtimeOptions = {
     localBase,
     tunnel,
-    runtimeGenerationId: randomBytes(16).toString('hex'),
+    runtimeGenerationId,
     transportState: 'ready',
+    runningBuild: runningAccess.build,
     mode,
     accessProfile: accessProfile ?? (bash === 'full' ? 'legacy-full' : 'safe'),
     toolMode,
@@ -5481,16 +5812,43 @@ async function main() {
 
   if (tunnel === 'openai') {
     let openAiSupervisorStopping = false;
-    let activeTunnelCleanup = () => {};
-    const startOpenAiTunnel = async () => {
-      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codexpro-openai-tunnel-'));
+    const { createScratch, removeScratch } = await import('../dist/scratchSafety.js');
+    const healthCleanups = new Set();
+    let pendingTunnelStart;
+    cleanupTunnelCredentials = () => { openAiSupervisorStopping = true; };
+    cleanupAfterChildren = async () => {
+      if (pendingTunnelStart) await pendingTunnelStart.catch(() => undefined);
+      const results = await Promise.all([...healthCleanups].map(clean => clean()));
+      return results.every(Boolean);
+    };
+    const startTunnel = async () => {
+      if (runtimeStopping) throw new Error('Runtime is stopping.');
+      if (healthCleanups.size && !(await Promise.all([...healthCleanups].map(clean => clean()))).every(Boolean))
+        throw new Error('Previous tunnel health scratch or process cleanup is unverified.');
+      const previous = activeOpenAiTunnelLease;
+      if (!previous || (previous.tunnelPid !== null && recordedProcessState(previous.tunnelPid, previous.tunnelPidStartKey) !== 'gone')) {
+        throw new Error('Previous OpenAI tunnel-client teardown is unverified; refusing a second client.');
+      }
+      const receipt = await createScratch();
+      const tmpRoot = receipt.root;
       const healthUrlFile = path.join(tmpRoot, 'health.url');
-      let cleaned = false;
+      let tunnelChild, cleanupPromise;
       const cleanupHealth = () => {
-        if (cleaned) return;
-        cleaned = true;
-        removeOwnedOpenAiHealthRoot(tmpRoot);
+        if (tunnelChild?.pid && tunnelChild.exitCode === null && tunnelChild.signalCode === null) return Promise.resolve(false);
+        return cleanupPromise ??= removeScratch(receipt, ['health.url']).then(() => {
+          healthCleanups.delete(cleanupHealth);
+          return true;
+        }, error => {
+          statusLine('warn', 'Retained unverified tunnel health scratch: ' + error.message);
+          return false;
+        });
       };
+      healthCleanups.add(cleanupHealth);
+      if (runtimeStopping) { await cleanupHealth(); throw new Error('Runtime is stopping.'); }
+      if (!updateRuntimeOpenAiHealthRoot(root, runtimeGenerationId, tmpRoot)) {
+        await cleanupHealth();
+        throw new Error('Runtime ownership changed before tunnel startup.');
+      }
       const tunnelArgs = [
         'run',
         '--control-plane.tunnel-id', openaiTunnelId,
@@ -5505,17 +5863,29 @@ async function main() {
       const tunnelEnv = { ...process.env, CODEXPRO_TUNNEL_MCP_AUTH_HEADER: `Bearer ${token}` };
       delete tunnelEnv.CODEXPRO_HTTP_TOKEN;
       delete tunnelEnv.CODEBASE_BRIDGE_HTTP_TOKEN;
-      const tunnelChild = spawnLogged('tunnel-client', tunnelClientPath, tunnelArgs, { cwd: root, env: tunnelEnv, verbose: verboseLogs });
-      tunnelChild.once('exit', cleanupHealth);
-      tunnelChild.once('error', cleanupHealth);
       try {
+        tunnelChild = spawnLogged('tunnel-client', tunnelClientPath, tunnelArgs, { cwd: root, env: tunnelEnv, verbose: verboseLogs });
+        tunnelChild.once('exit', () => { void cleanupHealth(); });
+        tunnelChild.once('error', () => { void cleanupHealth(); });
+        recordOpenAiTunnelChild(tunnelChild);
         const ready = await waitForOpenAiTunnelReady(healthUrlFile, tunnelChild);
         return { child: tunnelChild, healthBase: ready.healthBase, uiUrl: ready.uiUrl, healthRoot: tmpRoot, cleanupHealth };
       } catch (error) {
-        if (tunnelChild.exitCode === null && tunnelChild.signalCode === null) killProcess(tunnelChild);
-        cleanupHealth();
+        if (tunnelChild && tunnelChild.exitCode === null && tunnelChild.signalCode === null) {
+          const exited = waitForProcessExit(tunnelChild);
+          killProcess(tunnelChild);
+          await Promise.race([exited, sleep(5000)]);
+        }
+        await cleanupHealth();
         throw error;
       }
+    };
+    const startOpenAiTunnel = () => {
+      const pending = startTunnel();
+      pendingTunnelStart = pending;
+      const settled = () => { if (pendingTunnelStart === pending) pendingTunnelStart = undefined; };
+      void pending.then(settled, settled);
+      return pending;
     };
 
     statusLine('wait', `Starting OpenAI Secure MCP Tunnel ${openaiTunnelId}`);
@@ -5536,12 +5906,7 @@ async function main() {
       throw new Error(`${error instanceof Error ? error.message : String(error)}${hint}`);
     }
     cloudflared = tunnelReady.child;
-    activeTunnelCleanup = tunnelReady.cleanupHealth;
     runtimeOptions.openAiHealthRoot = tunnelReady.healthRoot;
-    cleanupTunnelCredentials = () => {
-      openAiSupervisorStopping = true;
-      activeTunnelCleanup();
-    };
     statusLine('ok', `OpenAI tunnel-client ready at ${tunnelReady.healthBase}/readyz`);
     const details = printOpenAiTunnelBlock(openaiTunnelId, token, {
       localBase,
@@ -5565,8 +5930,7 @@ async function main() {
       async () => {
         const recovered = await startOpenAiTunnel();
         cloudflared = recovered.child;
-        activeTunnelCleanup = recovered.cleanupHealth;
-        updateRuntimeOpenAiHealthRoot(root, runtimeOptions.runtimeGenerationId, recovered.healthRoot);
+        if (!updateRuntimeOpenAiHealthRoot(root, runtimeOptions.runtimeGenerationId, recovered.healthRoot)) throw new Error('Runtime ownership changed during tunnel recovery.');
         return recovered;
       },
       (state) => updateRuntimeTransportState(root, runtimeOptions.runtimeGenerationId, state),
@@ -5588,7 +5952,7 @@ async function main() {
     statusLine('wait', `Opening ngrok endpoint for ${publicBase}`);
     cloudflared = spawnLogged('ngrok', ngrokPath, ngrokArgs, { cwd: root, env: process.env, verbose: verboseLogs });
     try {
-      await waitForPublicHealth(publicBase, token, cloudflared, 'ngrok');
+      await waitForPublicHealth(publicBase, token, cloudflared, 'ngrok', expectedHealth);
     } catch (error) {
       const tail = typeof cloudflared.codexproLogTail === 'function' ? cloudflared.codexproLogTail() : '';
       const hint = [
@@ -5634,7 +5998,7 @@ async function main() {
     statusLine('wait', `Opening Tailscale Funnel for ${publicBase}`);
     cloudflared = spawnLogged('tailscale', tailscalePath, tailscaleArgs, { cwd: root, env: process.env, verbose: verboseLogs });
     try {
-      await waitForPublicHealth(publicBase, token, cloudflared, 'Tailscale Funnel');
+      await waitForPublicHealth(publicBase, token, cloudflared, 'Tailscale Funnel', expectedHealth);
     } catch (error) {
       const tail = typeof cloudflared.codexproLogTail === 'function' ? cloudflared.codexproLogTail() : '';
       const hint = [
@@ -5645,7 +6009,7 @@ async function main() {
         '  enable MagicDNS, HTTPS certificates, and Funnel for this tailnet',
         '  codexpro tailscale --hostname your-device.your-tailnet.ts.net --token keep-this-stable-token',
         '',
-        'Funnel exposes this connector publicly. Keep the CodexPro token enabled.'
+        'Funnel exposes this connector publicly. Keep the CodexPro Full token enabled.'
       ].join('\n');
       throw new Error(`${error instanceof Error ? error.message : String(error)}${tail ? `\n\nRecent tailscale output:\n${tail}` : ''}${hint}`);
     }
@@ -5770,7 +6134,7 @@ async function main() {
     : process.env;
   cloudflared = spawnLogged('cloudflared', cloudflaredPath, cloudflaredArgs, { cwd: root, env: cloudflaredEnv, verbose: verboseLogs });
   try {
-    await waitForPublicHealth(publicBase, token, cloudflared);
+    await waitForPublicHealth(publicBase, token, cloudflared, 'cloudflared', expectedHealth);
   } catch (error) {
     const tail = typeof cloudflared.codexproLogTail === 'function' ? cloudflared.codexproLogTail() : '';
     const hint = [
@@ -5809,8 +6173,9 @@ async function main() {
   await holdRuntime(server, details, cleanup, headless, root, runningAccess);
 }
 
-main().catch((error) => {
-  cleanupChildren();
+main().catch(async (error) => {
+  try { await (activeRuntimeCleanup ? activeRuntimeCleanup() : cleanupChildren()); }
+  catch { console.error('Runtime cleanup could not be verified; retained ownership evidence.'); }
   const message = error instanceof Error ? error.message : String(error);
   console.error(`Error: ${message}`);
   if (process.env.CODEXPRO_DEBUG === '1' && error instanceof Error && error.stack) {

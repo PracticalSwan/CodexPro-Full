@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const importBuilt = (relativePath) => import(pathToFileURL(path.join(projectRoot, 'dist', relativePath)).href);
-const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-analysis-'));
-const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-analysis-outside-'));
+const tmp = await fixtureDir('codexpro-analysis-');
+const outside = await fixtureDir('codexpro-analysis-outside-');
 
 async function write(relativePath, content) {
   const target = path.join(tmp, relativePath);
@@ -69,7 +69,12 @@ try {
   assert.equal(result.coverage.inventoryFiles, result.files.length);
   assert.match(result.fingerprint, /^[a-f0-9]{64}$/);
   assert(result.files.some((file) => file.path === 'unknown/service.zig' && file.language === 'unknown'));
-  if (symlinkCreated) assert(!result.files.some((file) => file.path.startsWith('outside-link/')));
+  if (symlinkCreated) {
+    assert(!result.files.some((file) => file.path.startsWith('outside-link/')));
+    // The run-owned fixture cleanup fails closed on top-level links: remove the
+    // intentional scan-subject link once the assertion holds.
+    await fs.rm(path.join(tmp, 'outside-link'), { force: true }).catch(() => {});
+  }
   await fs.rm(path.join(tmp, 'src', 'race.ts'));
   const changedDuringScan = await extractWorkspaceFiles(config, guard, workspace, result.files);
   assert.equal(changedDuringScan.truncated, true);

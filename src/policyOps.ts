@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { BashMode, CodexProConfig, CodexSessionsMode, ToolMode, WriteMode } from "./config.js";
-import { CodexProError } from "./guard.js";
+import type { AccessProfile, BashMode, CodexProConfig, CodexSessionsMode, ToolMode, WriteMode } from "./config.js";
+import { CodexProError, sameRegularFileSnapshot } from "./guard.js";
 import { redactSensitiveText } from "./redact.js";
 import type { PolicyRule } from "./policyRules.js";
 
@@ -86,6 +86,12 @@ const WorkspacePolicySchema = z.discriminatedUnion("version", [WorkspacePolicyV1
 export type WorkspacePolicy = z.infer<typeof WorkspacePolicySchema>;
 export interface WorkspacePolicyState { policy: WorkspacePolicy; sha256: string; }
 export interface EffectiveWorkspacePolicy { policy: WorkspacePolicy | null; effective: CodexProConfig; sha256?: string; }
+export interface PolicySnapshotStatus {
+  scope: "mcp_session" | "last_initialized_mcp_session" | "next_session_preview";
+  freshness: "current" | "changed" | "unavailable";
+  loaded_sha256: string | null;
+  disk_sha256: string | null;
+}
 
 export function toolRulesForPolicy(policy: WorkspacePolicy | null): PolicyRule[] {
   return policy?.version === 2 ? (policy.toolRules ?? []) : [];
@@ -111,23 +117,44 @@ function issues(error: z.ZodError): string {
 
 export function loadWorkspacePolicyStateSync(root: string): WorkspacePolicyState | null {
   const policyPath = path.join(root, WORKSPACE_POLICY_FILE);
-  let stat: fs.Stats;
-  try { stat = fs.lstatSync(policyPath); }
+  let stat: fs.BigIntStats;
+  try { stat = fs.lstatSync(policyPath, { bigint: true }); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     invalidPolicy("could not inspect the policy file");
   }
   if (stat.isSymbolicLink()) invalidPolicy(`${WORKSPACE_POLICY_FILE} must not be a symlink`);
   if (!stat.isFile()) invalidPolicy(`${WORKSPACE_POLICY_FILE} must be a regular file`);
-  if (stat.size > MAX_WORKSPACE_POLICY_BYTES) invalidPolicy(`${WORKSPACE_POLICY_FILE} is too large; limit is ${MAX_WORKSPACE_POLICY_BYTES} bytes`);
+  if (stat.size > BigInt(MAX_WORKSPACE_POLICY_BYTES)) invalidPolicy(`${WORKSPACE_POLICY_FILE} is too large; limit is ${MAX_WORKSPACE_POLICY_BYTES} bytes`);
+  let bytes: Buffer;
   let raw: string;
-  try { raw = fs.readFileSync(policyPath, "utf8"); } catch { invalidPolicy("could not read the policy file"); }
+  try {
+    const fd = fs.openSync(policyPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (!sameRegularFileSnapshot(stat, opened)) throw new Error("policy changed during opening");
+      const buffer = Buffer.alloc(Number(opened.size) + 1);
+      let total = 0;
+      while (total < buffer.length) {
+        const count = fs.readSync(fd, buffer, total, buffer.length - total, total);
+        if (!count) break;
+        total += count;
+      }
+      if (BigInt(total) !== opened.size ||
+          !sameRegularFileSnapshot(opened, fs.fstatSync(fd, { bigint: true })) ||
+          !sameRegularFileSnapshot(opened, fs.lstatSync(policyPath, { bigint: true }))) {
+        throw new Error("policy changed during reading");
+      }
+      bytes = buffer.subarray(0, total);
+      raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } finally { fs.closeSync(fd); }
+  } catch { invalidPolicy("could not safely read the policy file as UTF-8"); }
   let parsed: unknown;
   try { parsed = JSON.parse(raw); }
   catch (error) { invalidPolicy(`JSON parse failed: ${error instanceof Error ? error.message : String(error)}`); }
   const validated = WorkspacePolicySchema.safeParse(parsed);
   if (!validated.success) invalidPolicy(issues(validated.error));
-  return { policy: validated.data, sha256: createHash("sha256").update(raw).digest("hex") };
+  return { policy: validated.data, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
 export async function loadWorkspacePolicy(root: string): Promise<WorkspacePolicy | null> {
@@ -140,19 +167,14 @@ export function applyWorkspacePolicy(config: CodexProConfig, policy: WorkspacePo
   const maxOutputBytes = lower(config.maxOutputBytes, limits.maxOutputBytes);
   const maxBashObservedOutputBytes = lower(config.maxBashObservedOutputBytes, limits.maxBashObservedOutputBytes);
   if (maxBashObservedOutputBytes <= maxOutputBytes) invalidPolicy("maxBashObservedOutputBytes must exceed maxOutputBytes without raising either ceiling");
-  return {
-    ...config,
-    bashMode: tighter(config.bashMode, policy.bashMode, BASH_RANK),
-    writeMode: tighter(config.writeMode, policy.writeMode, WRITE_RANK),
-    toolMode: tighter(config.toolMode, policy.toolMode, TOOL_RANK),
-    codexSessions: tighter(config.codexSessions, policy.codexSessions, CODEX_RANK),
-    analysisEnabled: config.analysisEnabled && policy.analysisEnabled !== false,
-    allowGitPush: config.allowGitPush && policy.allowGitPush !== false,
-    codeGraphEnabled: config.codeGraphEnabled && policy.codeGraphEnabled !== false,
-    lspEnabled: config.lspEnabled && policy.lspEnabled !== false,
-    artifactExportEnabled: config.artifactExportEnabled && policy.artifactExportEnabled !== false,
-    localServiceProbeEnabled: config.localServiceProbeEnabled && policy.localServiceProbeEnabled !== false,
-    goalsEnabled: config.goalsEnabled && policy.goalsEnabled !== false,
+  const analysisLimits = {
+    maxInventoryFiles: lower(config.analysisLimits.maxInventoryFiles, policy.analysisLimits?.maxInventoryFiles),
+    maxAnalyzedFiles: lower(config.analysisLimits.maxAnalyzedFiles, policy.analysisLimits?.maxAnalyzedFiles),
+    maxScannedBytes: lower(config.analysisLimits.maxScannedBytes, policy.analysisLimits?.maxScannedBytes),
+    maxSymbols: lower(config.analysisLimits.maxSymbols, policy.analysisLimits?.maxSymbols),
+    maxRelationships: lower(config.analysisLimits.maxRelationships, policy.analysisLimits?.maxRelationships)
+  };
+  const numericLimits = {
     maxReadBytes: lower(config.maxReadBytes, limits.maxReadBytes),
     maxWriteBytes: lower(config.maxWriteBytes, limits.maxWriteBytes),
     maxOutputBytes,
@@ -177,21 +199,46 @@ export function applyWorkspacePolicy(config: CodexProConfig, policy: WorkspacePo
     maxOperationBytes: lower(config.maxOperationBytes, limits.maxOperationBytes),
     maxOperationFiles: lower(config.maxOperationFiles, limits.maxOperationFiles),
     maxOperationDurationMs: lower(config.maxOperationDurationMs, limits.maxOperationDurationMs),
-    maxOperationReceipts: lower(config.maxOperationReceipts, limits.maxOperationReceipts),
-    blockedGlobs: [...new Set([...config.blockedGlobs, ...(policy.blockedGlobs ?? [])])],
-    analysisLimits: {
-      maxInventoryFiles: lower(config.analysisLimits.maxInventoryFiles, policy.analysisLimits?.maxInventoryFiles),
-      maxAnalyzedFiles: lower(config.analysisLimits.maxAnalyzedFiles, policy.analysisLimits?.maxAnalyzedFiles),
-      maxScannedBytes: lower(config.analysisLimits.maxScannedBytes, policy.analysisLimits?.maxScannedBytes),
-      maxSymbols: lower(config.analysisLimits.maxSymbols, policy.analysisLimits?.maxSymbols),
-      maxRelationships: lower(config.analysisLimits.maxRelationships, policy.analysisLimits?.maxRelationships)
-    }
+    maxOperationReceipts: lower(config.maxOperationReceipts, limits.maxOperationReceipts)
   };
+  // A deliberately selected Unrestricted profile answers to the operator, not to
+  // a repository: a policy may lower numeric ceilings, but its tool rules, mode
+  // and capability restrictions and blocked globs are not applied. Operator
+  // capability gates, protected paths and protected-operation checks remain.
+  if (!repositoryAccessRulesApply(config)) return { ...config, ...numericLimits, analysisLimits };
+  return {
+    ...config,
+    bashMode: tighter(config.bashMode, policy.bashMode, BASH_RANK),
+    writeMode: tighter(config.writeMode, policy.writeMode, WRITE_RANK),
+    toolMode: tighter(config.toolMode, policy.toolMode, TOOL_RANK),
+    codexSessions: tighter(config.codexSessions, policy.codexSessions, CODEX_RANK),
+    analysisEnabled: config.analysisEnabled && policy.analysisEnabled !== false,
+    allowGitPush: config.allowGitPush && policy.allowGitPush !== false,
+    codeGraphEnabled: config.codeGraphEnabled && policy.codeGraphEnabled !== false,
+    lspEnabled: config.lspEnabled && policy.lspEnabled !== false,
+    artifactExportEnabled: config.artifactExportEnabled && policy.artifactExportEnabled !== false,
+    localServiceProbeEnabled: config.localServiceProbeEnabled && policy.localServiceProbeEnabled !== false,
+    goalsEnabled: config.goalsEnabled && policy.goalsEnabled !== false,
+    ...numericLimits,
+    blockedGlobs: [...new Set([...config.blockedGlobs, ...(policy.blockedGlobs ?? [])])],
+    analysisLimits
+  };
+}
+
+export function profileOf(config: CodexProConfig): AccessProfile {
+  return config.accessProfile ?? (config.bashMode === "full" ? "legacy-full" : "safe");
+}
+
+// Whether a repository policy's tool rules, mode restrictions and blocked globs
+// bind this configuration. Only the operator-selected Unrestricted profile sets
+// this to false; Safe, Full and legacy Full enforce every policy category.
+export function repositoryAccessRulesApply(config: CodexProConfig): boolean {
+  return profileOf(config) !== "unrestricted";
 }
 
 function safeConfig(config: CodexProConfig): Record<string, unknown> {
   return {
-    accessProfile: config.accessProfile ?? (config.bashMode === "full" ? "legacy-full" : "safe"),
+    accessProfile: profileOf(config),
     bashMode: config.bashMode, writeMode: config.writeMode, toolMode: config.toolMode,
     executionBackend: config.executionBackend, dockerImageConfigured: Boolean(config.dockerImage), dockerMemoryMb: config.dockerMemoryMb, dockerCpus: config.dockerCpus, dockerPidsLimit: config.dockerPidsLimit, goalExecutionBackend: "host",
     codexSessions: config.codexSessions, analysisEnabled: config.analysisEnabled, allowGitPush: config.allowGitPush, codeGraphEnabled: config.codeGraphEnabled, lspEnabled: config.lspEnabled, artifactExportEnabled: config.artifactExportEnabled, goalsEnabled: config.goalsEnabled,
@@ -227,14 +274,34 @@ export class WorkspacePolicyRegistry {
     return entry;
   }
   effectiveConfig(root: string): CodexProConfig { return this.ensure(root).effective; }
+  snapshotStatus(root: string, scope: PolicySnapshotStatus["scope"] = "mcp_session"): PolicySnapshotStatus {
+    const loaded_sha256 = this.ensure(root).sha256 ?? null;
+    try {
+      const state = loadWorkspacePolicyStateSync(fs.realpathSync.native(root));
+      // A schema-valid file may still produce incompatible effective ceilings.
+      applyWorkspacePolicy(this.globalConfig, state?.policy ?? null);
+      const disk_sha256 = state?.sha256 ?? null;
+      return { scope, freshness: loaded_sha256 === disk_sha256 ? "current" : "changed", loaded_sha256, disk_sha256 };
+    } catch {
+      return { scope, freshness: "unavailable", loaded_sha256, disk_sha256: null };
+    }
+  }
   describe(root: string): Record<string, unknown> {
     const { policy, effective, sha256 } = this.ensure(root);
+    const accessRulesApplied = repositoryAccessRulesApply(effective);
     return {
       policy_present: Boolean(policy), policy_file: WORKSPACE_POLICY_FILE,
       policy_sha256: sha256 ?? null,
-      policy_applicability: { access_rules: policy ? "enforced" : "absent", resource_limits: policy ? "enforced" : "absent" },
+      policy_snapshot: this.snapshotStatus(root),
+      // Access rules and ceilings are reported separately: the Unrestricted
+      // profile keeps the ceilings and not the repository access rules.
+      policy_applicability: {
+        access_rules: !policy ? "absent" : accessRulesApplied ? "enforced" : "not_applied",
+        resource_limits: policy ? "enforced" : "absent"
+      },
+      ...(policy && !accessRulesApplied ? { access_rules_note: "Unrestricted applies the operator's capability gates, protected paths and protected-operation checks. This repository's tool rules, mode and capability restrictions and blocked globs are not applied; its numeric ceilings are." } : {}),
       configured: safeConfig(this.globalConfig), effective: safeConfig(effective),
-      blocked_globs_added: policy?.blockedGlobs ?? [], important_files: policy?.importantFiles ?? [],
+      blocked_globs_added: accessRulesApplied ? policy?.blockedGlobs ?? [] : [], important_files: policy?.importantFiles ?? [],
       recommended_verification: policy?.recommendedVerification ?? [],
       tool_rules: toolRulesForPolicy(policy)
     };

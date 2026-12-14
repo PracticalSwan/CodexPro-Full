@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { ActivityStore } from '../dist/activity/store.js';
 import { ActivityRegistry } from '../dist/activity/registry.js';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
-const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-activity-'));
+const baseDir = await fixtureDir('codexpro-activity-');
 const store = new ActivityStore({ baseDir, maxRecords: 4, maxBytes: 6000 });
 const registry = new ActivityRegistry(store);
 await registry.append({ workspaceId: 'ws_one', kind: 'tool', action: 'read', status: 'ok', relativePaths: ['src/a.ts'], summary: 'safe result' });
@@ -34,9 +34,9 @@ assert.deepEqual(rotated.records.map((record) => record.sequence), [2, 3, 4, 5])
 const broken = new ActivityRegistry(new ActivityStore({ baseDir: path.join(baseDir, 'blocked'), maxRecords: 4, maxBytes: 6000 }));
 await fs.writeFile(path.join(baseDir, 'blocked'), 'not a directory');
 await broken.appendBestEffort({ workspaceId: 'ws_fail', kind: 'tool', action: 'read', status: 'ok' });
-const mcpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-activity-mcp-'));
-const mcpActivity = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-activity-mcp-store-'));
-const mcpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-activity-mcp-home-'));
+const mcpRoot = await fixtureDir('codexpro-activity-mcp-');
+const mcpActivity = await fixtureDir('codexpro-activity-mcp-store-');
+const mcpHome = await fixtureDir('codexpro-activity-mcp-home-');
 await fs.writeFile(path.join(mcpRoot, 'visible.txt'), 'visible\n');
 await fs.writeFile(path.join(mcpRoot, 'package.json'), JSON.stringify({ scripts: { test: 'node -e \"process.exit(1)\"' } }, null, 2));
 const transport = new StdioClientTransport({

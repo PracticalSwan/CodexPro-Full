@@ -3,9 +3,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { redactSensitiveText } from "../redact.js";
 import { projectTrustStatus } from "../projectTrust.js";
+import { readWorkspaceProfile } from "../profileStore.js";
 import { readGlobalHookSettings } from "./globalSettings.js";
 import { readHookConfig } from "./store.js";
 import { terminateHostProcessTree } from "../execution/hostBackend.js";
+import { filterDisabledHooks } from "./types.js";
 import type { HookCommand, HookEvent, HookRequest, HookRunResult } from "./types.js";
 
 const stagedCommitSafetyScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../scripts/check-staged-commit.mjs");
@@ -107,10 +109,26 @@ async function runGlobalStagedCommitHook(event: HookEvent, request: HookRequest)
   return { ...result, status: "blocked", exitCode: result.exitCode ?? 2, message: result.message ?? "Global staged-commit safety hook failed closed." };
 }
 
+/**
+ * Per-hook disable switches from the workspace's saved profile. A saved
+ * profile that fails validation throws like every other settings consumer:
+ * gating fails closed, so an unreadable profile never silently re-enables
+ * a hook the operator disabled.
+ */
+function hookOverridesForWorkspace(root: string): Record<string, boolean> {
+  return readWorkspaceProfile(root).hookOverrides ?? {};
+}
+
 export async function runHooks(event: HookEvent, request: HookRequest): Promise<HookRunResult[]> {
   const globalResult = await runGlobalStagedCommitHook(event, request);
   if (globalResult?.status === "blocked") return [globalResult];
   const results: HookRunResult[] = globalResult ? [globalResult] : [];
+  // Overrides are sampled exactly once per hook sequence, before any workspace
+  // configuration or trust I/O and before the first command runs: a set-hook
+  // toggle that lands while this sequence is in flight takes effect for the
+  // next sequence, never mid-sequence. (Read after the global staged-commit
+  // gate so an invalid saved profile cannot bypass that verified scan.)
+  const hookOverrides = hookOverridesForWorkspace(request.root);
   const loaded = await readHookConfig(request.root);
   if (!loaded) return results;
   const trust = await projectTrustStatus(request.root, loaded.bytes, request.trustDir);
@@ -118,6 +136,9 @@ export async function runHooks(event: HookEvent, request: HookRequest): Promise<
   if (globalResult && event === "before_tool" && request.input?.tool === "git_commit") {
     commands = commands.filter((command) => !isManagedStagedCommitCommand(command));
   }
+  // Overrides from the workspace's effective profile can only disable
+  // individual hooks; absent entries and unknown or stale ids stay enabled.
+  commands = filterDisabledHooks(event, commands, hookOverrides);
   if (!commands.length) return results;
   if (!trust.trusted) return [...results, { event, status: "skipped", exitCode: null, message: trust.changed ? "Project hook trust is stale because the hook file changed." : "Project hooks are not trusted." }];
   for (const command of commands) {

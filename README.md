@@ -4,9 +4,9 @@
 
 Connect ChatGPT to your local development projects through MCP.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/PracticalSwan/codexpro/ci.yml?branch=main)](https://github.com/PracticalSwan/codexpro/actions) [![Release](https://img.shields.io/github/v/release/PracticalSwan/codexpro)](https://github.com/PracticalSwan/codexpro/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/PracticalSwan/CodexPro-Full/ci.yml?branch=main)](https://github.com/PracticalSwan/CodexPro-Full/actions) [![Release](https://img.shields.io/github/v/release/PracticalSwan/CodexPro-Full)](https://github.com/PracticalSwan/CodexPro-Full/releases)
 
-[中文](README_ZH.md) · [Website](https://practicalswan.github.io/codexpro/) · [MIT License](LICENSE)
+[中文](README_ZH.md) · [Website](https://practicalswan.github.io/CodexPro-Full/) · [MIT License](LICENSE)
 
 CodexPro Full runs on your computer, giving a compatible ChatGPT session access to the projects you explicitly allow. Requests travel through OpenAI Secure MCP Tunnel by default; file operations and commands run locally.
 
@@ -21,7 +21,7 @@ CodexPro Full runs on your computer, giving a compatible ChatGPT session access 
 
 **Requires Node.js 22+**, npm, Git for repository workflows, and a ChatGPT account with custom MCP access. Windows, Linux and macOS are supported; see the setup guide for the tested scope.
 
-1. Follow [Getting started](GETTING_STARTED.md) to install the [latest release](https://github.com/PracticalSwan/codexpro/releases/latest) and configure the OpenAI tunnel.
+1. Follow [Getting started](GETTING_STARTED.md) to install the [latest release](https://github.com/PracticalSwan/CodexPro-Full/releases/latest) and configure the OpenAI tunnel.
 2. Run `codexpro start` in your project directory.
 3. Connect the tunnel in ChatGPT and open your workspace.
 
@@ -31,7 +31,7 @@ Start with a narrow project root and only the permissions you need. Full Bash is
 
 | Guide | What it covers |
 | --- | --- |
-| [Getting started](GETTING_STARTED.md) | Install, connect and use CodexPro |
+| [Getting started](GETTING_STARTED.md) | Install, connect and use CodexPro Full |
 | [Features](FEATURES.md) | Tools, permissions, configuration and limits |
 | [Workflows](docs/usage-workflows.md) | Editing, verification, multiple projects and recovery |
 | [FAQ](FAQ.md) | Common setup and usage problems |

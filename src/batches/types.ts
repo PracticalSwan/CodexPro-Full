@@ -6,6 +6,7 @@ export interface BatchRecord {
   id: string;
   workspaceId: string;
   workspaceRoot: string;
+  workspaceRootIdentity?: string;
   kind: BatchKind;
   requestFingerprint: string;
   sourceFingerprint: string;
@@ -21,6 +22,6 @@ export function isBatchKind(value: unknown): value is BatchKind {
 }
 
 export function publicBatchRecord(record: BatchRecord) {
-  const { workspaceRoot: _root, ...safe } = record;
+  const { workspaceRoot: _root, workspaceRootIdentity: _identity, ...safe } = record;
   return safe;
 }

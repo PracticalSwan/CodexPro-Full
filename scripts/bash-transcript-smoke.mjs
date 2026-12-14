@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { PathGuard, WorkspaceManager, WorkspaceRegistry } from '../dist/guard.js';
 import { applyWorkspacePolicy } from '../dist/policyOps.js';
@@ -108,6 +109,379 @@ async function test(defaultMode, testCases) {
   } finally { await client.close(); }
 }
 try {
+  // Discovery reports the launch grant set separately from session opens and
+  // saved next-launch preferences. Never resolve a saved-only or ambiguous name.
+  {
+    const home=path.join(scratch.root,'workspace-discovery-home');
+    const primary=path.join(scratch.root,'discovery-primary');
+    const saved=path.join(scratch.root,'\u6570\u636e project;one');
+    const launchOnly=path.join(scratch.root,'launch-only');
+    const duplicateA=path.join(scratch.root,'group-a','duplicate');
+    const duplicateB=path.join(scratch.root,'group-b','duplicate');
+    const missing=path.join(scratch.root,'missing-active');
+    const savedOnly=path.join(scratch.root,'saved-only');
+    const roots=[primary,saved,launchOnly,duplicateA,duplicateB,missing];
+    for(const dir of [...roots,savedOnly,path.join(home,'profiles')]) await fs.mkdir(dir,{recursive:true});
+    const {profileIdForRoot}=await import('../dist/profileStore.js');
+    const profileFile=path.join(home,'profiles',profileIdForRoot(primary)+'.json');
+    await fs.writeFile(profileFile,JSON.stringify({version:1,root:await fs.realpath(primary),accessProfile:'full',allowedRoots:[saved,savedOnly]}));
+    const client=new Client({name:'workspace-discovery-fixture',version:'1'});
+    try {
+      await client.connect(new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',primary,'--access-profile','full','--bash','off','--write','off','--tool-mode','full'],env:{...env,CODEXPRO_HOME:home,CODEXPRO_ALLOWED_ROOTS_JSON:JSON.stringify(roots),CODEXPRO_CODEGRAPH:'0',CODEXPRO_LSP:'0'}}));
+      const call=(name,args={})=>client.callTool({name,arguments:args});
+      const config=(await call('server_config')).structuredContent;
+      assert.equal(config.allowedRoots.length,roots.length);
+      await fs.rename(missing,path.join(scratch.root,'formerly-active'));
+      const list=(await call('list_workspaces')).structuredContent;
+      assert.equal(list.configured_roots?.length,roots.length,'missing configured root discovery');
+      const entry=root=>list.configured_roots.find(item=>item.root===root);
+      assert.equal(entry(primary).selected,true);
+      assert.equal(entry(saved).opened,false);
+      assert.equal(entry(saved).saved_project,true);
+      assert.equal(entry(saved).availability,'accessible');
+      assert.equal(entry(launchOnly).saved_project,false);
+      assert.equal(entry(missing).availability,'missing');
+      assert.ok(list.saved_next_launch.project_roots.includes(savedOnly));
+      assert.ok(!list.configured_roots.some(item=>item.root===savedOnly));
+      for(const wrapped of [false,true]){
+        const invoke=args=>wrapped?call('codexpro',{action:'open_workspace',args}):call('open_workspace',args);
+        const selected=await invoke({name:path.basename(saved),include_tree:false});
+        assert.equal(Boolean(selected.isError),false,JSON.stringify(selected));
+        assert.equal(selected.structuredContent.root,await fs.realpath(saved));
+        for(const args of [{name:'duplicate'},{name:'saved-only'},{name:'missing-active'},{name:''},{name:'  '},{name:'unknown'},{name:'launch-only',root:saved},{name:'launch-only',path:saved},{root:'discovery-primary'}]){
+          const invalid=await invoke({...args,include_tree:false});
+          assert.equal(invalid.isError,true,JSON.stringify(args));
+          assert.equal((await call('list_workspaces')).structuredContent.selected_workspace_id,selected.structuredContent.workspace_id);
+        }
+        if(process.platform==='win32'){
+          assert.equal((await invoke({root:'C:discovery-primary',include_tree:false})).isError,true);
+          assert.equal((await invoke({root:'\\discovery-primary',include_tree:false})).isError,true);
+          const caseMatch=await invoke({name:path.basename(saved).toUpperCase(),include_tree:false});
+          assert.equal(caseMatch.structuredContent.root,await fs.realpath(saved));
+        }
+        const exact=await invoke({root:duplicateA,include_tree:false});
+        assert.equal(exact.structuredContent.root,await fs.realpath(duplicateA));
+      }
+      await fs.writeFile(profileFile,'{malformed');
+      const unavailable=(await call('list_workspaces')).structuredContent;
+      assert.equal(unavailable.saved_next_launch.status,'unavailable');
+      assert.equal(unavailable.configured_roots.find(item=>item.root===saved).saved_project,null);
+      assert.equal((await call('open_workspace',{name:'launch-only',include_tree:false})).structuredContent.root,await fs.realpath(launchOnly));
+    } finally {await client.close();}
+  }
+  // A canonical path is not an object identity. Preserve IDs across sessions
+  // while refusing a replacement object, including unopened configured grants.
+  {
+    const primary=path.join(scratch.root,'identity-primary');
+    const replaced=path.join(scratch.root,'identity-replaced');
+    const unopened=path.join(scratch.root,'identity-unopened');
+    const other=path.join(scratch.root,'identity-other');
+    const roots=[primary,replaced,unopened,other];
+    for(const root of roots) await fs.mkdir(root);
+    const full={...loadConfig(['--root',primary,'--access-profile','full','--bash','off','--write','off']),allowedRoots:roots};
+    const shared=new WorkspaceRegistry();
+    const first=new WorkspaceManager(full,shared);
+    const opened=first.openWorkspace(replaced);
+    await fs.writeFile(path.join(replaced,'ordinary.txt'),'original object');
+    assert.equal(first.getWorkspace(opened.id).id,opened.id,'ordinary edits must preserve identity');
+    assert.equal(new WorkspaceManager(full,shared).getWorkspace(opened.id).id,opened.id,'unchanged object must work in another session');
+    await fs.rename(replaced,path.join(scratch.root,'identity-original'));
+    await fs.mkdir(replaced);
+    await fs.writeFile(path.join(replaced,'ordinary.txt'),'different object');
+    for(const manager of [first,new WorkspaceManager(full,shared)]) {
+      assert.throws(()=>manager.getWorkspace(opened.id),/workspace root identity/i);
+      assert.throws(()=>manager.openWorkspace(replaced),/workspace root identity/i);
+      assert.throws(()=>manager.openWorkspaceByName(path.basename(replaced)),/identity/i);
+      assert.equal(manager.listConfiguredRoots().find(item=>item.root===replaced).availability,'identity_changed');
+    }
+    assert.throws(()=>first.getWorkspace(),/workspace root identity/i);
+    assert.throws(()=>new PathGuard(full).resolve(opened,'ordinary.txt'),/workspace root identity/i);
+    await fs.rename(unopened,path.join(scratch.root,'identity-unopened-original'));
+    await fs.mkdir(unopened);
+    assert.throws(()=>first.openWorkspace(unopened),/workspace root identity/i);
+    assert.equal(first.openWorkspace(other).root,await fs.realpath(other));
+    assert.equal(first.selectDefaultWorkspace().root,await fs.realpath(primary));
+  }
+  // Exercise actual asynchronous orientation through the stdio MCP path.
+  // The preload only gates/throws in owned synthetic repoTree directories.
+  {
+    const base=path.join(scratch.root,'orientation-fixture');
+    const home=path.join(base,'home');
+    const primary=path.join(base,'primary');
+    const failed=path.join(base,'failed');
+    const denied=path.join(base,'denied');
+    const next=path.join(base,'next');
+    const direct=path.join(base,'slow-direct');
+    const wrappedRoot=path.join(base,'slow-wrapped');
+    const roots=[primary,failed,denied,next,direct,wrappedRoot];
+    for(const root of roots){
+      await fs.mkdir(root,{recursive:true});
+      await fs.writeFile(path.join(root,'marker.txt'),path.basename(root));
+    }
+    await fs.mkdir(path.join(failed,'failed-child'));
+    for(const root of [direct,wrappedRoot]) await fs.mkdir(path.join(root,'slow-child'));
+    await fs.writeFile(path.join(denied,'.codexpro-policy.json'),JSON.stringify({version:2,toolRules:[{action:'open_workspace',resource:'*',effect:'deny'}]}));
+    await fs.writeFile(path.join(next,'.codexpro-policy.json'),JSON.stringify({version:2,toolRules:[{action:'open_current_workspace',resource:'*',effect:'deny'}]}));
+    const hook="const fs=require('node:fs');let data='';process.stdin.on('data',c=>data+=c);process.stdin.on('end',()=>{if(JSON.parse(data).tool==='open_current_workspace')fs.writeFileSync('default-hook.txt','target')})";
+    await fs.writeFile(path.join(primary,'.codexpro-hooks.json'),JSON.stringify({version:1,hooks:{before_tool:[{command:process.execPath,args:['-e',hook],timeoutMs:5000}]}}));
+    const trustDir=path.join(home,'trust');
+    const {trustProjectHooks}=await import('../dist/projectTrust.js');
+    await trustProjectHooks(primary,trustDir);
+    const preload=path.join(base,'orientation-preload.mjs');
+    await fs.writeFile(preload,[
+      "import fs from 'node:fs/promises';",
+      "import path from 'node:path';",
+      "const original=fs.readdir.bind(fs);",
+      "const base="+JSON.stringify(base)+";",
+      "fs.readdir=async (directory,...args)=>{",
+      " const dir=String(directory);",
+      " if(path.relative(path.join(base,'failed','failed-child'),dir)==='')throw Object.assign(new Error('synthetic orientation failure'),{code:'EACCES'});",
+      " if(['slow-direct','slow-wrapped'].some(name=>path.relative(path.join(base,name,'slow-child'),dir)==='')){",
+      "  const parent=path.dirname(dir);await fs.writeFile(path.join(parent,'entered.txt'),'entered');",
+      "  const end=Date.now()+6000;while(Date.now()<end){try{await fs.access(path.join(parent,'release.txt'));return original(directory,...args)}catch(e){if(e.code!=='ENOENT')throw e}await new Promise(r=>setTimeout(r,25))}",
+      "  throw new Error('orientation fixture gate timed out');",
+      " }return original(directory,...args);",
+      "};"
+    ].join('\n'));
+    for(const wrapped of [false,true]){
+      const client=new Client({name:'orientation-selection-fixture',version:'1'});
+      try{
+        await client.connect(new StdioClientTransport({command:process.execPath,args:['--import',pathToFileURL(preload).href,'dist/stdio.js','--root',primary,'--access-profile','full','--bash','off','--write','off','--tool-mode','full'],env:{...env,CODEXPRO_HOME:home,CODEXPRO_TRUST_DIR:trustDir,CODEXPRO_ALLOWED_ROOTS_JSON:JSON.stringify(roots),CODEXPRO_CODEGRAPH:'0',CODEXPRO_LSP:'0'}}));
+        const call=(name,args={})=>client.callTool({name,arguments:args});
+        const invoke=(name,args={})=>wrapped?call('codexpro',{action:name,args}):call(name,args);
+        const initial=await invoke('open_workspace',{root:primary,include_tree:false});
+        assert.equal(Boolean(initial.isError),false);
+        const failedResult=await invoke('open_workspace',{root:failed,include_tree:true});
+        const afterFailed=(await call('list_workspaces')).structuredContent.selected_workspace_id;
+        await invoke('open_workspace',{root:primary,include_tree:false});
+        const slow=wrapped?wrappedRoot:direct;
+        const pending=invoke('open_workspace',{root:slow,include_tree:true});
+        let beforeSwitch,newer,older;
+        try{
+          const deadline=Date.now()+3500;
+          while(Date.now()<deadline){try{await fs.access(path.join(slow,'entered.txt'));break}catch(e){if(e.code!=='ENOENT')throw e}await new Promise(r=>setTimeout(r,25))}
+          await fs.access(path.join(slow,'entered.txt'));
+          beforeSwitch=await call('read',{path:'marker.txt'});
+          newer=await invoke('open_workspace',{root:next,include_tree:false});
+        }finally{
+          await fs.writeFile(path.join(slow,'release.txt'),'release');
+          older=await pending;
+        }
+        const afterRace=(await call('list_workspaces')).structuredContent.selected_workspace_id;
+        const rejected=await invoke('open_workspace',{root:denied,include_tree:false});
+        const afterDenied=(await call('list_workspaces')).structuredContent.selected_workspace_id;
+        await invoke('open_workspace',{root:next,include_tree:false});
+        const defaultResult=await invoke('open_current_workspace',{include_tree:false});
+        assert.equal(failedResult.isError,true);
+        assert.equal(afterFailed,initial.structuredContent.workspace_id,'failed orientation changed selection');
+        assert.equal(beforeSwitch.structuredContent.workspace_id,initial.structuredContent.workspace_id,'pending orientation changed selection');
+        assert.match(beforeSwitch.structuredContent.text.trim(),/\bprimary$/,'pending orientation read the wrong marker');
+        assert.equal(Boolean(newer.isError),false);
+        assert.equal(Boolean(older.isError),false);
+        assert.equal(older.structuredContent.root,await fs.realpath(slow));
+        assert.equal(older.structuredContent.selection_applied,false);
+        assert.equal(older.structuredContent.selected_workspace_id,newer.structuredContent.workspace_id);
+        assert.equal(afterRace,newer.structuredContent.workspace_id);
+        assert.equal(rejected.isError,true,'target open policy not enforced');
+        assert.equal(afterDenied,newer.structuredContent.workspace_id);
+        assert.equal(Boolean(defaultResult.isError),false,'previous selected policy incorrectly blocked launch-root orientation');
+        assert.equal(defaultResult.structuredContent.root,await fs.realpath(primary));
+        assert.equal(await fs.readFile(path.join(primary,'default-hook.txt'),'utf8'),'target');
+      }finally{await client.close();}
+    }
+  }
+  // Durable recovery must not treat an identical path or file hash as object identity.
+  {
+    const {JobStore}=await import('../dist/jobs/store.js');
+    const {validateJobRecord}=await import('../dist/jobs/types.js');
+    const {launchStructuredJob,resumeJob}=await import('../dist/jobs/runner.js');
+    const {BatchStore}=await import('../dist/batches/store.js');
+    const {captureTaskIdentity,assessTaskFreshness,taskPolicyFingerprint}=await import('../dist/taskStateOps.js');
+    const root=path.join(scratch.root,'durable-identity-project');
+    const state=path.join(scratch.root,'durable-identity-state');
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root,'marker.txt'),'identical bytes');
+    const config=loadConfig(['--root',root,'--access-profile','full','--bash','off','--write','off']);
+    const workspace=new WorkspaceManager(config).defaultWorkspace();
+    const guard=new PathGuard(config);
+    const jobs=new JobStore({baseDir:path.join(state,'jobs')});
+    const batches=new BatchStore(path.join(state,'batches'));
+    const job=await jobs.create({workspace,kind:'verification'});
+    for(const root of [undefined,null,'','   ',42,{},'relative','../relative','C:relative',...(process.platform==='win32'?['\\relative','\\\\server']:[])]){
+      assert.throws(()=>validateJobRecord({...job,workspaceRoot:root}),/workspace root/i,JSON.stringify(root));
+    }
+    assert.equal(validateJobRecord(job).workspaceRoot,workspace.root);
+    assert.match(job.workspaceRootIdentity,/^[a-f0-9]{64}$/);
+    const batch=await batches.create({workspace,kind:'gather_context',requestFingerprint:'a'.repeat(64),sourceFingerprint:'b'.repeat(64)});
+    const identity=await captureTaskIdentity(config,guard,workspace,['marker.txt']);
+    const snapshot={identity};
+    const same=new WorkspaceManager(config).defaultWorkspace();
+    assert.equal((await batches.validateContinuation(batch.id,same,batch.requestFingerprint,batch.sourceFingerprint)).id,batch.id);
+    await jobs.update(job.id,r=>({...r,state:'paused',policyFingerprint:taskPolicyFingerprint(config)}));
+    await fs.rename(root,path.join(scratch.root,'durable-identity-original'));
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root,'marker.txt'),'identical bytes');
+    const replacement=new WorkspaceManager(config).defaultWorkspace();
+    assert.equal(replacement.id,workspace.id,'preserve durable lookup keys');
+    assert.equal((await jobs.requireForWorkspace(job.id,replacement)).id,job.id,'historical inspection remains available');
+    let spawned=0;
+    const deps={spawnWorker(){spawned++;throw new Error('unexpected worker launch')}};
+    await assert.rejects(()=>resumeJob(config,jobs,replacement,job.id,deps),/workspace root identity/i);
+    assert.equal(spawned,0);
+    assert.equal((await jobs.require(job.id)).state,'paused');
+    await assert.rejects(()=>batches.validateContinuation(batch.id,replacement,batch.requestFingerprint,batch.sourceFingerprint),/workspace root identity/i);
+    assert.equal(await assessTaskFreshness(snapshot,config,new PathGuard(config),replacement),'stale');
+    const legacy={...snapshot,identity:{...identity,workspaceRootIdentity:undefined}};
+    assert.equal(await assessTaskFreshness(legacy,config,new PathGuard(config),replacement),'unknown');
+    const legacyJob={...job,workspaceRootIdentity:undefined};
+    await jobs.save(legacyJob);
+    assert.equal((await jobs.require(job.id)).workspaceRootIdentity,undefined);
+    await assert.rejects(()=>launchStructuredJob(config,jobs,replacement,job.id,deps),/workspace root identity/i);
+    assert.equal(spawned,0);
+  }
+  // State record filenames and embedded IDs must agree before recovery or retention.
+  {
+    const {JobStore}=await import('../dist/jobs/store.js');
+    const {GoalStore}=await import('../dist/goals/store.js');
+    const {proposeGoal}=await import('../dist/goals/runner.js');
+    const {BatchStore}=await import('../dist/batches/store.js');
+    const {CheckpointStore}=await import('../dist/checkpoints/store.js');
+    const {OperationStore}=await import('../dist/operations/store.js');
+    const root=path.join(scratch.root,'record-key-project');
+    const state=path.join(scratch.root,'record-key-state');
+    await fs.mkdir(root);
+    const workspace=new WorkspaceManager(loadConfig(['--root',root,'--bash','off','--write','off'])).defaultWorkspace();
+    const jobs=new JobStore({baseDir:path.join(state,'jobs')});
+    const job=await jobs.create({workspace,kind:'verification'});
+    const goals=new GoalStore({baseDir:path.join(state,'goals')});
+    const goal=await proposeGoal(goals,{workspace,title:'Fixture',tasks:[{id:'a',title:'Fixture',kind:'command',command:'echo fixture'}]});
+    const batches=new BatchStore(path.join(state,'batches'));
+    const batch=await batches.create({workspace,kind:'gather_context',requestFingerprint:'a'.repeat(64),sourceFingerprint:'b'.repeat(64)});
+    const cp=new CheckpointStore({baseDir:path.join(state,'checkpoints')});
+    const ops=new OperationStore({baseDir:path.join(state,'operations')});
+    const now=new Date().toISOString();
+    const checkpoint=await cp.save({schemaVersion:1,id:'chk_fixture',workspaceId:workspace.id,createdAt:now,state:'captured',entries:[]});
+    const op=await ops.save({schemaVersion:1,id:'op_fixture',workspaceId:workspace.id,kind:'write',state:'completed',startedAt:now,updatedAt:now});
+    const fixtures=[
+      [path.join(jobs.baseDir,'records',job.id+'.json'),job,()=>jobs.require(job.id),()=>jobs.list(workspace.id),256*1024],
+      [path.join(goals.baseDir,'records',goal.id+'.json'),goal,()=>goals.require(goal.id),()=>goals.list(workspace.id),256*1024],
+      [path.join(state,'batches',batch.id,'record.json'),batch,()=>batches.require(batch.id),()=>batches.list(workspace.id),16*1024],
+      [path.join(cp.baseDir,'records',workspace.id,checkpoint.id+'.json'),checkpoint,()=>cp.get(workspace.id,checkpoint.id),null,128000],
+      [path.join(ops.baseDir,workspace.id,op.id+'.json'),op,()=>ops.get(workspace.id,op.id),()=>ops.list(workspace.id),16384]
+    ];
+    for(const [file,record,read,list,max] of fixtures){
+      assert.equal((await read()).id,record.id);
+      await fs.writeFile(file,JSON.stringify({...record,id:record.id+'-other'}));
+      await assert.rejects(read,/storage key/i);
+      if(list) assert.equal((await list()).length,0);
+      await fs.writeFile(file,JSON.stringify({...record,schemaVersion:2}));
+      await assert.rejects(read,/storage key/i);
+      await fs.writeFile(file,JSON.stringify({...record,padding:'x'.repeat(max)}));
+      await assert.rejects(read,/oversized/i);
+      await fs.writeFile(file,Buffer.concat([Buffer.from(JSON.stringify(record).slice(0,-1)+',"padding":"'),Buffer.from([0xff]),Buffer.from('"}')]));
+      await assert.rejects(read,/UTF-8|encoded data/i);
+      await fs.writeFile(file,JSON.stringify(record));
+      assert.equal((await read()).id,record.id);
+    }
+    const opFile=fixtures[4][0],cpFile=fixtures[3][0];
+    await fs.writeFile(opFile,JSON.stringify({...op,workspaceId:'ws_other'}));
+    await assert.rejects(()=>ops.get(workspace.id,op.id),/storage key/i);
+    await fs.writeFile(cpFile,JSON.stringify({...checkpoint,workspaceId:'ws_other'}));
+    await assert.rejects(()=>cp.get(workspace.id,checkpoint.id),/storage key/i);
+    await assert.rejects(()=>ops.list('..'),/Invalid workspace id/i);
+    await assert.rejects(()=>cp.get('..',checkpoint.id),/Invalid workspace id/i);
+    assert.throws(()=>cp.blobPath('..'),/Invalid blob hash/i);
+    await assert.rejects(()=>jobs.update(job.id,r=>({...r,id:r.id+'-other'})),/storage key/i);
+    await assert.rejects(()=>goals.update(goal.id,r=>({...r,id:r.id+'-other'})),/storage key/i);
+    await assert.rejects(()=>batches.update(batch.id,r=>({...r,id:r.id+'-other'})),/storage key/i);
+    // Whitespace filenames must not alias a valid job during listing/pruning.
+    await fs.writeFile(path.join(jobs.baseDir,'records',job.id+' .json'),JSON.stringify(job));
+    await assert.rejects(()=>jobs.require(job.id+' '),/Invalid job id/i);
+    assert.equal((await jobs.list(workspace.id)).length,1);
+    await jobs.savePayload(job.id,{marker:'fixture'});
+    assert.equal((await jobs.readPayload(job.id)).marker,'fixture');
+    await fs.writeFile(path.join(jobs.baseDir,'payload',job.id+'.json'),' '.repeat(128*1024+1));
+    await assert.rejects(()=>jobs.readPayload(job.id),/oversized/i);
+    await batches.savePrivate(batch.id,{marker:'fixture'});
+    assert.equal((await batches.readPrivate(batch.id)).marker,'fixture');
+    await fs.writeFile(path.join(state,'batches',batch.id,'state.json'),' '.repeat(4*1024*1024+2));
+    await assert.rejects(()=>batches.readPrivate(batch.id),/oversized/i);
+  }
+  // Durable receipt/checkpoint evidence survives manager recreation, not root replacement.
+  {
+    const {OperationStore}=await import('../dist/operations/store.js');
+    const {OperationManager}=await import('../dist/operations/manager.js');
+    const {CheckpointStore}=await import('../dist/checkpoints/store.js');
+    const {createMutationCheckpoint,finalizeMutationCheckpoint,restoreCheckpoint}=await import('../dist/checkpoints/ops.js');
+    const root=path.join(scratch.root,'durable-mutation-project');
+    const state=path.join(scratch.root,'durable-mutation-state');
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root,'marker.txt'),'before');
+    const config=loadConfig(['--root',root,'--access-profile','full','--bash','off','--write','workspace']);
+    const workspace=new WorkspaceManager(config).defaultWorkspace();
+    const guard=new PathGuard(config);
+    const store=new CheckpointStore({baseDir:path.join(state,'checkpoints'),maxCheckpoints:32,maxBytes:100000});
+    const operations=new OperationStore({baseDir:path.join(state,'operations'),maxReceipts:32});
+    const manager=new OperationManager(operations,workspace);
+    const ctx={config,guard,workspace,store};
+    const checkpoint=await createMutationCheckpoint({...ctx,paths:['marker.txt']});
+    const request={kind:'write',idempotencyKey:'owned-retry',intent:{path:'marker.txt',content:'after'}};
+    let runs=0;
+    const first=await manager.execute(request,async()=>{runs++;await fs.writeFile(path.join(root,'marker.txt'),'after');});
+    await finalizeMutationCheckpoint({...ctx,checkpointId:checkpoint.id});
+    const same=new WorkspaceManager(config).defaultWorkspace();
+    const resumed=new OperationManager(operations,same);
+    assert.equal((await resumed.execute(request,async()=>{runs++;})).receipt.id,first.receipt.id);
+    assert.equal(runs,1);
+    const good=await createMutationCheckpoint({...ctx,paths:['marker.txt']});
+    await fs.writeFile(path.join(root,'marker.txt'),'third');
+    await finalizeMutationCheckpoint({...ctx,checkpointId:good.id});
+    await restoreCheckpoint({...ctx,workspace:same,operationManager:resumed,checkpointId:good.id});
+    assert.equal(await fs.readFile(path.join(root,'marker.txt'),'utf8'),'after');
+    const unfinished=await createMutationCheckpoint({...ctx,paths:['marker.txt']});
+    await fs.rename(root,path.join(scratch.root,'durable-mutation-original'));
+    await assert.rejects(()=>finalizeMutationCheckpoint({...ctx,checkpointId:unfinished.id}),/workspace root identity/i);
+    await assert.rejects(fs.stat(root),{code:'ENOENT'});
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root,'marker.txt'),'after');
+    const replacement=new WorkspaceManager(config).defaultWorkspace();
+    const newManager=new OperationManager(operations,replacement);
+    assert.equal(replacement.id,workspace.id);
+    assert.equal((await newManager.status(first.receipt.id)).id,first.receipt.id);
+    await assert.rejects(()=>newManager.execute(request,async()=>{runs++;}),/workspace root identity/i);
+    assert.equal(runs,1);
+    await assert.rejects(()=>restoreCheckpoint({...ctx,workspace:replacement,operationManager:newManager,checkpointId:checkpoint.id}),/workspace root identity/i);
+    assert.equal(await fs.readFile(path.join(root,'marker.txt'),'utf8'),'after');
+    await operations.save({...first.receipt,workspaceRootIdentity:undefined});
+    await assert.rejects(()=>newManager.execute(request,async()=>{runs++;}),/workspace root identity/i);
+    await store.save({...checkpoint,state:'finalized',workspaceRootIdentity:undefined});
+    await assert.rejects(()=>restoreCheckpoint({...ctx,workspace:replacement,operationManager:newManager,checkpointId:checkpoint.id}),/workspace root identity/i);
+    assert.equal(runs,1);
+  }
+  // Git must not prune the selected directory when deleting its final file.
+  {
+    const repo=path.join(scratch.root,'nested-patch-repo');
+    const nested=path.join(repo,'nested');
+    await fs.mkdir(nested,{recursive:true});
+    const init=spawnSync('git',['init'],{cwd:repo,encoding:'utf8'});
+    assert.equal(init.status,0,init.stderr);
+    await fs.writeFile(path.join(nested,'sole.txt'),'sole\n');
+    const before=await fs.stat(nested,{bigint:true});
+    const client=new Client({name:'nested-patch-fixture',version:'1'});
+    try {
+      await client.connect(new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',nested,'--access-profile','full','--bash','off','--write','workspace','--tool-mode','full'],env:{...env,CODEXPRO_ALLOWED_ROOTS_JSON:JSON.stringify([nested]),CODEXPRO_CHECKPOINT_DIR:path.join(scratch.root,'nested-checkpoints'),CODEXPRO_OPERATION_DIR:path.join(scratch.root,'nested-operations')}}));
+      const patch=['diff --git a/sole.txt b/sole.txt','deleted file mode 100644','--- a/sole.txt','+++ /dev/null','@@ -1 +0,0 @@','-sole',''].join('\n');
+      const call=await client.callTool({name:'apply_patch',arguments:{patch}});
+      assert.notEqual(call.isError,true,JSON.stringify(call));
+      assert.match(call.structuredContent.checkpoint_id,/^chk_/);
+      const after=await fs.stat(nested,{bigint:true});
+      assert.deepEqual([after.dev,after.ino,after.birthtimeNs],[before.dev,before.ino,before.birthtimeNs]);
+      await assert.rejects(fs.stat(path.join(nested,'sole.txt')),{code:'ENOENT'});
+      const restored=await client.callTool({name:'restore_checkpoint',arguments:{checkpoint_id:call.structuredContent.checkpoint_id}});
+      assert.notEqual(restored.isError,true,JSON.stringify(restored));
+      assert.equal(await fs.readFile(path.join(nested,'sole.txt'),'utf8'),'sole\n');
+    } finally {await client.close();}
+  }
   // Explicit mode typos and missing values must not silently select a different authority.
   const rootArgs = ['--root', scratch.root];
   for (const [flag, allowed] of [['bash', ['off','safe','full']], ['write', ['off','handoff','workspace']], ['tool-mode', ['minimal','standard','full']]]) {
@@ -119,12 +493,51 @@ try {
       assert.equal(loadConfig([...rootArgs, `--${flag}`, valid])[key], valid);
     }
   }
-  const modeEnv = ['CODEXPRO_BASH_MODE','CODEXPRO_WRITE_MODE','CODEXPRO_TOOL_MODE','CODEXPRO_MAX_OUTPUT_BYTES','CODEXPRO_MAX_BASH_OBSERVED_OUTPUT_BYTES','CODEXPRO_ACCESS_PROFILE'];
+  const modeEnv = ['CODEXPRO_BASH_MODE','CODEXPRO_WRITE_MODE','CODEXPRO_TOOL_MODE','CODEXPRO_MAX_OUTPUT_BYTES','CODEXPRO_MAX_BASH_OBSERVED_OUTPUT_BYTES','CODEXPRO_ACCESS_PROFILE','CODEXPRO_ALLOWED_ROOTS_JSON','CODEXPRO_ALLOWED_ROOTS','CODEBASE_BRIDGE_ALLOWED_ROOTS','CODEXPRO_ALLOW_HOME'];
   const prior = Object.fromEntries(modeEnv.map(key => [key, process.env[key]]));
   try {
     for (const key of modeEnv) delete process.env[key];
     assert.equal(loadConfig(rootArgs).bashMode,'safe');
     assert.equal(loadConfig(rootArgs).accessProfile,'safe');
+    const {isFullyQualifiedNativePath,isUnambiguousDirectoryInput}=await import('./native-path.mjs');
+    for(const valid of ['C:\\','D:/project with spaces','\\\\server\\share','\\\\server\\share\\project','//server/share/path']){
+      assert.equal(isFullyQualifiedNativePath(valid,'win32'),true,valid);
+    }
+    for(const invalid of ['',' ',null,42,'C:relative','\\relative','/relative','\\\\server','\\\\?\\C:\\project','\\\\.\\C:\\project','\\\\server\\bad?share','C:\\bad.\\project','C:\\CON.txt','C:\\file:stream']){
+      assert.equal(isFullyQualifiedNativePath(invalid,'win32'),false,JSON.stringify(invalid));
+    }
+    for(const invalid of ['C:relative','\\relative','/relative','\\\\server','\\\\?\\C:\\project','CON.txt','file:stream']){
+      assert.equal(isUnambiguousDirectoryInput(invalid,'win32'),false,invalid);
+    }
+    assert.equal(isUnambiguousDirectoryInput('../project','win32'),true);
+    assert.equal(isFullyQualifiedNativePath('/project; literal','linux'),true);
+    assert.equal(isFullyQualifiedNativePath('relative','linux'),false);
+    if(process.platform==='win32'){
+      const rootRelative=scratch.root.slice(2);
+      const driveRelative=scratch.root.slice(0,2)+scratch.root.slice(3);
+      for(const invalid of [rootRelative,driveRelative]){
+        assert.throws(()=>loadConfig([...rootArgs,'--allow-root',invalid]),/unambiguous native path/i);
+        assert.throws(()=>loadConfig(['--root',invalid]),/unambiguous native path/i);
+        process.env.CODEXPRO_ALLOWED_ROOTS_JSON=JSON.stringify([invalid]);
+        assert.throws(()=>loadConfig(rootArgs),/CODEXPRO_ALLOWED_ROOTS_JSON/);
+        delete process.env.CODEXPRO_ALLOWED_ROOTS_JSON;
+      }
+    }
+    const priorRoot=process.env.CODEXPRO_ROOT;
+    try{process.env.CODEXPRO_ROOT='';assert.throws(()=>loadConfig([]),/explicit path/i);}
+    finally{if(priorRoot===undefined)delete process.env.CODEXPRO_ROOT;else process.env.CODEXPRO_ROOT=priorRoot;}
+    const staleRoot=path.join(scratch.root,'stale-root');await fs.mkdir(staleRoot);
+    process.env.CODEXPRO_ALLOWED_ROOTS_JSON=JSON.stringify([scratch.root]);
+    process.env.CODEXPRO_ALLOWED_ROOTS=staleRoot;
+    process.env.CODEBASE_BRIDGE_ALLOWED_ROOTS=staleRoot;
+    process.env.CODEXPRO_ALLOW_HOME='1';
+    assert.deepEqual(loadConfig([...rootArgs,'--access-profile','full']).allowedRoots,[scratch.root]);
+    delete process.env.CODEXPRO_ALLOWED_ROOTS_JSON;
+    process.env.CODEXPRO_ALLOW_HOME='0';
+    assert.deepEqual(loadConfig(rootArgs).allowedRoots,[scratch.root,await fs.realpath(staleRoot)]);
+    delete process.env.CODEXPRO_ALLOWED_ROOTS;
+    delete process.env.CODEBASE_BRIDGE_ALLOWED_ROOTS;
+    delete process.env.CODEXPRO_ALLOW_HOME;
     assert.equal(loadConfig([...rootArgs,'--bash','full']).accessProfile,'legacy-full');
     const selected = loadConfig([...rootArgs,'--access-profile','full','--bash','off','--write','off','--tool-mode','minimal']);
     assert.equal(selected.accessProfile,'full');
@@ -138,6 +551,9 @@ try {
     }
     assert.throws(()=>loadConfig(['--access-profile','unrestricted']),/explicit.*root/i);
     assert.throws(()=>loadConfig([...rootArgs,'--access-profile','unrestricted','--allow-root=']),/allow-root/i);
+    assert.throws(()=>loadConfig(['--root=','--access-profile','full']),/root.*explicit directory/i);
+    assert.throws(()=>loadConfig(['--root','--access-profile','full']),/root.*explicit directory/i);
+    assert.throws(()=>loadConfig([...rootArgs,'--access-profile','unrestricted','--allow-home=false']),/allow-home/i);
     const unrestricted=loadConfig([...rootArgs,'--access-profile','unrestricted','--bash','off','--write','off','--tool-mode','minimal']);
     assert.equal(unrestricted.accessProfile,'unrestricted');
     assert.equal(unrestricted.bashMode,'off');
@@ -220,11 +636,85 @@ try {
         assert.equal(Boolean(second.isError),false);
         assert.match((await call('read',{path:'second.txt'})).structuredContent.text,/fixture-second-root/);
         assert.equal((await call('read',{path:path.join(project,ordinary)})).isError,true);
+        for (const wrapped of [false,true]) {
+          const invoke=(name,args)=>wrapped ? call('codexpro',{action:name,args}) : call(name,args);
+          for (const args of [
+            {root:''}, {root:'   '}, {path:''}, {path:'   '},
+            {root:project,path:''}, {root:'',path:project},
+            {root:project,path:secondProject}
+          ]) {
+            const invalid=await invoke('open_workspace',{...args,include_tree:false});
+            assert.equal(invalid.isError,true,JSON.stringify({wrapped,args}));
+            assert.equal((await call('list_workspaces')).structuredContent.selected_workspace_id,second.structuredContent.workspace_id);
+          }
+          for (const workspace_id of ['', '   ', null, 123, 'ws_unknown']) {
+            assert.equal((await invoke('effective_policy',{workspace_id})).isError,true);
+            assert.equal((await invoke('read',{workspace_id,path:'second.txt'})).isError,true);
+          }
+          assert.match((await invoke('read',{path:'second.txt'})).structuredContent.text,/fixture-second-root/);
+        }
         const reopened = await call('open_workspace',{root:project,include_tree:false});
         assert.equal(Boolean(reopened.isError),false);
       }
       assert.equal((await call('server_config')).structuredContent.accessProfile,mode);
     } finally { await client.close(); }
+  }
+  const selectorWriter=new Client({name:'workspace-selector-write-fixture',version:'1'});
+  try {
+    await selectorWriter.connect(new StdioClientTransport({command:process.execPath,args:['dist/stdio.js',...profileArgs,'--access-profile','full','--bash','off','--write','workspace'],env:isolatedEnv}));
+    const call=(name,args={})=>selectorWriter.callTool({name,arguments:args});
+    const opened=await call('open_workspace',{root:secondProject,include_tree:false});
+    assert.equal(Boolean(opened.isError),false);
+    for(const wrapped of [false,true]){
+      for(const workspace_id of ['', '   ', null, 123, 'ws_unknown']){
+        const marker='invalid-selector-marker.txt';
+        const args={workspace_id,path:marker,content:'synthetic fixture',overwrite:false};
+        const result=await (wrapped?call('codexpro',{action:'write',args}):call('write',args));
+        assert.equal(result.isError,true,JSON.stringify({wrapped,workspace_id}));
+        for(const root of [project,secondProject]) await assert.rejects(fs.stat(path.join(root,marker)),{code:'ENOENT'});
+      }
+    }
+    const valid=await call('write',{workspace_id:opened.structuredContent.workspace_id,path:'valid-selector-marker.txt',content:'synthetic fixture',overwrite:false});
+    assert.equal(Boolean(valid.isError),false);
+    assert.equal(await fs.readFile(path.join(secondProject,'valid-selector-marker.txt'),'utf8'),'synthetic fixture');
+    await assert.rejects(fs.stat(path.join(project,'valid-selector-marker.txt')),{code:'ENOENT'});
+  } finally { await selectorWriter.close(); }
+  // Bind each workspace-scoped dispatch before asynchronous hooks. A selection
+  // change must not move an already authorized mutation into another project.
+  for (const wrapped of [false,true]) {
+    const raceA=path.join(scratch.root,wrapped?'wrapped-race-a':'direct-race-a');
+    const raceB=path.join(scratch.root,wrapped?'wrapped-race-b':'direct-race-b');
+    const trustDir=path.join(scratch.root,'selector-race-trust');
+    await fs.mkdir(raceA); await fs.mkdir(raceB);
+    const hook="const fs=require('node:fs');let data='';process.stdin.on('data',c=>data+=c);process.stdin.on('end',()=>{if(JSON.parse(data).tool!=='write')return;fs.writeFileSync('entered.txt','entered');const end=Date.now()+3500;const timer=setInterval(()=>{if(fs.existsSync('release.txt'))clearInterval(timer);else if(Date.now()>end){clearInterval(timer);process.exitCode=2}},25)})";
+    await fs.writeFile(path.join(raceA,'.codexpro-hooks.json'),JSON.stringify({version:1,hooks:{before_tool:[{command:process.execPath,args:['-e',hook],timeoutMs:5000}]}}));
+    const {trustProjectHooks}=await import('../dist/projectTrust.js');
+    await trustProjectHooks(raceA,trustDir);
+    await fs.writeFile(path.join(raceB,'.codexpro-policy.json'),JSON.stringify({version:2,toolRules:[{action:'write',resource:'marker.txt',effect:'deny'}]}));
+    const client=new Client({name:'workspace-dispatch-race-fixture',version:'1'});
+    try {
+      await client.connect(new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',raceA,'--allow-root',raceB,'--access-profile','full','--bash','off','--write','workspace','--tool-mode','full'],env:{...isolatedEnv,CODEXPRO_TRUST_DIR:trustDir,CODEXPRO_ALLOWED_ROOTS_JSON:JSON.stringify([raceA,raceB])}}));
+      const call=(name,args={})=>client.callTool({name,arguments:args});
+      const a=await call('open_workspace',{root:raceA,include_tree:false});
+      assert.equal(Boolean(a.isError),false);
+      const args={path:'marker.txt',content:'synthetic fixture',overwrite:false};
+      const pending=wrapped?call('codexpro',{action:'write',args}):call('write',args);
+      const exists=async p=>Boolean(await fs.stat(p).catch(e=>{if(e.code==='ENOENT')return null;throw e}));
+      const deadline=Date.now()+2500;
+      while(!await exists(path.join(raceA,'entered.txt'))&&Date.now()<deadline)await new Promise(r=>setTimeout(r,25));
+      assert.ok(await exists(path.join(raceA,'entered.txt')),'hook gate not reached');
+      const b=await call('open_workspace',{root:raceB,include_tree:false});
+      assert.equal(Boolean(b.isError),false);
+      await fs.writeFile(path.join(raceA,'release.txt'),'release');
+      const outcome=await pending;
+      assert.equal(Boolean(outcome.isError),false,JSON.stringify(outcome));
+      assert.equal(outcome.structuredContent.workspace_id,a.structuredContent.workspace_id);
+      assert.equal(await fs.readFile(path.join(raceA,'marker.txt'),'utf8'),'synthetic fixture');
+      await assert.rejects(fs.stat(path.join(raceB,'marker.txt')),{code:'ENOENT'});
+      const denied=await (wrapped?call('codexpro',{action:'write',args}):call('write',args));
+      assert.equal(denied.isError,true,'wrapped or direct policy denial lost');
+      await assert.rejects(fs.stat(path.join(raceB,'marker.txt')),{code:'ENOENT'});
+    } finally {await client.close();}
   }
   // Unrestricted may select children of locally authorized scopes without
   // accepting inherited root grants or using a child to discard policy.
@@ -238,6 +728,14 @@ try {
   await fs.writeFile(path.join(hostProject,'scope-blocked.txt'),'synthetic blocked fixture');
   await fs.writeFile(path.join(governed,'child','private.txt'),'synthetic governed fixture');
   await fs.writeFile(path.join(governed,'.codexpro-policy.json'),JSON.stringify({version:1,writeMode:'off',blockedGlobs:['child/**'],limits:{maxReadBytes:1024},analysisLimits:{maxAnalyzedFiles:10}}));
+  const nativeScope=loadConfig(['--root',project,'--access-profile','unrestricted','--bash','off','--write','off']);
+  assert.ok(nativeScope.allowedRoots.includes(path.parse(project).root),'native filesystem volume was not granted by the selected profile');
+  const nativeWorkspaces=new WorkspaceManager(nativeScope);
+  assert.equal(nativeWorkspaces.openWorkspace(outside).root,await fs.realpath(outside));
+  assert.throws(()=>nativeWorkspaces.openWorkspace(path.join(hostScope,'.ssh','nested')),/protected/i);
+  assert.throws(()=>nativeWorkspaces.openWorkspace(path.join(governed,'child')),/governing policy/i);
+  const nativeProject=nativeWorkspaces.openWorkspace(hostProject);
+  assert.throws(()=>new PathGuard(nativeScope).resolve(nativeProject,'.env'),/blocked/i);
   const hostArgs=['--root',project,'--allow-root',hostScope,'--access-profile','unrestricted','--bash','off','--write','off','--tool-mode','full'];
   const hostClient=new Client({name:'unrestricted-host-scope-fixture',version:'1'});
   try{
@@ -247,8 +745,27 @@ try {
     assert.equal(cfg.accessProfile,'unrestricted');
     assert.equal(cfg.bashMode,'off');
     assert.equal(cfg.writeMode,'off');
+    const inventory=(await call('list_workspaces')).structuredContent;
+    assert.equal(inventory.configured_roots.find(entry=>entry.root===hostScope).kind,'host_scope');
+    assert.equal(inventory.configured_roots.find(entry=>entry.root===project).kind,'project');
+    const scopeByName=await call('open_workspace',{name:path.basename(hostScope),include_tree:false});
+    assert.notEqual(scopeByName.isError,true,'retain exact configured scope name compatibility');
+    assert.equal(scopeByName.structuredContent.root,hostScope);
     const open=async root=>call('open_workspace',{root,include_tree:false});
     assert.equal(Boolean((await open(hostProject)).isError),false);
+    const discovered=(await call('list_workspaces')).structuredContent;
+    assert.equal(discovered.workspaces.find(entry=>entry.root===hostProject).availability,'accessible');
+    assert.equal(discovered.configured_roots.some(entry=>entry.root===hostProject),false);
+    const replaceable=path.join(hostScope,'replaceable');
+    await fs.mkdir(replaceable);
+    const openedReplaceable=await open(replaceable);
+    assert.notEqual(openedReplaceable.isError,true);
+    await fs.rename(replaceable,path.join(hostScope,'original-replaceable'));
+    await fs.mkdir(replaceable);
+    const stale=(await call('list_workspaces')).structuredContent;
+    assert.equal(stale.workspaces.find(entry=>entry.root===replaceable).availability,'identity_changed');
+    assert.equal(stale.selected_workspace_id,openedReplaceable.structuredContent.workspace_id);
+    assert.notEqual((await open(hostProject)).isError,true);
     assert.match((await call('read',{path:'ordinary.txt'})).structuredContent.text,/host-scope fixture/);
     assert.equal((await call('read',{path:'.env'})).isError,true);
     assert.equal((await call('read',{path:'scope-blocked.txt'})).isError,true);
@@ -261,8 +778,16 @@ try {
     const policy=(await call('effective_policy')).structuredContent;
     assert.equal(policy.effective.maxReadBytes,1024);
     assert.equal(policy.effective.analysisLimits.maxAnalyzedFiles,10);
-    assert.equal((await call('read',{path:'child/private.txt'})).isError,true);
-    assert.equal(policy.policy_applicability.access_rules,'enforced');
+    // Repository blockedGlobs do not bind a deliberately selected Unrestricted
+    // profile: the policy's child/** glob no longer hides this file from its own
+    // governing workspace. The operator's launch gates and env globs above stay enforced.
+    const governedRead=await call('read',{path:'child/private.txt'});
+    assert.equal(Boolean(governedRead.isError),false,'repository blockedGlobs must not bind Unrestricted');
+    assert.match(String(governedRead.structuredContent?.text ?? ''),/synthetic governed fixture/);
+    // Unrestricted does not apply repository access rules (tool rules, mode and
+    // capability restrictions, policy blocked globs); numeric ceilings remain enforced.
+    assert.equal(policy.policy_applicability.access_rules,'not_applied');
+    assert.equal(policy.policy_applicability.resource_limits,'enforced');
     const names=(await hostClient.listTools()).tools.map(t=>t.name);
     assert.ok(!names.includes('bash')&&!names.includes('write')&&!names.includes('edit'));
   }finally{await hostClient.close();}
@@ -282,8 +807,11 @@ try {
     assert.match(shell.structuredContent.stdout,/fixture-host-advisory/);
     assert.ok(shell.structuredContent.safetyAdvisories.some(f=>f.category==='shell_wrapper'));
     assert.equal(Boolean((await open(governed)).isError),false);
-    assert.equal((await call('write',{path:'new.txt',content:'synthetic fixture'})).isError,true);
-    assert.equal(await fs.stat(path.join(governed,'new.txt')).catch(()=>null),null);
+    // The repository's writeMode:off does not bind the operator-selected Unrestricted
+    // profile; the operator's explicit --write workspace launch gate is authoritative.
+    const governedWrite=await call('write',{path:'new.txt',content:'synthetic fixture'});
+    assert.equal(Boolean(governedWrite.isError),false,JSON.stringify(governedWrite.structuredContent));
+    assert.equal(await fs.readFile(path.join(governed,'new.txt'),'utf8'),'synthetic fixture');
   }finally{await hostWriter.close();}
   const full = loadConfig([...profileArgs,'--access-profile','full','--bash','off']);
   // Shared registries are caches, not additional authorization for a workspace ID.

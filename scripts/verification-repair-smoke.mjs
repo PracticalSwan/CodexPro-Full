@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { buildVerificationRepairContract } from '../dist/verificationEvidence.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const analysis = {
   schemaVersion: 1, changedPaths: ['src/a.ts'], affectedAreas: ['src'],
@@ -42,7 +42,7 @@ assert.equal(toolchain.retryRecommended, false);
 const bounded = buildVerificationRepairContract(analysis, Array.from({ length: 20 }, (_, i) => ({ ...failed[0], check: { ...failed[0].check, id: `check_${i}` } })));
 assert.equal(bounded.failures.length, 8);
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-repair-mcp-'));
+const root = await fixtureDir('codexpro-repair-mcp-');
 await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node test-fixture.cjs' } }, null, 2));
 await fs.writeFile(path.join(root, 'src.ts'), 'export const value = 1;\n');
 await fs.mkdir(path.join(root, 'test'), { recursive: true });

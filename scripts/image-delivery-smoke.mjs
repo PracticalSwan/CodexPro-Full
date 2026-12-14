@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../dist/config.js';
 import { PathGuard } from '../dist/guard.js';
 import { viewWorkspaceImage } from '../dist/imageOps.js';
-const tempRoot=await fs.mkdtemp(path.join(os.tmpdir(),'codexpro-image-'));
+import { fixtureDir } from './smoke-fixtures.mjs';
+const tempRoot=await fixtureDir('codexpro-image-');
 const root=realpathSync.native(tempRoot); // Match the canonical root registered by WorkspaceManager.
 try{
   const onePixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQaLoDAAJcAYcx120PAAAAAElFTkSuQmCC','base64');

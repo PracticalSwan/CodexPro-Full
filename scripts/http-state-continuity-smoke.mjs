@@ -98,6 +98,49 @@ try {
   }
   await fs.writeFile(path.join(root, ".codexpro-policy.json"), JSON.stringify({ version: 2 }));
   const url = `http://127.0.0.1:${port}/mcp`;
+  // A policy snapshot belongs to its MCP session. Disk changes are evidence, not automatic authority.
+  const policyPath = path.join(root, ".codexpro-policy.json");
+  const adminPolicy = async () => fetch(`http://127.0.0.1:${port}/admin/diagnostics`, { headers: { Authorization: `Bearer ${token}` } });
+  const preview = await adminPolicy();
+  assert.equal(preview.status, 200);
+  assert.equal((await preview.json()).policy_snapshot.scope, "next_session_preview");
+  await withFreshClient(url, token, async oldClient => {
+    const loaded = await callTool(oldClient, "effective_policy");
+    assert.equal(loaded.policy_snapshot.freshness, "current");
+    await fs.writeFile(policyPath, JSON.stringify({version:2,writeMode:"off",toolRules:[{action:"tree",resource:"*",effect:"deny"}]}));
+    const changed = await callTool(oldClient, "effective_policy");
+    assert.equal(changed.policy_sha256, loaded.policy_sha256);
+    assert.equal(changed.effective.writeMode, "workspace");
+    assert.equal(changed.policy_snapshot.freshness, "changed");
+    assert.notEqual(changed.policy_snapshot.disk_sha256, loaded.policy_sha256);
+    assert.notEqual((await oldClient.callTool({name:"tree",arguments:{}})).isError, true);
+    const staleAdmin = await adminPolicy();
+    assert.equal(staleAdmin.status, 200);
+    const staleDiagnostics = await staleAdmin.json();
+    assert.equal(staleDiagnostics.policy_snapshot.scope, "last_initialized_mcp_session");
+    assert.equal(staleDiagnostics.policy_snapshot.freshness, "changed");
+    const staleSetup = await fetch(`http://127.0.0.1:${port}/setup`, {headers:{Authorization:`Bearer ${token}`}});
+    assert.equal(staleSetup.status, 200);
+    assert.match(await staleSetup.text(), /Policy file changed\. Reconnect/);
+    await withFreshClient(url, token, async freshClient => {
+      const fresh = await callTool(freshClient, "effective_policy");
+      assert.equal(fresh.effective.writeMode, "off");
+      assert.equal(fresh.policy_snapshot.freshness, "current");
+      assert.equal(fresh.policy_sha256, changed.policy_snapshot.disk_sha256);
+      assert.equal((await freshClient.callTool({name:"tree",arguments:{}})).isError, true);
+      assert.equal((await callTool(oldClient,"effective_policy")).policy_sha256, loaded.policy_sha256);
+      // Malformed UTF-8 must not be repaired into otherwise-valid JSON.
+      await fs.writeFile(policyPath, Buffer.concat([Buffer.from('{"version":2,"importantFiles":["'),Buffer.from([0xff]),Buffer.from('"]}')]));
+      assert.equal((await callTool(freshClient,"effective_policy")).policy_snapshot.freshness,"unavailable");
+      assert.equal((await adminPolicy()).status,503);
+      await fs.writeFile(policyPath, "{invalid-json");
+      assert.equal((await callTool(freshClient,"effective_policy")).policy_snapshot.freshness,"unavailable");
+      assert.equal((await adminPolicy()).status,503);
+      const badProfile = await fetch(`http://127.0.0.1:${port}/admin/profile`, {headers:{Authorization:`Bearer ${token}`}});
+      assert.equal(badProfile.status,503);
+    });
+  });
+  await fs.writeFile(policyPath,JSON.stringify({version:2}));
   let processId;
   let eventCursor;
   let workspaceId;

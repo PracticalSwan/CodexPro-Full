@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import path from "node:path";
+import { validateAbsoluteWorkspaceRoot } from "../guard.js";
 import { redactSensitiveText } from "../redact.js";
 
 export type JobState = "queued" | "running" | "paused" | "completed" | "failed" | "canceled" | "interrupted";
@@ -25,11 +25,14 @@ export interface JobRecord {
   id: string;
   workspaceId: string;
   workspaceRoot: string;
+  workspaceRootIdentity?: string;
   kind: JobKind;
   state: JobState;
   createdAt: string;
   updatedAt: string;  progress: JobProgress;
   worker?: JobWorkerIdentity;
+  generation?: string;
+  launchClaim?: JobWorkerIdentity;
   policyFingerprint?: string;
   result?: Record<string, unknown>;
   error?: string;
@@ -47,6 +50,7 @@ export interface JobTerminalResult {
   schemaVersion: 1;
   state: "completed" | "failed" | "canceled";
   at: string;
+  generation?: string;
   result?: Record<string, unknown>;
   error?: string;
 }
@@ -60,8 +64,8 @@ export interface JobCreateInput {
 const JOB_STATES = new Set<JobState>(["queued", "running", "paused", "completed", "failed", "canceled", "interrupted"]);
 
 export function safeJobId(value: unknown): string {
-  const id = String(value ?? "").trim();
-  if (!/^job_[A-Za-z0-9-]{1,80}$/.test(id)) throw new Error("Invalid job id.");
+  const id = value;
+  if (typeof id !== "string" || !/^job_[A-Za-z0-9-]{1,80}$/.test(id)) throw new Error("Invalid job id.");
   return id;
 }function isoTime(value: unknown, label: string): string {
   const text = String(value ?? "").trim();
@@ -130,8 +134,9 @@ function normalizeWorker(value: unknown): JobWorkerIdentity | undefined {
   if (input.schemaVersion !== 1) throw new Error("Unsupported job record schema version.");
   const id = safeJobId(input.id);
   const workspaceId = boundedJobText(input.workspaceId, "Job workspace id", 160)!;
-  const workspaceRoot = path.resolve(String(input.workspaceRoot ?? ""));
-  if (!path.isAbsolute(workspaceRoot)) throw new Error("Job workspace root must be absolute.");
+  const workspaceRoot = validateAbsoluteWorkspaceRoot(input.workspaceRoot);
+  const workspaceRootIdentity = input.workspaceRootIdentity;
+  if (workspaceRootIdentity !== undefined && (typeof workspaceRootIdentity !== "string" || !/^[a-f0-9]{64}$/.test(workspaceRootIdentity))) throw new Error("Job workspace root identity is invalid.");
   if (input.kind !== "verification") throw new Error("Unsupported job kind.");
   if (!JOB_STATES.has(input.state as JobState)) throw new Error("Unsupported job state.");
   const createdAt = isoTime(input.createdAt, "Job createdAt");
@@ -139,11 +144,16 @@ function normalizeWorker(value: unknown): JobWorkerIdentity | undefined {
   const progress = normalizeJobProgress(input.progress, (input.progress as any)?.lastProgressAt ?? updatedAt);
   progress.lastProgressAt = isoTime((input.progress as any)?.lastProgressAt ?? updatedAt, "Job progress lastProgressAt");
   const worker = normalizeWorker(input.worker);
+  const launchClaim = normalizeWorker(input.launchClaim);
+  const generation = input.generation;
+  if (generation !== undefined && (typeof generation !== "string" || !/^[a-f0-9]{64}$/.test(generation))) throw new Error("Job generation is invalid.");
+  if (launchClaim && (launchClaim.nonceHash !== generation || worker || !["queued", "interrupted", "paused"].includes(String(input.state)))) throw new Error("Job launch claim is invalid.");
+  if (worker && generation !== undefined && worker.nonceHash !== generation) throw new Error("Job worker generation mismatch.");
   const policyFingerprint = input.policyFingerprint;
   if (policyFingerprint !== undefined && (typeof policyFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(policyFingerprint))) throw new Error("Job policy fingerprint is invalid.");
   const result = input.result === undefined ? undefined : sanitizeJobResult(input.result);
   const error = boundedJobText(input.error, "Job error", 480, true);
-  return { schemaVersion: 1, id, workspaceId, workspaceRoot, kind: "verification", state: input.state as JobState, createdAt, updatedAt, progress, ...(worker ? { worker } : {}), ...(policyFingerprint ? { policyFingerprint } : {}), ...(result ? { result } : {}), ...(error ? { error } : {}) };
+  return { schemaVersion: 1, id, workspaceId, workspaceRoot, ...(workspaceRootIdentity ? { workspaceRootIdentity } : {}), kind: "verification", state: input.state as JobState, createdAt, updatedAt, progress, ...(worker ? { worker } : {}), ...(generation ? { generation } : {}), ...(launchClaim ? { launchClaim } : {}), ...(policyFingerprint ? { policyFingerprint } : {}), ...(result ? { result } : {}), ...(error ? { error } : {}) };
 }
 
 export function publicJobRecord(record: JobRecord): Record<string, unknown> {
@@ -155,6 +165,7 @@ export function publicJobRecord(record: JobRecord): Record<string, unknown> {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     progress: structuredClone(record.progress),
+    ...(record.launchClaim ? { launch_pending: true } : {}),
     ...(record.worker ? { worker: { active: record.state === "running", startedAt: record.worker.startedAt } } : {}),
     ...(record.result ? { result: sanitizeJobResult(record.result) } : {}),
     ...(record.error ? { error: redactSensitiveText(record.error).slice(0, 480) } : {})

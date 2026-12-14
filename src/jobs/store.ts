@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { CodexProConfig } from "../config.js";
-import type { Workspace } from "../guard.js";
+import { captureWorkspaceRootIdentity, assertWorkspaceRootIdentity, sameRegularFileSnapshot, validateAbsoluteWorkspaceRoot, type Workspace } from "../guard.js";
 import { redactSensitiveText } from "../redact.js";
+import { readStateJson, assertStateRecordKey, withStateRecordLock, writeStateJsonAtomic } from "../stateRecord.js";
 import {
   boundedJobText,
   normalizeJobProgress,
@@ -26,26 +27,6 @@ function samePath(a: string, b: string): boolean {
   const left = path.resolve(a);
   const right = path.resolve(b);
   return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
-}
-
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
-}
-async function delay(ms: number): Promise<void> { await new Promise((resolve) => setTimeout(resolve, ms)); }
-const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
-async function replaceFileAtomic(temp: string, target: string): Promise<void> {
-  // Busy Windows runners can retain an exclusive/AV lock beyond the original ~1s retry window.
-  const attempts = process.platform === "win32" ? 30 : 1;
-  const retryUntil = Date.now() + 5_000;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    try { await fsp.rename(temp, target); return; }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException).code ?? "";
-      if (attempt + 1 >= attempts || process.platform !== "win32" || !WINDOWS_RENAME_RETRY_CODES.has(code) || Date.now() >= retryUntil) throw error;
-      await delay(Math.min(250, 25 * (attempt + 1), Math.max(1, retryUntil - Date.now())));
-    }
-  }
 }
 
 export interface JobStoreOptions {
@@ -82,14 +63,27 @@ export class JobStore {
     ));
   }
 
-  private async writeAtomic(filePath: string, value: unknown, maxBytes = MAX_JOB_RECORD_BYTES): Promise<void> {
-    await this.ensureDirs();
-    const json = `${JSON.stringify(value)}\n`;
-    if (Buffer.byteLength(json, "utf8") > maxBytes) throw new Error("Job state exceeded bounded storage limit.");
-    const temp = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-    await fsp.writeFile(temp, json, { encoding: "utf8", mode: 0o600 });
-    try { await replaceFileAtomic(temp, filePath); }
-    catch (error) { await fsp.rm(temp, { force: true }).catch(() => undefined); throw error; }
+  private async writeAtomic(filePath: string, value: unknown, maxBytes = MAX_JOB_RECORD_BYTES, verify?: () => Promise<void>): Promise<void> {
+    await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const directory = { root: path.dirname(filePath) };
+    const identity = captureWorkspaceRootIdentity(directory);
+    await writeStateJsonAtomic(filePath, value, maxBytes, async () => {
+      await verify?.();
+      assertWorkspaceRootIdentity(directory, identity);
+    });
+  }
+  private async removeOwnedFile(filePath: string, verify?: () => Promise<void>): Promise<void> {
+    const before = await fsp.lstat(filePath, { bigint: true }).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!before) return;
+    const directory = { root: path.dirname(filePath) };
+    const identity = captureWorkspaceRootIdentity(directory);
+    await verify?.();
+    assertWorkspaceRootIdentity(directory, identity);
+    if (!before.isFile() || before.nlink !== 1n || !sameRegularFileSnapshot(before, await fsp.lstat(filePath, { bigint: true }))) throw new Error("Job auxiliary file identity changed; retained.");
+    await fsp.unlink(filePath);
   }
 
   async create(input: JobCreateInput): Promise<JobRecord> {
@@ -98,7 +92,8 @@ export class JobStore {
       schemaVersion: 1,
       id: `job_${randomUUID()}`,
       workspaceId: boundedJobText(input.workspace.id, "Job workspace id", 160)!,
-      workspaceRoot: path.resolve(input.workspace.root),
+      workspaceRoot: validateAbsoluteWorkspaceRoot(input.workspace.root),
+      workspaceRootIdentity: captureWorkspaceRootIdentity(input.workspace),
       kind: input.kind,
       state: "queued",
       createdAt: now,
@@ -109,7 +104,7 @@ export class JobStore {
     return record;
   }  async save(record: JobRecord): Promise<JobRecord> {
     const validated = validateJobRecord(record);
-    await this.writeAtomic(this.recordPath(validated.id), validated);
+    await this.withLock(validated.id, verify => this.writeAtomic(this.recordPath(validated.id), validated, MAX_JOB_RECORD_BYTES, verify));
     await this.prune();
     return validated;
   }
@@ -117,8 +112,9 @@ export class JobStore {
   async get(id: string): Promise<JobRecord | null> {
     const filePath = this.recordPath(id);
     try {
-      const text = await fsp.readFile(filePath, "utf8");
-      return validateJobRecord(JSON.parse(text));
+      const value = await readStateJson(filePath, MAX_JOB_RECORD_BYTES);
+      assertStateRecordKey(value, safeJobId(id));
+      return validateJobRecord(value);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw new Error(`Malformed job record ${safeJobId(id)}: ${error instanceof Error ? error.message : String(error)}`);
@@ -126,8 +122,11 @@ export class JobStore {
   }
 
   async require(id: string): Promise<JobRecord> {
+    // Defensive local bound: every join site already applies safeJobId; assert
+    // it here too so no caller can reach an unvalidated id past this entry.
+    const safeId = safeJobId(id);
     const record = await this.get(id);
-    if (!record) throw new Error(`Unknown job id: ${safeJobId(id)}`);
+    if (!record) throw new Error(`Unknown job id: ${safeId}`);
     return record;
   }
 
@@ -145,59 +144,50 @@ export class JobStore {
     const records: JobRecord[] = [];
     for (const name of names.filter((item) => item.endsWith(".json")).slice(0, this.maxJobs * 4)) {
       try {
-        const record = validateJobRecord(JSON.parse(await fsp.readFile(path.join(this.dir("records"), name), "utf8")));
+        const record = await this.require(name.slice(0, -5));
         if (!workspaceId || record.workspaceId === workspaceId) records.push(record);
       } catch {}
     }
     return records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, this.maxJobs);
-  }  async update(id: string, mutate: (record: JobRecord) => JobRecord | Promise<JobRecord>): Promise<JobRecord> {
-    return this.withLock(id, async () => {
+  }
+
+  async update(id: string, mutate: (record: JobRecord, verify: () => Promise<void>) => JobRecord | Promise<JobRecord>): Promise<JobRecord> {
+    const result = await this.withLock(id, async verify => {
       const current = await this.require(id);
-      const next = await mutate(structuredClone(current));
+      const next = await mutate(structuredClone(current), verify);
+      assertStateRecordKey(next, current.id, current.workspaceId);
+      if (next.workspaceRoot !== current.workspaceRoot || next.workspaceRootIdentity !== current.workspaceRootIdentity) throw new Error("Job workspace identity cannot change during update.");
       next.updatedAt = new Date().toISOString();
-      return this.save(next);
+      const validated = validateJobRecord(next);
+      await this.writeAtomic(this.recordPath(id), validated, MAX_JOB_RECORD_BYTES, verify);
+      return validated;
     });
+    if (TERMINAL_STATES.has(result.state)) await this.prune();
+    return result;
   }
 
-  private async withLock<T>(id: string, task: () => Promise<T>): Promise<T> {
+  private async withLock<T>(id: string, task: (verify: () => Promise<void>) => Promise<T>): Promise<T> {
     await this.ensureDirs();
-    const lockDir = this.lockDir(id);
-    const deadline = Date.now() + 10_000;
-    while (true) {
-      try {
-        await fsp.mkdir(lockDir, { mode: 0o700 });
-        await fsp.writeFile(path.join(lockDir, "owner.json"), JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), { mode: 0o600 });
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        let ownerPid = 0;
-        try { ownerPid = Number(JSON.parse(await fsp.readFile(path.join(lockDir, "owner.json"), "utf8")).pid); } catch {}
-        if (ownerPid && !pidAlive(ownerPid)) { await fsp.rm(lockDir, { recursive: true, force: true }).catch(() => undefined); continue; }
-        if (Date.now() >= deadline) throw new Error(`Job record lock is busy: ${safeJobId(id)}`);
-        await delay(25);
-      }
-    }
-    try { return await task(); }
-    finally { await fsp.rm(lockDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 }).catch(() => undefined); }
+    return withStateRecordLock(this.lockDir(id), task);
   }
 
-  async saveRuntime(id: string, config: CodexProConfig): Promise<void> {
+  async saveRuntime(id: string, config: CodexProConfig, verify?: () => Promise<void>): Promise<void> {
     const safe: CodexProConfig = { ...config, authToken: undefined, requireHttpToken: false, bashSessionId: undefined, requireBashSession: false, toolCards: false, connectionTest: false, allowGitPush: false, codeGraphEnabled: false, lspEnabled: false, artifactExportEnabled: false, codexSessions: "off", inheritEnv: false };
-    await this.writeAtomic(this.runtimePath(id), safe);
+    await this.writeAtomic(this.runtimePath(id), safe, MAX_JOB_RECORD_BYTES, verify);
   }
 
   async readRuntime(id: string): Promise<CodexProConfig> {
-    return JSON.parse(await fsp.readFile(this.runtimePath(id), "utf8")) as CodexProConfig;
+    return await readStateJson(this.runtimePath(id), MAX_JOB_RECORD_BYTES) as CodexProConfig;
   }  async savePayload(id: string, payload: Record<string, unknown>): Promise<void> {
     await this.writeAtomic(this.payloadPath(id), sanitizeJobResult(payload), MAX_JOB_PAYLOAD_BYTES);
   }
 
   async readPayload(id: string): Promise<Record<string, unknown>> {
-    const value = JSON.parse(await fsp.readFile(this.payloadPath(id), "utf8"));
+    const value = await readStateJson(this.payloadPath(id), MAX_JOB_PAYLOAD_BYTES);
     return sanitizeJobResult(value);
   }
 
-  async saveOwner(id: string, owner: JobOwnerAttestation): Promise<void> {
+  async saveOwner(id: string, owner: JobOwnerAttestation, verify?: () => Promise<void>): Promise<void> {
     const safe: JobOwnerAttestation = {
       pid: Number(owner.pid),
       startedAt: String(owner.startedAt),
@@ -206,12 +196,12 @@ export class JobStore {
       attestedAt: String(owner.attestedAt)
     };
     if (!Number.isInteger(safe.pid) || safe.pid <= 0 || !/^[a-f0-9]{64}$/.test(safe.nonceHash)) throw new Error("Invalid job owner attestation.");
-    await this.writeAtomic(this.ownerPath(id), safe, 16_384);
+    await this.writeAtomic(this.ownerPath(id), safe, 16_384, verify);
   }
 
   async readOwner(id: string): Promise<JobOwnerAttestation | null> {
     try {
-      const value = JSON.parse(await fsp.readFile(this.ownerPath(id), "utf8")) as JobOwnerAttestation;
+      const value = await readStateJson(this.ownerPath(id), 16_384) as JobOwnerAttestation;
       if (!Number.isInteger(value.pid) || value.pid <= 0 || !/^[a-f0-9]{64}$/i.test(String(value.nonceHash))) throw new Error("Malformed job owner attestation.");
       return { ...value, nonceHash: String(value.nonceHash).toLowerCase() };
     } catch (error) {
@@ -220,35 +210,37 @@ export class JobStore {
     }
   }
 
-  async clearOwner(id: string): Promise<void> { await fsp.rm(this.ownerPath(id), { force: true }).catch(() => undefined); }
+  async clearOwner(id: string, verify?: () => Promise<void>): Promise<void> { await this.removeOwnedFile(this.ownerPath(id), verify); }
 
-  async saveTerminal(id: string, terminal: JobTerminalResult): Promise<void> {
-    const safe: JobTerminalResult = { schemaVersion: 1, state: terminal.state, at: String(terminal.at), ...(terminal.result ? { result: sanitizeJobResult(terminal.result) } : {}), ...(terminal.error ? { error: boundedJobText(terminal.error, "Job terminal error", 480)! } : {}) };
-    await this.writeAtomic(this.resultPath(id), safe, MAX_JOB_PAYLOAD_BYTES);
+  async saveTerminal(id: string, terminal: JobTerminalResult, verify?: () => Promise<void>): Promise<void> {
+    const safe: JobTerminalResult = { schemaVersion: 1, state: terminal.state, at: String(terminal.at), ...(terminal.generation ? { generation: terminal.generation } : {}), ...(terminal.result ? { result: sanitizeJobResult(terminal.result) } : {}), ...(terminal.error ? { error: boundedJobText(terminal.error, "Job terminal error", 480)! } : {}) };
+    await this.writeAtomic(this.resultPath(id), safe, MAX_JOB_PAYLOAD_BYTES, verify);
   }  async readTerminal(id: string): Promise<JobTerminalResult | null> {
     try {
-      const value = JSON.parse(await fsp.readFile(this.resultPath(id), "utf8")) as JobTerminalResult;
-      if (value.schemaVersion !== 1 || !["completed", "failed", "canceled"].includes(value.state)) throw new Error("Malformed job terminal result.");
-      return { schemaVersion: 1, state: value.state, at: String(value.at), ...(value.result ? { result: sanitizeJobResult(value.result) } : {}), ...(value.error ? { error: boundedJobText(value.error, "Job terminal error", 480)! } : {}) };
+      const value = await readStateJson(this.resultPath(id), MAX_JOB_PAYLOAD_BYTES) as JobTerminalResult;
+      if (value.schemaVersion !== 1 || !["completed", "failed", "canceled"].includes(value.state) || (value.generation !== undefined && (typeof value.generation !== "string" || !/^[a-f0-9]{64}$/.test(value.generation)))) throw new Error("Malformed job terminal result.");
+      return { schemaVersion: 1, state: value.state, at: String(value.at), ...(value.generation ? { generation: value.generation } : {}), ...(value.result ? { result: sanitizeJobResult(value.result) } : {}), ...(value.error ? { error: boundedJobText(value.error, "Job terminal error", 480)! } : {}) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
   }
 
-  async requestCancel(id: string): Promise<void> {
-    await this.ensureDirs();
-    await fsp.writeFile(this.cancelPath(id), `${new Date().toISOString()}\n`, { encoding: "utf8", mode: 0o600 });
+  async requestCancel(id: string, generation: string | undefined, verify?: () => Promise<void>): Promise<void> {
+    await this.writeAtomic(this.cancelPath(id), { schemaVersion: 1, ...(generation ? { generation } : {}), at: new Date().toISOString() }, 4096, verify);
   }
 
-  async cancelRequested(id: string): Promise<boolean> {
-    try { await fsp.access(this.cancelPath(id), fs.constants.F_OK); return true; }
-    catch { return false; }
+  async cancelRequested(id: string, generation?: string): Promise<boolean> {
+    try {
+      const value = await readStateJson(this.cancelPath(id), 4096) as { schemaVersion?: number; generation?: string };
+      if (!value || value.schemaVersion !== 1) throw new Error("Invalid job cancellation record.");
+      return value.generation === generation;
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
   }
 
-  async clearCancel(id: string): Promise<void> { await fsp.rm(this.cancelPath(id), { force: true }).catch(() => undefined); }
+  async clearCancel(id: string, verify?: () => Promise<void>): Promise<void> { await this.removeOwnedFile(this.cancelPath(id), verify); }
 
-  async appendOutput(id: string, value: unknown): Promise<{ appendedBytes: number; totalBytes: number; truncated: boolean }> {
+  async appendOutput(id: string, value: unknown, verify?: () => Promise<void>): Promise<{ appendedBytes: number; totalBytes: number; truncated: boolean }> {
     await this.ensureDirs();
     const filePath = this.outputPath(id);
     const current = await fsp.stat(filePath).then((stat) => stat.size).catch(() => 0);
@@ -257,7 +249,10 @@ export class JobStore {
     const remaining = this.maxOutputBytes - current;
     const text = utf8Prefix(sanitized, remaining);
     const bytes = Buffer.byteLength(text, "utf8");
-    if (bytes > 0) await fsp.appendFile(filePath, text, { encoding: "utf8", mode: 0o600 });
+    if (bytes > 0) {
+      await verify?.();
+      await fsp.appendFile(filePath, text, { encoding: "utf8", mode: 0o600 });
+    }
     const total = current + bytes;
     return { appendedBytes: bytes, totalBytes: total, truncated: bytes < Buffer.byteLength(sanitized, "utf8") || total >= this.maxOutputBytes };
   }  async readOutput(id: string, cursor = 0, maxBytes = this.maxReadBytes): Promise<{ text: string; cursor: number; nextCursor: number; eof: boolean; truncated: boolean }> {
@@ -293,7 +288,7 @@ export class JobStore {
     const names = await fsp.readdir(this.dir("records")).catch(() => [] as string[]);
     const records: JobRecord[] = [];
     for (const name of names.filter((item) => item.endsWith(".json"))) {
-      try { records.push(validateJobRecord(JSON.parse(await fsp.readFile(path.join(this.dir("records"), name), "utf8")))); } catch {}
+      try { records.push(await this.require(name.slice(0, -5))); } catch {}
     }
     records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     let retained = 0;

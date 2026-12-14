@@ -1,33 +1,21 @@
 const copyButtons = document.querySelectorAll("[data-copy]");
+const chinese = document.documentElement.lang.toLowerCase().startsWith("zh");
 
 for (const button of copyButtons) {
+  const original = button.textContent;
+  let restoreTimer;
+  button.setAttribute("aria-live", "polite");
   button.addEventListener("click", async () => {
     const value = button.getAttribute("data-copy") || "";
     try {
       await navigator.clipboard.writeText(value);
-      const previous = button.textContent;
-      button.textContent = "Copied";
-      window.setTimeout(() => {
-        button.textContent = previous;
-      }, 1400);
+      button.textContent = chinese ? "已复制" : "Copied";
     } catch {
-      button.textContent = "Copy failed";
-      window.setTimeout(() => {
-        button.textContent = "Copy";
-      }, 1400);
+      button.textContent = chinese ? "复制失败" : "Copy failed";
     }
-  });
-}
-
-const internalLinks = document.querySelectorAll('a[href^="#"]');
-
-for (const link of internalLinks) {
-  link.addEventListener("click", (event) => {
-    const targetId = link.getAttribute("href")?.slice(1);
-    const target = targetId ? document.getElementById(targetId) : null;
-    if (!target) return;
-    event.preventDefault();
-    history.pushState(null, "", `#${targetId}`);
-    target.scrollIntoView({ behavior: "smooth", block: "start" });
+    window.clearTimeout(restoreTimer);
+    restoreTimer = window.setTimeout(() => {
+      button.textContent = original;
+    }, 1400);
   });
 }

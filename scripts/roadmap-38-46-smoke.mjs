@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildIdentity, displayVersion } from '../dist/buildIdentity.js';
@@ -15,9 +14,10 @@ import { composeWorkspaceBriefing } from '../dist/workspaceBriefing.js';
 import { composeVerificationFailureContext } from '../dist/verificationFailureContext.js';
 import { probeLocalService } from '../dist/localServiceProbe.js';
 import { toolNamesForMode } from '../dist/server.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const assertIncludes = (value, item, message) => assert.ok(value.includes(item) || value.some?.((entry) => String(entry).includes(item)), `${message}: ${item}`);
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-roadmap-38-46-'));
+const root = await fixtureDir('codexpro-roadmap-38-46-');
 await fs.mkdir(path.join(root, 'node_modules', 'demo-dep'), { recursive: true });
 await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'fixture-app', dependencies: { 'demo-dep': '^1.2.0' } }, null, 2));
 await fs.writeFile(path.join(root, 'node_modules', 'demo-dep', 'package.json'), JSON.stringify({ name: 'demo-dep', version: '1.2.3', main: 'index.js', types: 'index.d.ts', exports: { '.': { require: './index.js', types: './index.d.ts' } } }, null, 2));
@@ -97,7 +97,7 @@ assert.equal(redirect.status, 302);
 assertIncludes(redirect.warnings, 'Redirect was reported but not followed.', 'probe followed a redirect');
 await new Promise((resolve) => service.close(resolve));
 
-const cliEnv = { ...process.env, CODEXPRO_HOME: await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-profile-home-')) };
+const cliEnv = { ...process.env, CODEXPRO_HOME: await fixtureDir('codexpro-profile-home-') };
 const status = spawnSync(process.execPath, ['scripts/codexpro.mjs', 'status', '--root', root, '--json'], { cwd: path.resolve('.'), env: cliEnv, encoding: 'utf8' });
 assert.equal(status.status, 0, status.stderr);
 assert.equal(JSON.parse(status.stdout).state, 'stopped');

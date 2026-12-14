@@ -10,18 +10,18 @@
     />
     <meta name="robots" content="index, follow" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="CodexPro 中文文档" />
+    <meta property="og:title" content="CodexPro Full 中文文档" />
     <meta property="og:description" content="本地 MCP 桥：默认通过 OpenAI Secure MCP Tunnel 连接 ChatGPT 自定义 MCP App，并保留 ngrok/Cloudflare/Tailscale HTTP 回退。" />
-    <meta property="og:url" content="https://practicalswan.github.io/codexpro/zh.html" />
-    <meta property="og:image" content="https://raw.githubusercontent.com/PracticalSwan/codexpro/main/docs/og.svg" />
+    <meta property="og:url" content="https://practicalswan.github.io/CodexPro-Full/zh.html" />
+    <meta property="og:image" content="https://raw.githubusercontent.com/PracticalSwan/CodexPro-Full/main/docs/og.svg" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="CodexPro 中文文档" />
+    <meta name="twitter:title" content="CodexPro Full 中文文档" />
     <meta name="twitter:description" content="通过 MCP 把 ChatGPT 连接到明确允许的本地仓库，并使用受控编码和验证工具。" />
     <meta name="theme-color" content="#0b1220" />
-    <link rel="canonical" href="https://practicalswan.github.io/codexpro/zh.html" />
-    <link rel="alternate" hreflang="en" href="https://practicalswan.github.io/codexpro/" />
-    <link rel="alternate" hreflang="zh-CN" href="https://practicalswan.github.io/codexpro/zh.html" />
-    <link rel="alternate" hreflang="x-default" href="https://practicalswan.github.io/codexpro/" />
+    <link rel="canonical" href="https://practicalswan.github.io/CodexPro-Full/zh.html" />
+    <link rel="alternate" hreflang="en" href="https://practicalswan.github.io/CodexPro-Full/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://practicalswan.github.io/CodexPro-Full/zh.html" />
+    <link rel="alternate" hreflang="x-default" href="https://practicalswan.github.io/CodexPro-Full/" />
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
@@ -35,7 +35,7 @@
         <a href="#reference">功能</a>
         <a href="#faq">帮助</a>
         <a href="./index.html">English</a>
-        <a class="nav-star" href="https://github.com/PracticalSwan/codexpro"><img src="./star.svg" alt="" aria-hidden="true" />GitHub</a>
+        <a class="nav-star" href="https://github.com/PracticalSwan/CodexPro-Full"><img src="./star.svg" alt="" aria-hidden="true" />GitHub</a>
       </nav>
     </header>
     <main id="top">
@@ -46,7 +46,7 @@
           <p class="hero-lede">在明确授权的项目中检查仓库、受控编辑、运行验证并恢复中断的工作。</p>
           <div class="hero-actions">
             <a class="button primary" href="#quickstart">快速开始</a>
-            <a class="button secondary" href="https://github.com/PracticalSwan/codexpro/releases">发行版</a>
+            <a class="button secondary" href="https://github.com/PracticalSwan/CodexPro-Full/releases">发行版</a>
           </div>
           <div class="hero-proof">
             <span>Windows · Linux · macOS</span>
@@ -59,7 +59,7 @@
             <div class="demo-status"><span class="status-dot" aria-hidden="true"></span><div class="status-label"><strong>你的项目</strong><small>你的账号 · 你的电脑</small></div></div>
             <div class="connection-map">
               <div><span>01</span><strong>本地仓库</strong><p>文件、Git 与项目指令。</p></div>
-              <div><span>02</span><strong>CodexPro</strong><p>经过认证的 MCP 工具。</p></div>
+              <div><span>02</span><strong>CodexPro Full</strong><p>经过认证的 MCP 工具。</p></div>
               <div><span>03</span><strong>ChatGPT</strong><p>OpenAI Secure MCP Tunnel。</p></div>
             </div>
           </div>
@@ -69,8 +69,8 @@
       <section class="section two-col" id="quickstart">
         <div><p class="eyebrow">安装</p><h2>三步完成连接</h2>
           <p><strong>必须使用 Node.js 22 或更高版本。</strong> 不再支持 Node.js 20 及更早版本。推荐仍受维护且已安装最新安全补丁的 Node.js 24 LTS，并需要 Git 和支持自定义 MCP 的 ChatGPT 权限。</p>
-          <div class="install-line" role="group" aria-label="安装命令"><code>npm install -g --engine-strict=true --force=false https://github.com/PracticalSwan/codexpro/releases/download/v0.36.1/codexpro-full-0.36.1.tgz</code><button class="copy-button" data-copy="npm install -g --engine-strict=true --force=false https://github.com/PracticalSwan/codexpro/releases/download/v0.36.1/codexpro-full-0.36.1.tgz">复制</button></div>
-          <p>上述命令直接安装当前稳定版。如需校验后安装，请从 <a href="https://github.com/PracticalSwan/codexpro/releases/latest">最新发行版</a> 下载软件包，<a href="https://github.com/PracticalSwan/codexpro/blob/main/SECURITY.md#verify-release-packages">校验归档文件</a>后再安装该文件。旧版用户请先阅读 <a href="https://github.com/PracticalSwan/codexpro/blob/main/GETTING_STARTED.md#nodejs-compatibility-migration">迁移指南</a>。</p><p><a href="https://github.com/PracticalSwan/codexpro/blob/main/GETTING_STARTED.md">安装与连接指南</a></p>
+          <div class="install-line" role="group" aria-label="安装命令"><code>npm install -g --engine-strict=true --force=false https://github.com/PracticalSwan/CodexPro-Full/releases/download/v0.36.1/codexpro-full-0.36.1.tgz</code><button class="copy-button" data-copy="npm install -g --engine-strict=true --force=false https://github.com/PracticalSwan/CodexPro-Full/releases/download/v0.36.1/codexpro-full-0.36.1.tgz">复制</button></div>
+          <p>上述命令直接安装当前稳定版。如需校验后安装，请从 <a href="https://github.com/PracticalSwan/CodexPro-Full/releases/latest">最新发行版</a> 下载软件包，<a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/SECURITY.md#verify-release-packages">校验归档文件</a>后再安装该文件。旧版用户请先阅读 <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/GETTING_STARTED.md#nodejs-compatibility-migration">迁移指南</a>。</p><p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/GETTING_STARTED.md">安装与连接指南</a></p>
         </div>
         <div class="steps">
           <div class="step"><span>1</span><div><strong>安装</strong><p>运行稳定版安装命令。</p></div></div>
@@ -91,29 +91,29 @@
         <div class="rules">
           <div><strong>检查与编辑</strong><p>搜索、项目上下文、受控变更、Git 审查与可选代码智能。</p></div>
           <div><strong>验证与恢复</strong><p>Bash 输出、测试、持久任务、检查点与 Goals。</p></div>
-          <div id="testing-labs"><strong>测试实验室</strong><p>反事实测试与离线契约场景。 <a href="https://github.com/PracticalSwan/codexpro/blob/main/docs/testing-labs.md">指南</a></p></div>
+          <div id="testing-labs"><strong>测试实验室</strong><p>反事实测试与离线契约场景。 <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/testing-labs.md">指南</a></p></div>
         </div>
-        <p><a href="https://github.com/PracticalSwan/codexpro/blob/main/FEATURES.md">功能参考</a> · <a href="https://github.com/PracticalSwan/codexpro/blob/main/docs/usage-workflows.md">进阶工作流</a></p>
+        <p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/FEATURES.md">功能参考</a> · <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/usage-workflows.md">进阶工作流</a></p>
       </section>
       <section class="section two-col" id="faq">
-        <div><p class="eyebrow">帮助</p><h2>连接与故障排查</h2><p><a href="https://github.com/PracticalSwan/codexpro/blob/main/FAQ_ZH.md">常见问题</a></p></div>
+        <div><p class="eyebrow">帮助</p><h2>连接与故障排查</h2><p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/FAQ_ZH.md">常见问题</a></p></div>
         <div class="rules">
           <div id="chatgpt"><strong>OpenAI Secure MCP Tunnel</strong><p>默认连接无需公开入站 URL。</p></div>
-          <div id="url"><span id="ngrok"></span><span id="cloudflare"></span><strong>HTTP 备选连接</strong><p>ngrok、Cloudflare、Tailscale 与仅本地访问。 <a href="https://github.com/PracticalSwan/codexpro/blob/main/DOMAIN_SETUP.md">连接指南</a></p></div>
+          <div id="url"><span id="ngrok"></span><span id="cloudflare"></span><strong>HTTP 备选连接</strong><p>ngrok、Cloudflare、Tailscale 与仅本地访问。 <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/DOMAIN_SETUP.md">连接指南</a></p></div>
           <div id="stop"><strong>运行管理</strong><p><code>codexpro doctor</code> · <code>codexpro status</code> · <code>codexpro stop</code></p></div>
-          <div id="execute"><strong>交接与上下文导出</strong><p><a href="https://github.com/PracticalSwan/codexpro/blob/main/docs/usage-workflows.md#handoff-workflows">本地工作流</a></p></div>
+          <div id="execute"><strong>交接与上下文导出</strong><p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/usage-workflows.md#handoff-workflows">本地工作流</a></p></div>
         </div>
       </section>
       <section class="section safety">
         <div><p class="eyebrow">信任边界</p><h2>本地访问，明确授权。</h2></div>
-        <div><p>仅使用可信项目与限定目录，保持身份验证开启。CodexPro 不解锁模型、不绕过额度限制，也不提供操作系统级隔离。</p><p><a href="https://github.com/PracticalSwan/codexpro/blob/main/SECURITY.md">安全政策</a></p></div>
+        <div><p>仅使用可信项目与限定目录，保持身份验证开启。CodexPro Full 不解锁模型、不绕过额度限制，也不提供操作系统级隔离。</p><p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/SECURITY.md">安全政策</a></p></div>
       </section>
     </main>
     <footer class="site-footer">
       <span>CodexPro Full · MIT</span>
-      <a href="https://github.com/PracticalSwan/codexpro">GitHub</a>
-      <a href="https://github.com/PracticalSwan/codexpro/blob/main/CONTRIBUTING.md">参与贡献</a>
-      <a href="https://github.com/PracticalSwan/codexpro/blob/main/CHANGELOG.md">更新日志</a>
+      <a href="https://github.com/PracticalSwan/CodexPro-Full">GitHub</a>
+      <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/CONTRIBUTING.md">参与贡献</a>
+      <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/CHANGELOG.md">更新日志</a>
       <a href="./index.html">English</a>
     </footer>
     <script src="./script.js"></script>

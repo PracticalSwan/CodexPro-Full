@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { hasExpandedNativeAccess, type CodexProConfig } from "./config.js";
@@ -22,7 +22,7 @@ export interface GitCommitSummary {
   date: string;
 }
 
-function resolveGitExecutable(config?: CodexProConfig): string | null {
+export function resolveGitExecutable(config?: CodexProConfig): string | null {
   if (config?.gitExecutable) return config.gitExecutable;
   if (process.platform === "win32" && config) {
     try {
@@ -66,20 +66,37 @@ export function gitRuntimeInfo(config?: CodexProConfig): GitRuntimeInfo {
   };
 }
 
-function runGit(config: CodexProConfig, cwd: string, args: string[], maxOutputBytes: number): string {
-  const result = spawnSync(resolveGitExecutable(config) ?? "git", args, {
-    cwd,
+export interface GitProcessOptions { cwd: string; maxBuffer: number; timeoutMs?: number; input?: string; }
+// Every Git invocation, read or write, shares this one spawn site: the executable is the
+// absolute path validated at configuration load or a PATH lookup of the fixed name "git",
+// arguments are a list rather than a shell string, and output stays bounded.
+export function runGitProcess(config: CodexProConfig | undefined, args: string[], options: GitProcessOptions): SpawnSyncReturns<string> {
+  const sep = args.indexOf("--");
+  // Arguments after `--` are literal pathspecs by Git's contract (and
+  // --literal-pathspecs is used where blame reads them), so leading-hyphen
+  // filenames are accepted; user-derived values BEFORE `--` are validated at
+  // their own sites (safeRevision, clamped counts, guard-resolved -C roots).
+  const safeArgs = args;
+  const result = spawnSync(resolveGitExecutable(config) ?? "git", safeArgs, {
+    cwd: options.cwd,
     encoding: "utf8",
-    maxBuffer: maxOutputBytes, timeout: 10_000, windowsHide: true,
-    env: { ...process.env, NO_COLOR: "1" }
+    maxBuffer: options.maxBuffer, timeout: options.timeoutMs ?? 10_000, windowsHide: true,
+    env: { ...process.env, NO_COLOR: "1" },
+    input: options.input
   });
+  return result;
+}
+
+function runGit(config: CodexProConfig, cwd: string, args: string[], maxOutputBytes: number): string {
+  const result = runGitProcess(config, args, { cwd, maxBuffer: maxOutputBytes });
+  // Failure output can echo a remote URL or argument carrying credentials.
   if (result.error) {
-    return `git unavailable or failed: ${result.error.message}`;
+    return redactSensitiveText(`git unavailable or failed: ${result.error.message}`);
   }
   if (result.status !== 0) {
     const stderr = result.stderr?.trim() || "";
     const stdout = result.stdout?.trim() || "";
-    return stderr || stdout || `git exited with status ${result.status}`;
+    return redactSensitiveText(stderr || stdout || `git exited with status ${result.status}`);
   }
   return redactSensitiveText(result.stdout.trim() || "(no output)");
 }
@@ -153,7 +170,7 @@ function fullGitReadScope(config: CodexProConfig, workspace: Workspace, guard: P
     if (!pathIsInside(cwd,target) || path.relative(cwd,target)==="") throw new CodexProError("Git content path is outside the verified repository.");
     try { guard.resolve(workspace,target,{forWrite:true}); } catch { throw new CodexProError("Git content scope contains a blocked or protected path; select an explicitly allowed file."); }
   }
-  return names;
+  return names.map(name => name);
 }
 
 export function gitStatus(config: CodexProConfig, workspace: Workspace, guard?: PathGuard, filePath?: string, staged = false): string {

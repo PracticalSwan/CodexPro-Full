@@ -452,7 +452,7 @@ try {
   ) {
     throw new Error('authenticated onboarding page did not set no-store, no-referrer, and nosniff headers');
   }
-  if (!homeText.includes('CodexPro Local Control') || !homeText.includes('CLI controls') || !homeText.includes('Connect ChatGPT') || !homeText.includes('Runtime guardrails') || !homeText.includes('data-diagnostics-output') || !homeText.includes('/admin/diagnostics')) {
+  if (!homeText.includes('CodexPro Full Local Control') || !homeText.includes('CLI controls') || !homeText.includes('Connect ChatGPT') || !homeText.includes('Runtime guardrails') || !homeText.includes('data-diagnostics-output') || !homeText.includes('/admin/diagnostics')) {
     throw new Error('onboarding page did not include expected admin setup copy');
   }
   if (!homeText.includes('Connection profile') || !homeText.includes('data-profile-form')) {
@@ -464,10 +464,10 @@ try {
   // The o shortcut opens this page. Keep ordinary settings editable and
   // make reviewed local profile selection discoverable without granting
   // a remotely accessible elevation endpoint.
-  for (const expected of ['Edit settings and access profile', 'data-access-profile-choices', 'Current access profile', 'Saved next-launch access profile', 'codexpro settings set --access-profile safe', 'codexpro settings set --access-profile full', 'codexpro settings set --access-profile unrestricted', 'codexpro settings show', 'codexpro settings access', 'Review additional scopes locally']) {
+  for (const expected of ['Edit settings and access profile', 'data-access-profile-choices', 'Current access profile', 'Saved next-launch access profile', 'codexpro settings set --access-profile safe', 'codexpro settings set --access-profile full', 'codexpro settings set --access-profile unrestricted', 'codexpro settings show', 'codexpro settings access', 'Review access locally']) {
     if (!homeText.includes(expected)) throw new Error(`status page omitted profile settings: ${expected}`);
   }
-  if (/name="(?:accessProfile|hostScopeRoots)"/.test(homeText)) throw new Error('remote settings form must not submit access authority');
+  if (/name="(?:accessProfile|hostScopeRoots|unrestrictedHostAccess)"/.test(homeText)) throw new Error('remote settings form must not submit access authority');
   if (!homeText.includes('name="tunnel"') || !homeText.includes('name="write"') || !homeText.includes('name="toolMode"')) {
     throw new Error('simplified onboarding lost an essential policy control');
   }
@@ -540,6 +540,11 @@ try {
     headers: { Authorization: `Bearer ${token}` }
   });
   if ((await profileAfterNonJson.json()).exists !== false) throw new Error('non-JSON request created a profile');
+  const deniedNative = await fetch(baseUrl + '/admin/profile', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'content-type': 'application/json', origin: baseUrl },
+    body: JSON.stringify({ unrestrictedHostAccess: true })
+  });
+  if (deniedNative.status !== 400) throw new Error('Remote Settings accepted native-access preference mutation');
   for (const accessProfile of ['full', 'unrestricted']) {
     const denied = await fetch(`${baseUrl}/admin/profile`, {
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'content-type': 'application/json', origin: baseUrl },
@@ -726,7 +731,7 @@ try {
     const { chromium } = await import(pathToFileURL(process.env.CODEXPRO_SETTINGS_PLAYWRIGHT).href);
     const browser = await chromium.launch({ executablePath: process.env.CODEXPRO_SETTINGS_CHROMIUM || undefined, headless: true });
     try {
-      const context = await browser.newContext({ viewport: {width: 1280, height: 900} });
+      const context = await browser.newContext({ viewport: {width: 1280, height: 900}, colorScheme: "dark" });
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
@@ -738,8 +743,15 @@ try {
       assert.equal(new URL(page.url()).searchParams.has('codexpro_token'), false);
       const oldRevision = await page.locator('[data-profile-form]').getAttribute('data-profile-revision');
       assert.match(oldRevision, /^[a-f0-9]{64}$/);
+      assert.equal(await page.locator('[data-theme-choice]').inputValue(), 'light');
+      assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+      assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
       await page.locator('[data-theme-choice]').selectOption('dark');
-      assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+      await open(page); // Authenticated navigation; raw reload intentionally lacks the removed token.
+      assert.equal(await page.locator('[data-theme-choice]').inputValue(), 'dark');
+      assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark');
+      await page.locator('[data-theme-choice]').selectOption('system');
+      assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark');
       await page.locator('[data-theme-choice]').selectOption('light');
       await page.locator('[data-settings-query]').fill('codegraph');
       assert.equal(await page.locator('[data-access-profile-choices]').isVisible(), false);
@@ -757,7 +769,12 @@ try {
       assert.match(await page.locator('[data-access-command]').textContent(), /--access-profile full/);
       assert.equal((await fs.readFile(localProfileJson.profile_path, 'utf8')).includes('"accessProfile"'), false);
       await page.locator('[data-access-choice]').selectOption('unrestricted');
+      assert.equal(await page.locator('[data-scope-editor]').isVisible(), false);
       assert.equal(await page.locator('[data-scope-paths]').inputValue(), '');
+      await page.locator('[data-prepare-access]').click();
+      const nativeCommand=await page.locator('[data-access-command]').textContent();
+      assert.match(nativeCommand,/--access-profile unrestricted/);
+      assert.doesNotMatch(nativeCommand,/--allow-root|--clear-projects/);
       await page.locator('[data-access-choice]').selectOption('full');
       assert.equal(await page.locator('[data-scope-paths]').inputValue(), realAlternateRoot);
       await page.locator('[data-reset-access]').click();
@@ -831,7 +848,7 @@ try {
       throw new Error(`HTTP handoff mode should not advertise ${hidden}; got ${queryToolNames.join(', ')}`);
     }
   }
-  const toolCardUri = 'ui://widget/codexpro-tool-card-v13.html';
+  const toolCardUri = 'ui://widget/codexpro-tool-card-v14.html';
   for (const visualTool of queryToolNames) {
     if (hasWidgetMeta(queryTools, visualTool, toolCardUri) || hasToolCardStatusMeta(queryTools, visualTool)) {
       throw new Error(`${visualTool} exposed widget metadata while CODEXPRO_TOOL_CARDS is off`);
@@ -943,7 +960,7 @@ try {
     const widget = await client.readResource({ uri: toolCardUri });
     const widgetText = widget.contents?.[0]?.text ?? '';
     const widgetMeta = widget.contents?.[0]?._meta ?? {};
-    for (const required of ['extractStructuredContent', 'renderWorkspace', 'renderBash', 'details class="fold"', 'ui/notifications/tool-result', 'copy-card-output', 'applyHostTheme', 'Result unavailable', 'Connected workspace', 'Verification completed']) {
+    for (const required of ['extractStructuredContent', 'renderWorkspace', 'renderBash', 'details class="fold"', 'ui/notifications/tool-result', 'copy-card-output', 'applyHostTheme', 'Result unavailable', 'Connected workspace', 'Command completed']) {
       if (!widgetText.includes(required)) throw new Error(`HTTP tool-card widget resource missing ${required}`);
     }
     if (widgetText.includes('Waiting for tool result') || widgetText.includes('codexpro-sheen')) {
@@ -1308,7 +1325,7 @@ try {
     if (!bash || bash._meta?.ui?.resourceUri || bash._meta?.['openai/outputTemplate'] || bash._meta?.['openai/toolInvocation/invoking'] || bash._meta?.['openai/toolInvocation/invoked']) {
       throw new Error('HTTP Bash unexpectedly requested a card');
     }
-    if (workspace?._meta?.ui?.resourceUri !== 'ui://widget/codexpro-tool-card-v13.html') throw new Error('HTTP workspace card missing');
+    if (workspace?._meta?.ui?.resourceUri !== 'ui://widget/codexpro-tool-card-v14.html') throw new Error('HTTP workspace card missing');
     const first = await callTool(client, 'bash', {command:"printf 'http-first'",transcript:'full'});
     const second = await callTool(client, 'bash', {command:"printf 'http-second' >&2; exit 7"});
     if (first.structuredContent.stdout !== 'http-first' || second.structuredContent.stderr !== 'http-second' || second.structuredContent.exitCode !== 7 ||
@@ -1380,10 +1397,10 @@ try {
     }
   });
   const logDeadline = Date.now() + 3000;
-  while (!connectionTestStderr.includes('[CodexPro] POST /mcp received') && Date.now() < logDeadline) {
+  while (!connectionTestStderr.includes('[CodexPro Full] POST /mcp received') && Date.now() < logDeadline) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  if (!connectionTestStderr.includes('[CodexPro] POST /mcp received')) {
+  if (!connectionTestStderr.includes('[CodexPro Full] POST /mcp received')) {
     throw new Error(`connection-test did not print request-arrival logs\n${connectionTestStderr}`);
   }
 } finally {

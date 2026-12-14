@@ -11,9 +11,10 @@ import { redactSensitiveText } from "./redact.js";
 import { resolveExecutionBackend } from "./execution/index.js";
 import { terminateHostProcessTree } from "./execution/hostBackend.js";
 import { assertFullAccessSafety, MAX_BASH_COMMAND_UTF16, type SafetyAdvisory } from "./fullAccessSafety.js";
+import { CommandApprovalRequiredError, classifyCommand, bashVerdictPathActive } from "./commandClassification.js";
 export { MAX_BASH_COMMAND_UTF16 };
 
-export type BashRuntimeKind = "native-bash" | "wsl" | "unix-bash" | "docker" | "unavailable";
+export type BashRuntimeKind = "native-bash" | "wsl" | "unix-bash" | "powershell" | "cmd" | "docker" | "unavailable";
 
 export interface BashRuntimeInfo {
   available: boolean;
@@ -173,12 +174,42 @@ function isAllowedPackageScript(command: string): boolean {
   return packageScriptPattern.test(command);
 }
 
-export function assertBashCommandAllowed(config: CodexProConfig, command: string): SafetyAdvisory[] {
+/**
+ * Gate for bash and workspace-process commands. When the verdict path is active
+ * (bashMode "full" with an expanded access profile), classification verdicts
+ * replace the selected hard denies: "require_approval" throws
+ * CommandApprovalRequiredError for the approval infrastructure to catch, and
+ * "hard_deny" throws the same Full Access safety message as before. Safe mode
+ * and legacy-full profiles keep byte-identical hard-deny behavior because the
+ * verdict path is never entered there.
+ *
+ * `invocation.workspacePath` may be the already-resolved invocation cwd or a
+ * lazy resolver producing it; it is only evaluated on the verdict path and lets
+ * the classifier canonicalize literal targets. Callers without a cwd (e.g. the
+ * workspace process manager pre-resolution) omit it.
+ */
+export function assertBashCommandAllowed(
+  config: CodexProConfig,
+  command: string,
+  invocation?: { workspacePath?: string | (() => string) }
+): SafetyAdvisory[] {
   if (config.bashMode === "off") {
     throw new CodexProError("bash tool is disabled. Start with CODEXPRO_BASH_MODE=safe or CODEXPRO_BASH_MODE=full to enable it.");
   }
   validateBashSource(command);
-  const findings = assertFullAccessSafety(command);
+  // The command is analyzed in the dialect of the configured runtime so
+  // PowerShell and CMD syntax is judged as PowerShell and CMD.
+  const dialect = config.bashRuntime === "powershell" ? "ps" : config.bashRuntime === "cmd" ? "cmd" : "sh";
+  if (bashVerdictPathActive(config)) {
+    const workspacePath = typeof invocation?.workspacePath === "function" ? invocation.workspacePath() : invocation?.workspacePath ?? "";
+    const classification = classifyCommand(command, dialect, workspacePath, config);
+    if (classification.verdict === "require_approval") throw new CommandApprovalRequiredError(classification);
+    if (classification.verdict === "hard_deny") {
+      throw new CodexProError("Full Access safety: " + classification.reason + ". Use a guarded exact-file mutation or an ownership-validated cleanup/reviewed maintenance procedure.");
+    }
+    return classification.advisories;
+  }
+  const findings = assertFullAccessSafety(command, dialect);
   if (config.bashMode === "full") return hasExpandedNativeAccess(config.accessProfile) ? findings : [];
 
   const raw = command.trim();
@@ -216,7 +247,7 @@ export function assertBashSession(config: CodexProConfig, sessionId?: string): s
     return config.bashSessionId;
   }
   if (requested !== config.bashSessionId) {
-    throw new CodexProError(`bash session id mismatch. This CodexPro server accepts session_id="${config.bashSessionId}".`);
+    throw new CodexProError(`bash session id mismatch. This CodexPro Full server accepts session_id="${config.bashSessionId}".`);
   }
   return config.bashSessionId;
 }
@@ -355,6 +386,30 @@ function gitForWindowsBashCandidates(env: NodeJS.ProcessEnv): string[] {
 }
 
 export function resolveBashRuntime(config: CodexProConfig, env: NodeJS.ProcessEnv = process.env): BashRuntimeInfo {
+  // Native PowerShell and CMD are first-class Windows runtimes alongside Git Bash,
+  // explicit WSL and POSIX shells. A configured Bash executable belongs to the
+  // Bash-family preferences only; these runtimes use OS discovery.
+  if (process.platform === "win32" && (config.bashRuntime === "powershell" || config.bashRuntime === "cmd")) {
+    const windowsRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+    if (config.bashRuntime === "powershell") {
+      const candidates = [
+        ...commandPaths("pwsh.exe"),
+        path.win32.join(windowsRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+        ...commandPaths("powershell.exe")
+      ];
+      const executable = candidates.map((candidate) => usableExecutableFile(candidate)).find(Boolean);
+      if (executable) return { available: true, executable, runtime: "powershell", source: executable.toLowerCase().includes("system32") ? "system" : "path" };
+      return { available: false, executable: null, runtime: "unavailable", source: "unavailable", error: "CODEXPRO_BASH_RUNTIME=powershell was requested but no PowerShell executable was found." };
+    }
+    const comSpec = env.ComSpec ?? env.COMSPEC ?? path.win32.join(windowsRoot, "System32", "cmd.exe");
+    const executable = usableExecutableFile(comSpec);
+    if (executable) return { available: true, executable, runtime: "cmd", source: "system" };
+    return { available: false, executable: null, runtime: "unavailable", source: "unavailable", error: "CODEXPRO_BASH_RUNTIME=cmd was requested but no cmd.exe was found." };
+  }
+  if (process.platform !== "win32" && (config.bashRuntime === "powershell" || config.bashRuntime === "cmd")) {
+    return { available: false, executable: null, runtime: "unavailable", source: "unavailable", error: "CODEXPRO_BASH_RUNTIME=powershell and cmd are supported only on Windows." };
+  }
+
   if (process.platform !== "win32" && config.bashRuntime === "wsl") {
     return { available: false, executable: null, runtime: "unavailable", source: "unavailable", error: "CODEXPRO_BASH_RUNTIME=wsl is supported only on Windows." };
   }
@@ -416,6 +471,8 @@ export function bashInvocationArgs(runtime: BashRuntimeInfo, command: string): s
   if (runtime.runtime === "native-bash" && command.length > 8_000) {
     throw new CodexProError("Native Windows Bash command exceeds 8,000 UTF-16 code units. Use guarded file edits or an inspected workspace script instead. No command was started.");
   }
+  if (runtime.runtime === "powershell") return ["-NoProfile", "-NonInteractive", "-Command", command];
+  if (runtime.runtime === "cmd") return ["/d", "/s", "/c", command];
   if (runtime.runtime === "wsl" && runtime.executable && /(?:^|[\\/])wsl(?:\.exe)?$/i.test(runtime.executable)) return ["--exec", "bash", "-lc", command];
   return ["-lc", command];
 }
@@ -436,14 +493,15 @@ export function prepareBashInvocation(runtime: BashRuntimeInfo, command: string)
   validateBashSource(command);
   const bytes = Buffer.from(command, "utf8");
   const escapedBound = bytes.length + (command.match(/["\\]/g)?.length ?? 0) + 2;
+  // Framed stdin is a Bash-family bootstrap; PowerShell and CMD always use argv.
   if (runtime.runtime !== "native-bash" || escapedBound <= 8_000) {
     return { args: bashInvocationArgs(runtime, command), transport: "argv" };
   }
   // The bootstrap is internal and constant apart from the decimal byte count.
   // Never interpolate script text into this argument or execute it incrementally.
-  const bootstrap = "IFS= builtin read -r -d '' __codexpro_payload || { builtin printf '%s\\n' 'CodexPro: incomplete command frame' >&2; exit 125; }; " +
+  const bootstrap = "IFS= builtin read -r -d '' __codexpro_payload || { builtin printf '%s\\n' 'CodexPro Full: incomplete command frame' >&2; exit 125; }; " +
     "__codexpro_verify() { local LC_ALL=C; [[ ${#__codexpro_payload} -eq " + bytes.length + " ]]; }; " +
-    "__codexpro_verify || { builtin printf '%s\\n' 'CodexPro: command frame length mismatch' >&2; exit 125; }; " +
+    "__codexpro_verify || { builtin printf '%s\\n' 'CodexPro Full: command frame length mismatch' >&2; exit 125; }; " +
     "unset -f __codexpro_verify; exec </dev/null; builtin eval -- \"$__codexpro_payload\"";
   return { args: ["-lc", bootstrap], input: Buffer.concat([bytes, Buffer.from([0])]), transport: "framed-stdin" };
 }
@@ -571,11 +629,19 @@ export async function runBash(
   guard: PathGuard,
   workspace: Workspace,
   command: string,
-  options: { cwd?: string; timeoutMs?: number; sessionId?: string } = {}
+  options: { cwd?: string; timeoutMs?: number; sessionId?: string; approvedCommand?: { advisories: SafetyAdvisory[] } } = {}
 ): Promise<BashResult> {
   if (!command?.trim()) throw new CodexProError("command is required.");
   const bashSessionId = assertBashSession(config, options.sessionId);
-  const safetyAdvisories = assertBashCommandAllowed(config, command);
+  // Lazy cwd resolver: only evaluated on the verdict path (Full/Unrestricted),
+  // so Safe and legacy-full validation order stays byte-identical. An operator
+  // approval consumed by the caller (bound to this exact command, workspace and
+  // policy) replaces the verdict gate: the advisories still surface.
+  const safetyAdvisories = options.approvedCommand
+    ? options.approvedCommand.advisories
+    : assertBashCommandAllowed(config, command, {
+      workspacePath: () => guard.resolve(workspace, options.cwd ?? ".").absPath
+    });
   const cwdResolved = guard.resolve(workspace, options.cwd ?? ".");
   const cwd = cwdResolved.absPath;
   const timeoutMs = Math.max(1_000, Math.min(options.timeoutMs ?? 30_000, config.maxBashTimeoutMs));
@@ -673,7 +739,7 @@ export async function runBash(
       } else if (killedByOutputLimit) {
         stderr += `\n[codexpro] Command terminated after exceeding ${observedOutputLimit} observed output bytes.`;
       }
-      if (backendHandle.cleanupError) stderr += `\n[codexpro] Docker cleanup warning: ${redactSensitiveText(backendHandle.cleanupError).slice(0, 320)}`;
+      if (backendHandle.cleanupError) stderr += `\n[codexpro] Execution backend reported: ${redactSensitiveText(backendHandle.cleanupError).slice(0, 320)}`;
       const out = trimOutput(
         redactSensitiveText(decodedStdout.text),
         config.maxOutputBytes,

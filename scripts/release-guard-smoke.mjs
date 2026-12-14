@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fixtureDir } from "./smoke-fixtures.mjs";
 
 const root = dirname(fileURLToPath(new URL("../package.json", import.meta.url)));
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -29,16 +29,16 @@ function run(command, args, { cwd, env = {} } = {}) {
   };
 }
 
-const wrongCwd = mkdtempSync(join(tmpdir(), "codexpro-release-guard-"));
+const wrongCwd = await fixtureDir("codexpro-release-guard-");
 
 try {
   const allowed = run(process.execPath, ["scripts/release-guard.mjs"], { cwd: root });
   assert.equal(allowed.status, 0, allowed.output);
-  assert.match(allowed.output, /CodexPro release guard: codexpro-full@\d+\.\d+\.\d+/);
+  assert.match(allowed.output, /CodexPro Full release guard: codexpro-full@\d+\.\d+\.\d+/);
 
   const wrongDirectory = run(process.execPath, [join(root, "scripts/release-guard.mjs")], { cwd: wrongCwd });
   assert.notEqual(wrongDirectory.status, 0, wrongDirectory.output);
-  assert.match(wrongDirectory.output, /Release commands must run from the CodexPro root/);
+  assert.match(wrongDirectory.output, /Release commands must run from the CodexPro Full root/);
 
   const prefixArgs = ["--prefix", root, "run", "release:guard", "--silent"];
   const prefixInvocation = npmCli
@@ -46,7 +46,7 @@ try {
     : run(npm, prefixArgs, { cwd: wrongCwd });
   assert.notEqual(prefixInvocation.status, 0, prefixInvocation.output);
   if (prefixInvocation.output.trim()) {
-    assert.match(prefixInvocation.output, /Release commands must run from the CodexPro root/);
+    assert.match(prefixInvocation.output, /Release commands must run from the CodexPro Full root/);
   }
 
   const packed = run(process.execPath, ["scripts/release-pack.mjs"], { cwd: root });

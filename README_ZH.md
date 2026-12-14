@@ -4,9 +4,9 @@
 
 通过 MCP 将 ChatGPT 连接到本地开发项目。
 
-[![CI](https://img.shields.io/github/actions/workflow/status/PracticalSwan/codexpro/ci.yml?branch=main)](https://github.com/PracticalSwan/codexpro/actions) [![Release](https://img.shields.io/github/v/release/PracticalSwan/codexpro)](https://github.com/PracticalSwan/codexpro/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/PracticalSwan/CodexPro-Full/ci.yml?branch=main)](https://github.com/PracticalSwan/CodexPro-Full/actions) [![Release](https://img.shields.io/github/v/release/PracticalSwan/CodexPro-Full)](https://github.com/PracticalSwan/CodexPro-Full/releases)
 
-[English](README.md) · [网站](https://practicalswan.github.io/codexpro/zh.html) · [MIT 许可](LICENSE)
+[English](README.md) · [网站](https://practicalswan.github.io/CodexPro-Full/zh.html) · [MIT 许可](LICENSE)
 
 CodexPro Full 在你的电脑上运行，让兼容的 ChatGPT 会话访问明确授权的项目。默认通过 OpenAI Secure MCP Tunnel 传输请求，文件操作和命令在本地执行。
 
@@ -21,7 +21,7 @@ CodexPro Full 在你的电脑上运行，让兼容的 ChatGPT 会话访问明确
 
 **必须使用 Node.js 22 或更高版本**，并安装 npm、Git（代码仓库工作流），同时具备 ChatGPT 自定义 MCP 权限。支持 Windows、Linux 和 macOS；实际验证范围见安装指南。
 
-1. 按照[安装指南（英文）](GETTING_STARTED.md)安装 [最新发行版](https://github.com/PracticalSwan/codexpro/releases/latest)并配置 OpenAI 隧道。
+1. 按照[安装指南（英文）](GETTING_STARTED.md)安装 [最新发行版](https://github.com/PracticalSwan/CodexPro-Full/releases/latest)并配置 OpenAI 隧道。
 2. 在项目目录运行 `codexpro start`。
 3. 在 ChatGPT 中连接隧道并打开工作区。
 

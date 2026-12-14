@@ -18,14 +18,14 @@ For isolated local connector testing:
 npm run connect:local -- --root /path/to/test/repo
 ```
 
-Use a disposable test workspace, not a live user-owned runtime. See [development workflow](https://github.com/PracticalSwan/codexpro/blob/main/docs/agentic/DEVELOPMENT_WORKFLOW.md) for risk-specific checks.
+Use a disposable test workspace, not a live user-owned runtime. See [development workflow](https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/agentic/DEVELOPMENT_WORKFLOW.md) for risk-specific checks.
 
 ## Build from source
 
 To install a local development build instead of a published release:
 
 ```bash
-git clone https://github.com/PracticalSwan/codexpro.git
+git clone https://github.com/PracticalSwan/CodexPro-Full.git
 cd codexpro
 npm ci
 npm run build

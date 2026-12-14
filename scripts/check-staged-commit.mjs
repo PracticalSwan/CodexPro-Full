@@ -57,7 +57,7 @@ for (const line of patch.split(/\r?\n/)) {
   addedLine += 1;
 }
 if (failures.length) {
-  console.error('CodexPro staged-commit safety gate blocked git_commit:');
+  console.error('CodexPro Full staged-commit safety gate blocked git_commit:');
   for (const failure of [...new Set(failures)]) console.error(`- ${failure}`);
   process.exit(2);
 }

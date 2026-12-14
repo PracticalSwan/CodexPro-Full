@@ -2,8 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 async function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -17,8 +17,8 @@ async function getFreePort() {
   });
 }
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-doctor-smoke-'));
-const home = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-doctor-home-'));
+const root = await fixtureDir('codexpro-doctor-smoke-');
+const home = await fixtureDir('codexpro-doctor-home-');
 let invalidRoot;
 try {
   const port = await getFreePort();
@@ -53,7 +53,7 @@ try {
   }
 
   const output = `${result.stdout}\n${result.stderr}`;
-  for (const expected of ['CodexPro doctor', 'Node', 'Build artifacts', 'Local port', 'Ready']) {
+  for (const expected of ['CodexPro Full doctor', 'Node', 'Build artifacts', 'Local port', 'Ready']) {
     if (!output.includes(expected)) {
       throw new Error(`doctor output missing ${expected}\n${output}`);
     }
@@ -99,7 +99,7 @@ try {
     await new Promise((resolve, reject) => busyServer.close((error) => error ? reject(error) : resolve()));
   }
 
-  invalidRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-doctor-invalid-'));
+  invalidRoot = await fixtureDir('codexpro-doctor-invalid-');
   const invalidRealRoot = await fs.realpath(invalidRoot);
   const invalidId = createHash('sha256').update(invalidRealRoot).digest('hex').slice(0, 24);
   await fs.mkdir(path.join(home, 'profiles'), { recursive: true });

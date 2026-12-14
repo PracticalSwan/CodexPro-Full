@@ -2,14 +2,14 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import type { Workspace } from "../guard.js";
+import { captureWorkspaceRootIdentity, assertWorkspaceRootIdentity, type Workspace } from "../guard.js";
+import { runGitProcess } from "../gitOps.js";
 import type { GoalIsolation, GoalRecord } from "./types.js";
 import type { CodexProConfig } from "../config.js";
 import type { GoalStore } from "./store.js";
 
-function git(cwd: string, args: string[], max = 4_000_000): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: max, windowsHide: true, env: { ...process.env, NO_COLOR: "1" } });
+function git(config: CodexProConfig | undefined, cwd: string, args: string[], max = 4_000_000): string {
+  const result = runGitProcess(config, args, { cwd, maxBuffer: max, timeoutMs: config?.maxOperationDurationMs });
   if (result.error || result.status !== 0) throw new Error(result.stderr?.trim() || result.stdout?.trim() || result.error?.message || `git ${args[0]} failed`);
   return String(result.stdout ?? "");
 }
@@ -20,6 +20,7 @@ function samePath(a: string,b: string): boolean { const left=canonical(a),right=
 // internal worktree before allowing the worker or review path to read it.
 export function verifyFullGoalIsolation(config: CodexProConfig, store: GoalStore, record: GoalRecord): string {
   if (!record.isolation || !/^ws_[a-f0-9]{24}$/.test(record.workspaceId)) throw new Error("Goal isolation identity is unavailable.");
+  assertWorkspaceRootIdentity({root:record.isolation.root},record.isolation.rootIdentity);
   const stateRoot = fs.realpathSync.native(config.goalDir);
   const storeRoot = fs.realpathSync.native(store.baseDir);
   const expectedRoot = path.join(storeRoot, "worktrees", path.basename(store.worktreeDir(record.id)));
@@ -61,36 +62,38 @@ function dirtyEvidence(root:string,paths:string[]):string{
   return hash.digest("hex");
 }
 
-export async function sourceGitState(workspace: Workspace): Promise<SourceGitState> {
-  const top=git(workspace.root,["rev-parse","--show-toplevel"]).trim();
+export async function sourceGitState(workspace: Workspace, config?: CodexProConfig): Promise<SourceGitState> {
+  const top=git(config,workspace.root,["rev-parse","--show-toplevel"]).trim();
   if (!samePath(top,workspace.root)) throw new Error("Goal execution currently requires the workspace root to be the Git repository root.");
-  const head=git(workspace.root,["rev-parse","HEAD"]).trim();
-  const status=git(workspace.root,["status","--porcelain=v1","-z","--untracked-files=all"]);
+  const head=git(config,workspace.root,["rev-parse","HEAD"]).trim();
+  const status=git(config,workspace.root,["status","--porcelain=v1","-z","--untracked-files=all"]);
   const dirtyPaths=statusPaths(status);
   const evidence=dirtyEvidence(workspace.root,dirtyPaths);
   return { head, fingerprint:createHash("sha256").update(head).update("\0").update(status).update("\0").update(evidence).digest("hex"), dirtyPaths };
 }
 
-export async function createIsolatedExecution(store: GoalStore, workspace: Workspace, goalId: string, source: SourceGitState): Promise<GoalIsolation> {
+export async function createIsolatedExecution(store: GoalStore, workspace: Workspace, goalId: string, source: SourceGitState, config?: CodexProConfig): Promise<GoalIsolation> {
   const root=store.worktreeDir(goalId);
   if (fs.existsSync(root)) throw new Error(`Goal isolation already exists: ${goalId}`);
   await fsp.mkdir(path.dirname(root),{recursive:true,mode:0o700});
-  git(workspace.root,["worktree","add","--detach",root,source.head]);
-  const isolationHead=git(root,["rev-parse","HEAD"]).trim();
+  git(config,workspace.root,["worktree","add","--detach",root,source.head]);
+  const isolationHead=git(config,root,["rev-parse","HEAD"]).trim();
   if (isolationHead!==source.head) {
-    try { git(workspace.root,["worktree","remove","--force",root]); } catch {}
+    try { git(config,workspace.root,["worktree","remove","--force",root]); } catch {}
     throw new Error("Goal isolation HEAD did not match the approved source HEAD.");
   }
-  return { root:canonical(root), sourceHead:source.head, createdAt:new Date().toISOString() };
+  const canonicalRoot=canonical(root);
+  return { root:canonicalRoot, rootIdentity:captureWorkspaceRootIdentity({root:canonicalRoot}), sourceHead:source.head, createdAt:new Date().toISOString() };
 }
 
-export async function removeIsolatedExecution(workspace: Workspace, isolation: GoalIsolation): Promise<void> {
+export async function removeIsolatedExecution(workspace: Workspace, isolation: GoalIsolation, config?: CodexProConfig): Promise<void> {
   if (!fs.existsSync(isolation.root)) return;
-  git(workspace.root,["worktree","remove","--force",isolation.root]);
+  assertWorkspaceRootIdentity({root:isolation.root},isolation.rootIdentity);
+  git(config,workspace.root,["worktree","remove","--force",isolation.root]);
 }
 
-export function goalPlatformStatus(goalDir: string): { available: boolean; detail: string } {
-  const version=spawnSync("git",["--version"],{encoding:"utf8",windowsHide:true});
+export function goalPlatformStatus(goalDir: string, config?: CodexProConfig): { available: boolean; detail: string } {
+  const version=runGitProcess(config,["--version"],{cwd:process.cwd(),maxBuffer:65_536});
   if (version.error||version.status!==0) return {available:false,detail:"Git is unavailable; Goal worktrees require Git."};
   let probe=path.resolve(goalDir);
   while (!fs.existsSync(probe)) {

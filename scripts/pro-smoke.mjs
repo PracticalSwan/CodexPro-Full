@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 function run(args, options = {}) {
   const result = spawnSync(process.execPath, args, {
@@ -27,18 +27,18 @@ function runFail(args, options = {}) {
   return result;
 }
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-pro-smoke-'));
+const root = await fixtureDir('codexpro-pro-smoke-');
 const codexproCli = path.resolve('scripts/codexpro.mjs');
 await fs.writeFile(path.join(root, 'README.md'), '# Demo\n', 'utf8');
 await fs.writeFile(path.join(root, 'demo.txt'), 'alpha\nbeta\n', 'utf8');
 
 run(['scripts/pro-bundle.mjs', `--root=${root}`, '--path=demo.txt', '--max-files', '4', '--max-total-bytes', '80000']);
 const proContext = await fs.readFile(path.join(root, '.ai-bridge', 'pro-context.md'), 'utf8');
-if (!proContext.includes('CodexPro Context Bundle') || !proContext.includes('demo.txt')) {
+if (!proContext.includes('CodexPro Full Context Bundle') || !proContext.includes('demo.txt')) {
   throw new Error('pro context bundle did not include expected content');
 }
 
-const selectedRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-pro-selected-'));
+const selectedRoot = await fixtureDir('codexpro-pro-selected-');
 await fs.writeFile(path.join(selectedRoot, 'README.md'), '# Selected\n', 'utf8');
 await fs.writeFile(path.join(selectedRoot, 'demo.txt'), 'selected only\n', 'utf8');
 run([
@@ -83,7 +83,7 @@ if (!proApplyEvents.some((event) => event.source_file === planFile)) {
   throw new Error(`pro apply logged the wrong source file\n${executionLog}`);
 }
 
-const missingRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-pro-missing-'));
+const missingRoot = await fixtureDir('codexpro-pro-missing-');
 runFail(['scripts/pro-apply.mjs', `--root=${missingRoot}`, '--file=missing-plan.md'], { env: { ...process.env, CODEXPRO_CALLER_CWD: missingRoot } });
 try {
   await fs.stat(path.join(missingRoot, '.ai-bridge'));

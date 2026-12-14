@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../dist/config.js';
 import { PathGuard, WorkspaceManager } from '../dist/guard.js';
 import { discoverTrustedChecks, runChecks, verificationRoutingHint, verifyChanges } from '../dist/checksOps.js';
 import { parseTestOutput } from '../dist/testResultOps.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-checks-smoke-'));
+const root = await fixtureDir('codexpro-checks-smoke-');
 const envKeys = ['CODEXPRO_ROOT','CODEXPRO_ALLOWED_ROOTS','CODEXPRO_BASH_MODE','CODEXPRO_ALLOW_NO_HTTP_TOKEN'];
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
 process.env.CODEXPRO_ROOT = root;

@@ -20,15 +20,15 @@ assert(!JSON.stringify(introduced).includes('abcdefghijklmnopqrstuvwxyz'));
 assert.equal(introducedSecretFindings('', old).length, 1);
 import fs from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from '../dist/config.js';
 import { PathGuard } from '../dist/guard.js';
 import { editTextFile, writeTextFile } from '../dist/fsOps.js';
 import { preflightChanges } from '../dist/preflightOps.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
-const tempRoot=await fs.mkdtemp(path.join(os.tmpdir(),'codexpro-secret-baseline-'));
+const tempRoot=await fixtureDir('codexpro-secret-baseline-');
 const root=realpathSync.native(tempRoot); // Match WorkspaceManager's canonical root identity.
 try {
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'});

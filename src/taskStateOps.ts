@@ -2,10 +2,11 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import type { CodexProConfig } from "./config.js";
-import { PathGuard, type Workspace } from "./guard.js";
+import { PathGuard, captureWorkspaceRootIdentity, assertWorkspaceRootIdentity, type Workspace } from "./guard.js";
 import { captureSourceIdentity, captureBranchIdentity, type SourceIdentity } from "./sourceEvidence.js";
 import { readTextFile } from "./fsOps.js";
 import { hasSecretValue, redactSensitiveText } from "./redact.js";
+import { readStateJson } from "./stateRecord.js";
 
 export interface TaskSnapshotInput {
   goal: string;
@@ -16,6 +17,7 @@ export interface TaskSnapshotInput {
 }
 export interface TaskSnapshotIdentity {
   workspaceId: string;
+  workspaceRootIdentity?: string;
   branch_sha256: string | null;
   source: SourceIdentity;
   policy_sha256: string;
@@ -40,6 +42,7 @@ export function taskPolicyFingerprint(config: CodexProConfig, policyDocumentSha?
 
 // Captured by the server, never accepted as a caller-supplied proof.
 export async function captureTaskIdentity(config: CodexProConfig, guard: PathGuard, workspace: Workspace, inspected: string[], policyDocumentSha?: string): Promise<TaskSnapshotIdentity> {
+  const workspaceRootIdentity = captureWorkspaceRootIdentity(workspace);
   const files: TaskSnapshotIdentity["files"] = [];
   let filesComplete = inspected.length <= 128;
   for (const file of [...new Set(inspected)].slice(0, 128)) {
@@ -48,10 +51,14 @@ export async function captureTaskIdentity(config: CodexProConfig, guard: PathGua
       files.push({ path: read.path, sha256: read.sha256 });
     } catch { filesComplete = false; }
   }
+  const branch = captureBranchIdentity(workspace.root, config.gitExecutable);
+  const source = captureSourceIdentity(workspace.root, config.gitExecutable);
+  assertWorkspaceRootIdentity(workspace, workspaceRootIdentity);
   return {
     workspaceId: workspace.id,
-    branch_sha256: captureBranchIdentity(workspace.root, config.gitExecutable),
-    source: captureSourceIdentity(workspace.root, config.gitExecutable),
+    workspaceRootIdentity,
+    branch_sha256: branch,
+    source,
     policy_sha256: taskPolicyFingerprint(config, policyDocumentSha),
     policyFingerprintVersion: 2,
     files, filesComplete
@@ -62,7 +69,12 @@ export async function assessTaskFreshness(snapshot: TaskSnapshot, config: CodexP
   const previous = snapshot.identity;
   if (!previous) return "unknown";
   if (previous.workspaceId !== workspace.id) return "stale";
+  if (!previous.workspaceRootIdentity || !/^[a-f0-9]{64}$/.test(previous.workspaceRootIdentity)) return "unknown";
+  try {
+    if (captureWorkspaceRootIdentity(workspace) !== previous.workspaceRootIdentity) return "stale";
+  } catch { return "unknown"; }
   const current = await captureTaskIdentity(config, guard, workspace, previous.files.map(file => file.path), policyDocumentSha);
+  if (current.workspaceRootIdentity !== previous.workspaceRootIdentity) return "stale";
   if (previous.policyFingerprintVersion === 2 && previous.policy_sha256 !== current.policy_sha256) return "stale";
   if (previous.branch_sha256 && current.branch_sha256 && previous.branch_sha256 !== current.branch_sha256) return "stale";
   for (const key of ["head_sha", "working_tree_sha256"] as const) {
@@ -102,9 +114,7 @@ export class TaskStateStore {
     if (!/^task_[A-Za-z0-9-]{1,80}$/.test(id)) throw new Error(`Invalid task snapshot id: ${id}`);
     try {
       const file = path.join(this.options.baseDir, id + ".json");
-      const stat = await fsp.lstat(file);
-      if (!stat.isFile() || stat.size > 1_000_000) throw new Error("Invalid task snapshot file.");
-      const value = JSON.parse(await fsp.readFile(file, "utf8")) as TaskSnapshot;
+      const value = await readStateJson(file, 1_000_000) as TaskSnapshot;
       if (value.schemaVersion !== 1 || value.id !== id || typeof value.goal !== "string" || ![value.filesInspected, value.verification, value.decisions, value.remainingWork].every(Array.isArray)) throw new Error("Invalid task snapshot schema or identity.");
       if (value.identity && (!value.identity.source || !Array.isArray(value.identity.files) || value.identity.files.length > 128 || !value.identity.files.every(file => typeof file.path === "string" && /^[a-f0-9]{64}$/.test(file.sha256)))) throw new Error("Invalid task source identity.");
       return value;

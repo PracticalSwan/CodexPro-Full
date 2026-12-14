@@ -85,7 +85,7 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(dockerNames(workspace.id).length, 0, 'output-limited container leaked');
 
-  const operations = new OperationManager(new OperationStore({ baseDir: opDir, maxReceipts: 64 }), workspace.id);
+  const operations = new OperationManager(new OperationStore({ baseDir: opDir, maxReceipts: 64 }), workspace);
   manager = new WorkspaceProcessManager({ config, guard, workspace, operationManager: operations, maxProcesses: 2 });
   const proc = await manager.start({ command: 'printf ready; sleep 30' });
   assert.match(proc.id, /^proc_/);

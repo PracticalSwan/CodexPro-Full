@@ -116,7 +116,7 @@ export class CodeGraphProvider implements AnalysisProvider {
   constructor(private readonly config:CodexProConfig){}
   async availability(workspace:{id:string;root:string}){
     if(!this.config.codeGraphEnabled) return {available:false,detail:"CodeGraph integration is disabled."};
-    if(!resolveCodeGraphExecutable(this.config)) return {available:false,detail:"CodeGraph executable is unavailable; CodexPro will not install it automatically."};
+    if(!resolveCodeGraphExecutable(this.config)) return {available:false,detail:"CodeGraph executable is unavailable; CodexPro Full will not install it automatically."};
     try {
       if (syncingRoots.has(rootKey(workspace.root))) return {available:false,detail:"CodeGraph index sync is in progress."};
       const status = await readStatus(this.config, workspace.root);
@@ -135,7 +135,7 @@ export class CodeGraphProvider implements AnalysisProvider {
 
 export async function syncCodeGraph(config:CodexProConfig,workspace:{id:string;root:string}){
   if(!config.codeGraphEnabled) throw new Error("CodeGraph integration is disabled.");
-  if(!resolveCodeGraphExecutable(config)) throw new Error("CodeGraph executable is unavailable; CodexPro will not install it automatically.");
+  if(!resolveCodeGraphExecutable(config)) throw new Error("CodeGraph executable is unavailable; CodexPro Full will not install it automatically.");
   const key = rootKey(workspace.root);
   if (syncingRoots.has(key)) throw new Error("CodeGraph sync is already in progress for this workspace.");
   syncingRoots.add(key);

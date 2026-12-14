@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fixtureDir } from './smoke-fixtures.mjs';
 import { discoverSkillInventory, loadSkill } from '../dist/capabilitiesOps.js';
 
 async function writeSkill(root, relativeDir, name, description, heading) {
@@ -25,12 +26,15 @@ function onlySkill(inventory, name) {
   return matches[0];
 }
 
-const workspaceRootRaw = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-skill-workspace-'));
-const homeRootRaw = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-skill-home-'));
+const workspaceRootRaw = await fixtureDir('codexpro-skill-workspace-');
+const homeRootRaw = await fixtureDir('codexpro-skill-home-');
 const workspaceRoot = await fs.realpath(workspaceRootRaw);
 const homeRoot = await fs.realpath(homeRootRaw);
+// One Codex home: user Codex skills and the plugin cache scan the configured codexDir,
+// never the process home of whoever happens to run the suite.
+const codexDir = path.join(homeRoot, '.codex');
 
-try {
+{
   await writeSkill(workspaceRoot, path.join('.codex', 'skills', 'smoke-skill'), 'smoke-skill', 'Preferred workspace skill.', 'Workspace Codex Skill');
   await writeSkill(workspaceRoot, path.join('.agents', 'skills', 'smoke-skill'), 'smoke-skill', 'Suppressed workspace duplicate.', 'Workspace Agents Duplicate');
   await writeSkill(homeRoot, path.join('.codex', 'skills', 'smoke-skill'), 'smoke-skill', 'Suppressed user duplicate.', 'User Duplicate');
@@ -47,13 +51,22 @@ try {
     path.join(homeRoot, '.codex', 'skills', 'linked-skill'),
     process.platform === 'win32' ? 'junction' : 'dir'
   );
+  // Contained links stay discoverable; links escaping their source scope must be
+  // excluded (and counted by the inventory) instead of being followed silently.
+  const containedTarget = path.join(homeRootRaw, '.cc-switch', 'skills', 'contained-skill');
+  await writeSkill(homeRoot, path.join('.cc-switch', 'skills', 'contained-skill'), 'contained-skill', 'Link target inside the user home.', 'Contained Skill');
+  await fs.symlink(containedTarget, path.join(homeRoot, '.codex', 'skills', 'contained-link'), process.platform === 'win32' ? 'junction' : 'dir');
+  await writeSkill(homeRoot, 'escape-staging', 'escape-skill', 'Target outside the workspace scope.', 'Escaped Workspace Skill');
+  await fs.symlink(path.join(homeRoot, 'escape-staging'), path.join(workspaceRoot, '.codex', 'skills', 'escape-link'), process.platform === 'win32' ? 'junction' : 'dir');
+  await writeSkill(workspaceRoot, 'user-escape-staging', 'user-escape-skill', 'Target outside the user home scope.', 'Escaped User Skill');
+  await fs.symlink(path.join(workspaceRoot, 'user-escape-staging'), path.join(homeRoot, '.codex', 'skills', 'user-escape-link'), process.platform === 'win32' ? 'junction' : 'dir');
 
   const workspace = {
     id: 'skill-precedence-smoke',
     root: workspaceRoot,
     openedAt: new Date().toISOString()
   };
-  const discoveryOptions = { includeGlobal: true, maxSkills: 50, homeDir: homeRootRaw };
+  const discoveryOptions = { includeGlobal: true, maxSkills: 50, homeDir: homeRootRaw, codexDir };
   const inventory = await discoverSkillInventory(workspace, discoveryOptions);
 
   const workspaceWinner = onlySkill(inventory, 'smoke-skill');
@@ -76,26 +89,43 @@ try {
     throw new Error(`symlinked user skill was not discovered through its real directory: ${JSON.stringify(linkedSkill)}`);
   }
 
-  const loadedWorkspace = await loadSkill(workspace, { name: 'smoke-skill', maxSkills: 50, homeDir: homeRoot });
+  const containedLinkedSkill = onlySkill(inventory, 'contained-skill');
+  if (containedLinkedSkill.source !== 'user') {
+    throw new Error(`contained user link was not followed: ${JSON.stringify(containedLinkedSkill)}`);
+  }
+
+  const escapedNames = new Set(['escape-skill', 'user-escape-skill']);
+  const escapedFound = inventory.filter((skill) => escapedNames.has(skill.name));
+  if (escapedFound.length) {
+    throw new Error(`links escaping their source scope were followed: ${JSON.stringify(escapedFound)}`);
+  }
+
+  const loadedWorkspace = await loadSkill(workspace, { name: 'smoke-skill', maxSkills: 50, homeDir: homeRoot, codexDir });
   if (!loadedWorkspace.text.includes('# Workspace Codex Skill')) {
     throw new Error(`name-only load did not choose the workspace winner: ${loadedWorkspace.skill.path}`);
   }
 
-  const loadedUser = await loadSkill(workspace, { name: 'global-smoke-skill', maxSkills: 50, homeDir: homeRoot });
+  const loadedUser = await loadSkill(workspace, { name: 'global-smoke-skill', maxSkills: 50, homeDir: homeRoot, codexDir });
   if (!loadedUser.text.includes('# User Global Preferred Skill')) {
     throw new Error(`name-only load did not choose the user winner: ${loadedUser.skill.path}`);
   }
 
-  const loadedLinkedSkill = await loadSkill(workspace, { name: 'linked-skill', maxSkills: 50, homeDir: homeRoot });
+  const loadedLinkedSkill = await loadSkill(workspace, { name: 'linked-skill', maxSkills: 50, homeDir: homeRoot, codexDir });
   if (!loadedLinkedSkill.text.includes('# Symlinked User Skill')) {
     throw new Error(`name-only load did not follow the symlinked skill directory: ${loadedLinkedSkill.skill.path}`);
+  }
+
+  const loadedContainedSkill = await loadSkill(workspace, { name: 'contained-skill', maxSkills: 50, homeDir: homeRoot, codexDir });
+  if (!loadedContainedSkill.text.includes('# Contained Skill')) {
+    throw new Error(`name-only load did not follow the contained user link: ${loadedContainedSkill.skill.path}`);
   }
 
   const loadedPluginOverride = await loadSkill(workspace, {
     name: 'global-smoke-skill',
     source: 'plugin',
     maxSkills: 50,
-    homeDir: homeRoot
+    homeDir: homeRoot,
+    codexDir
   });
   if (!loadedPluginOverride.text.includes('# Plugin Global Duplicate')) {
     throw new Error(`source override did not load the suppressed plugin copy: ${loadedPluginOverride.skill.path}`);
@@ -105,14 +135,23 @@ try {
     name: 'smoke-skill',
     path: '$WORKSPACE/.agents/skills/smoke-skill/SKILL.md',
     maxSkills: 50,
-    homeDir: homeRoot
+    homeDir: homeRoot,
+    codexDir
   });
   if (!loadedPathOverride.text.includes('# Workspace Agents Duplicate')) {
     throw new Error(`path override did not load the suppressed workspace copy: ${loadedPathOverride.skill.path}`);
   }
 
+  // The run-owned fixture cleanup fails closed on links anywhere in the tree:
+  // unlink the intentional precedence-test links before the exit hook fires.
+  for (const linked of [
+    path.join(homeRoot, '.codex', 'skills', 'contained-link'),
+    path.join(homeRoot, '.codex', 'skills', 'linked-skill'),
+    path.join(workspaceRoot, '.codex', 'skills', 'escape-link'),
+    path.join(homeRoot, '.codex', 'skills', 'user-escape-link')
+  ]) {
+    await fs.rm(linked, { force: true }).catch(() => {});
+  }
+
   console.log('✓ skill precedence smoke test passed');
-} finally {
-  await fs.rm(workspaceRoot, { recursive: true, force: true });
-  await fs.rm(homeRoot, { recursive: true, force: true });
 }

@@ -2,9 +2,12 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+
+
+import { sameRegularFileSnapshot } from "../guard.js";
 import { redactSensitiveText } from "../redact.js";
 import type { OperationReceipt, OperationSummary } from "./types.js";
+import { readStateJson, assertStateRecordKey, withStateRecordLock, writeStateJsonAtomic } from "../stateRecord.js";
 
 export interface OperationStoreOptions {
   baseDir?: string;
@@ -13,9 +16,11 @@ export interface OperationStoreOptions {
 
 const DEFAULT_RECEIPTS = 256;
 const MAX_RECEIPT_BYTES = 16_384;
+const MAX_RETIRED_KEYS = 8192;
+const MAX_RETIRED_BYTES = 600_000;
 
 function safeSegment(value: string, label: string): string {
-  if (!/^[A-Za-z0-9._-]{1,128}$/.test(value)) throw new Error(`Invalid ${label}.`);
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(value) || value.endsWith(".")) throw new Error(`Invalid ${label}.`);
   return value;
 }
 
@@ -62,13 +67,24 @@ export function sanitizeOperationSummary(summary: OperationSummary | undefined):
 }
 
 function sanitizeReceipt(receipt: OperationReceipt): OperationReceipt {
+  if (!["started", "completed", "failed"].includes(receipt.state) ||
+      typeof receipt.kind !== "string" || !receipt.kind.trim() ||
+      typeof receipt.startedAt !== "string" || !Number.isFinite(Date.parse(receipt.startedAt)) ||
+      typeof receipt.updatedAt !== "string" || !Number.isFinite(Date.parse(receipt.updatedAt))) {
+    throw new Error("Malformed operation receipt.");
+  }
+  if (receipt.workspaceRootIdentity !== undefined && (typeof receipt.workspaceRootIdentity !== "string" || !/^[a-f0-9]{64}$/.test(receipt.workspaceRootIdentity))) throw new Error("Invalid operation workspace root identity.");
+  if (receipt.idempotencyKeyHash !== undefined && (typeof receipt.idempotencyKeyHash !== "string" || !/^[a-f0-9]{64}$/.test(receipt.idempotencyKeyHash))) throw new Error("Invalid operation idempotency hash.");
+  if (receipt.intentHash !== undefined && (typeof receipt.intentHash !== "string" || !/^[a-f0-9]{64}$/.test(receipt.intentHash) || !receipt.idempotencyKeyHash)) throw new Error("Invalid operation intent hash.");
   return {
     schemaVersion: 1,
     id: safeSegment(receipt.id, "operation id"),
     workspaceId: safeSegment(receipt.workspaceId, "workspace id"),
+    ...(receipt.workspaceRootIdentity !== undefined ? { workspaceRootIdentity: receipt.workspaceRootIdentity } : {}),
     kind: safeText(receipt.kind, 80),
     state: receipt.state,
-    ...(receipt.idempotencyKeyHash && /^[a-f0-9]{64}$/i.test(receipt.idempotencyKeyHash) ? { idempotencyKeyHash: receipt.idempotencyKeyHash.toLowerCase() } : {}),
+    ...(receipt.idempotencyKeyHash ? { idempotencyKeyHash: receipt.idempotencyKeyHash } : {}),
+    ...(receipt.intentHash ? { intentHash: receipt.intentHash } : {}),
     startedAt: receipt.startedAt,
     updatedAt: receipt.updatedAt,
     ...(receipt.summary ? { summary: sanitizeOperationSummary(receipt.summary) } : {}),
@@ -92,35 +108,58 @@ export class OperationStore {
     return path.join(this.workspaceDir(workspaceId), `${safeSegment(id, "operation id")}.json`);
   }
 
+  async transaction<T>(workspaceId: string, task: (save: (receipt: OperationReceipt) => Promise<OperationReceipt>) => Promise<T>): Promise<T> {
+    return withStateRecordLock(path.join(this.workspaceDir(workspaceId), ".receipt.lock"), async (assertOwned) =>
+      task(async receipt => {
+        if (receipt.workspaceId !== workspaceId) throw new Error("Receipt transaction workspace mismatch.");
+        await assertOwned();
+        return this.saveLocked(receipt, assertOwned);
+      }));
+  }
+
   async save(receipt: OperationReceipt): Promise<OperationReceipt> {
+    return this.transaction(receipt.workspaceId, save => save(receipt));
+  }
+
+  private async saveLocked(receipt: OperationReceipt, assertOwned: () => Promise<void>): Promise<OperationReceipt> {
     const safe = sanitizeReceipt(receipt);
-    const dir = this.workspaceDir(safe.workspaceId);
-    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
     const target = this.receiptPath(safe.workspaceId, safe.id);
-    const json = `${JSON.stringify(safe)}\n`;
-    if (Buffer.byteLength(json, "utf8") > MAX_RECEIPT_BYTES) throw new Error("Operation receipt exceeded bounded storage limit.");
-    const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-    await fsp.writeFile(temp, json, { encoding: "utf8", mode: 0o600 });
-    try {
-      await fsp.rename(temp, target);
-    } catch (error) {
-      try { await fsp.rm(temp, { force: true }); } catch {}
+    await writeStateJsonAtomic(target, safe, MAX_RECEIPT_BYTES, assertOwned);
+    await this.prune(safe.workspaceId, safe.id, assertOwned);
+    return safe;
+  }
+
+  private retiredPath(workspaceId: string): string {
+    return path.join(this.workspaceDir(workspaceId), ".retired-keys");
+  }
+
+  private async retiredKeys(workspaceId: string): Promise<string[]> {
+    let value: unknown;
+    try { value = await readStateJson(this.retiredPath(workspaceId), MAX_RETIRED_BYTES); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
-    await this.prune(safe.workspaceId);
-    return safe;
+    if (!Array.isArray(value) || value.length > MAX_RETIRED_KEYS ||
+        value.some(key => typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key))) {
+      throw new Error("Malformed retired operation key evidence; reconcile before retrying.");
+    }
+    return value;
   }
 
   async get(workspaceId: string, id: string): Promise<OperationReceipt | null> {
     try {
-      const raw = await fsp.readFile(this.receiptPath(workspaceId, id), "utf8");
-      return JSON.parse(raw) as OperationReceipt;
+      const value = await readStateJson(this.receiptPath(workspaceId, id), MAX_RECEIPT_BYTES);
+      assertStateRecordKey(value, id, workspaceId);
+      const receipt = value as OperationReceipt;
+      if (!["started", "completed", "failed"].includes(receipt.state) || typeof receipt.updatedAt !== "string" || !Number.isFinite(Date.parse(receipt.updatedAt))) throw new Error("Malformed operation receipt.");
+      return sanitizeReceipt(receipt);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
   }
-  async list(workspaceId: string): Promise<OperationReceipt[]> {
+  async list(workspaceId: string, strict = false): Promise<OperationReceipt[]> {
     const dir = this.workspaceDir(workspaceId);
     let names: string[];
     try { names = await fsp.readdir(dir); }
@@ -132,22 +171,45 @@ export class OperationStore {
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
       try {
-        const raw = await fsp.readFile(path.join(dir, name), "utf8");
-        receipts.push(JSON.parse(raw) as OperationReceipt);
-      } catch {}
+        const receipt = await this.get(workspaceId, name.slice(0, -5));
+        if (receipt) receipts.push(receipt);
+        else if (strict) throw new Error("Operation receipt disappeared during inventory; reconcile before retrying.");
+      } catch (error) { if (strict) throw error; }
     }
     return receipts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async findByIdempotencyHash(workspaceId: string, kind: string, hash: string): Promise<OperationReceipt | null> {
-    const receipts = await this.list(workspaceId);
-    return receipts.find((receipt) => receipt.kind === kind && receipt.idempotencyKeyHash === hash) ?? null;
+  async findByIdempotencyHash(workspaceId: string, kind: string, hash: string, inventory?: OperationReceipt[]): Promise<OperationReceipt | null> {
+    const receipts = inventory ?? await this.list(workspaceId, true);
+    const matches = receipts.filter(receipt => receipt.kind === kind && receipt.idempotencyKeyHash === hash);
+    if (matches.length > 1) throw new Error("Conflicting idempotency receipts; reconcile the original operations before retrying.");
+    if (matches.length) return matches[0];
+    if ((await this.retiredKeys(workspaceId)).includes(hash)) {
+      throw new Error("Idempotency receipt expired; original retry key is retired. Reconcile the original operation before using a new key.");
+    }
+    return null;
   }
 
-  private async prune(workspaceId: string): Promise<void> {
-    const receipts = await this.list(workspaceId);
-    for (const receipt of receipts.slice(this.maxReceipts)) {
-      try { await fsp.rm(this.receiptPath(workspaceId, receipt.id), { force: true }); } catch {}
+  private async prune(workspaceId: string, savedId: string, assertOwned: () => Promise<void>): Promise<void> {
+    // Never evict unfinished evidence. The terminal limit is independent of
+    // started receipts (which may represent interrupted, uncertain mutations).
+    const receipts = (await this.list(workspaceId)).filter(receipt => receipt.state !== "started");
+    receipts.sort((a, b) => Number(b.id === savedId) - Number(a.id === savedId) || b.updatedAt.localeCompare(a.updatedAt));
+    const excess = receipts.slice(this.maxReceipts);
+    if (!excess.length) return;
+    const keys = [...excess].reverse().flatMap(receipt => receipt.idempotencyKeyHash ? [receipt.idempotencyKeyHash] : []);
+    if (keys.length) {
+      const retired = [...new Set([...(await this.retiredKeys(workspaceId)), ...keys])].slice(-MAX_RETIRED_KEYS);
+      await writeStateJsonAtomic(this.retiredPath(workspaceId), retired, MAX_RETIRED_BYTES, assertOwned);
+    }
+    for (const receipt of excess) {
+      await assertOwned();
+      const target = this.receiptPath(workspaceId, receipt.id);
+      const before = await fsp.lstat(target, { bigint: true });
+      const current = await this.get(workspaceId, receipt.id);
+      if (current?.state === "started" || !current || JSON.stringify(current) !== JSON.stringify(receipt) ||
+          before.nlink !== 1n || !sameRegularFileSnapshot(before, await fsp.lstat(target, { bigint: true }))) continue;
+      await fsp.unlink(target);
     }
   }
 }

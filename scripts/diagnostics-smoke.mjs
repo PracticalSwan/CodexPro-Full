@@ -2,8 +2,8 @@ import { TelemetryRegistry } from '../dist/telemetry.js';
 import { connectionDiagnostics, diagnosticsSnapshot, toolSurfaceDiagnostics } from '../dist/diagnosticsOps.js';
 import { loadConfig } from '../dist/config.js';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
 
@@ -39,7 +39,7 @@ telemetry.record({ stage: 'completion', status: 'error', tool: 'read', errorBoun
 assert(!JSON.stringify(telemetry.snapshot()).includes('private-user'), 'telemetry retained an absolute path');
 for (let i = 0; i < 100; i += 1) telemetry.record({ stage: 'backend', status: 'ok', backend: `backend-${i}` });
 assert(Object.keys(telemetry.snapshot().counters).length <= telemetry.maxCounters, 'telemetry counters were not bounded');
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-diagnostics-'));
+const root = await fixtureDir('codexpro-diagnostics-');
 const config = loadConfig(['--root', root, '--allow-root', root, '--tool-mode', 'full', '--write', 'workspace', '--bash', 'safe']);
 const surface = toolSurfaceDiagnostics(config, ['read', 'write', 'unexpected_tool'], ['read', 'write', 'bash']);
 assert(surface.missing_tools.includes('bash'), 'tool diagnostics did not identify missing expected tool');

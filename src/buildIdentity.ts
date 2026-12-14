@@ -44,7 +44,7 @@ function readMetadata(): BuildMetadata | null {
   return null;
 }
 
-export function buildIdentity(): BuildIdentity {
+function readBuildIdentity(): BuildIdentity {
   const metadata = readMetadata();
   const revision = validRevision(metadata?.revision);
   const channel = revision ? validChannel(metadata?.channel) : "unknown";
@@ -55,6 +55,10 @@ export function buildIdentity(): BuildIdentity {
     channel
   };
 }
+
+// A running process must not start reporting a different installed build after files are replaced.
+const runningBuild = Object.freeze(readBuildIdentity());
+export function buildIdentity(): BuildIdentity { return { ...runningBuild }; }
 
 export function displayVersion(identity: BuildIdentity = buildIdentity()): string {
   if (identity.revision && (identity.channel === "main" || identity.channel === "source")) {

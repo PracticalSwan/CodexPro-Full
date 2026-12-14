@@ -110,7 +110,7 @@ export async function viewWorkspaceImage(
   try {
     const stat = await handle.stat({ bigint: true });
     if (!stat.isFile()) throw new CodexProError("Not a file: " + resolved.relPath);
-    if (stat.size > BigInt(limit)) throw new CodexProError("Image is too large (" + stat.size + " bytes). Limit: " + limit + " bytes; for screenshots, request max_bytes up to 6000000 or crop outside CodexPro.");
+    if (stat.size > BigInt(limit)) throw new CodexProError("Image is too large (" + stat.size + " bytes). Limit: " + limit + " bytes; for screenshots, request max_bytes up to 6000000 or crop outside CodexPro Full.");
     const capacity = Number(stat.size) + 1;
     const storage = Buffer.alloc(capacity);
     let offset = 0;

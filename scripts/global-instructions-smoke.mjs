@@ -10,12 +10,15 @@ import { gatherContextV2 } from '../dist/contextOps.js';
 import { ContextCache } from '../dist/contextCache.js';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { fixtureDir } from './smoke-fixtures.mjs';
 // Runner temp directories may use Windows short names or macOS /var aliases.
 // Canonicalize the newly created fixture, not arbitrary configured Codex homes.
-const base=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'codexpro-global-instructions-')));
+const base=await fixtureDir('codexpro-global-instructions-');
 const home=path.join(base,'home'),root=path.join(base,'repo');
-const prev=process.env.CODEX_HOME;
+const prev={CODEX_HOME:process.env.CODEX_HOME,USERPROFILE:process.env.USERPROFILE,HOME:process.env.HOME};
 process.env.CODEX_HOME=home;
+// Keep os.homedir() inside the fixture so no tool resolves the operator's real Codex home.
+process.env.USERPROFILE=base;process.env.HOME=base;
 try {
  await fs.mkdir(home);await fs.mkdir(path.join(root,'src.v2'),{recursive:true});
  await fs.writeFile(path.join(home,'AGENTS.md'),'GLOBAL_ONLY_MARKER\n');
@@ -24,6 +27,7 @@ try {
  await fs.writeFile(path.join(root,'src.v2','AGENTS.md'),'NESTED_ONLY_MARKER\n');
  await fs.writeFile(path.join(root,'src.v2','Makefile'),'all:\n');
  const config=loadConfig(['--root',root,'--allow-root',root,'--bash','off','--write','off','--tool-mode','full']);
+ assert.equal(config.codexDir,home,'config.codexDir must honor CODEX_HOME so instructions, sessions and capabilities share one home');
  const workspace=new WorkspaceManager(config).defaultWorkspace(),guard=new PathGuard(config);
  const resolve=p=>instructionsForPath(config,guard,workspace,p);
  let result=await resolve('src.v2/Makefile');
@@ -76,7 +80,7 @@ try {
  const external=path.join(base,'external');await fs.mkdir(external);await fs.writeFile(path.join(external,'AGENTS.md'),'OUTSIDE_MARKER');
  await fs.symlink(external,path.join(root,'outside'),process.platform==='win32'?'junction':'dir');
  await assert.rejects(()=>resolve('outside'));
- const transport=new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',root,'--bash','off','--write','off','--tool-mode','full'],env:{...process.env,CODEX_HOME:home,CODEXPRO_HOME:path.join(base,'state'),CODEXPRO_ALLOW_NO_HTTP_TOKEN:'1'}});
+ const transport=new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',root,'--bash','off','--write','off','--tool-mode','full'],env:{...process.env,CODEX_HOME:home,CODEXPRO_HOME:path.join(base,'state'),CODEXPRO_ALLOW_NO_HTTP_TOKEN:'1',USERPROFILE:base,HOME:base}});
  const client=new Client({name:'global-instructions-smoke',version:'1'});
  await client.connect(transport);
  try{
@@ -106,12 +110,19 @@ try {
    assert(fresh.content[0].text.includes('MCP_REFRESH_MARKER'));
    const escaped=await client.callTool({name:'read',arguments:{path:path.join(home,'auth.json')}});
    assert.equal(escaped.isError,true);
+   // Capability discovery must read the user Codex config from the same CODEX_HOME home
+   // that instruction resolution already uses.
+   await fs.writeFile(path.join(home,'config.toml'),'[mcp_servers."one.home.server"]\nurl = "https://example.invalid/mcp"\n','utf8');
+   const inventory=await client.callTool({name:'codexpro_inventory',arguments:{include_global_skills:false,include_mcp_servers:true}});
+   const serverNames=(inventory.structuredContent.mcp_servers||[]).map((server)=>server.name);
+   assert(serverNames.includes('one.home.server'),`codexpro_inventory must read config.toml from the same CODEX_HOME home, got ${JSON.stringify(serverNames)}`);
  }finally{await client.close();}
  console.log('global instructions smoke passed');
 }finally{
- if(prev===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=prev;
+ if(prev.CODEX_HOME===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=prev.CODEX_HOME;
+ if(prev.USERPROFILE===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=prev.USERPROFILE;
+ if(prev.HOME===undefined)delete process.env.HOME;else process.env.HOME=prev.HOME;
  // Fixture root created by this test; remove only the junction itself before owned-root cleanup.
  const junction=path.join(root,'outside');
  try{const st=await fs.lstat(junction);if(st.isSymbolicLink())await fs.unlink(junction);}catch(e){if(e.code!=='ENOENT')throw e;}
- await fs.rm(base,{recursive:true,force:true,maxRetries:8,retryDelay:100});
 }

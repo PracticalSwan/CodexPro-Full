@@ -107,7 +107,7 @@ export class DockerExecutionBackend implements ExecutionBackend {
     const name = String(handle.containerName ?? "");
     const executable = this.config.dockerExecutable || "docker";
     if (!/^codexpro-[A-Za-z0-9_.-]{1,63}$/.test(name)) {
-      handle.cleanupError = "Refused Docker cleanup because the container identity is not CodexPro-owned.";
+      handle.cleanupError = "Refused Docker cleanup because the container identity is not CodexPro Full-owned.";
       terminateHostProcessTree(handle.child, signal);
       return;
     }

@@ -29,17 +29,26 @@ export interface CodexSessionMessage {
   ts?: number;
 }
 
+export interface CodexSessionListOmissions {
+  capped: number;
+  unparsable: number;
+  subagent: number;
+}
+
 export interface CodexSessionListResult {
   codex_dir: string;
   roots: string[];
   sessions: CodexSessionMeta[];
   total_found: number;
+  omitted: CodexSessionListOmissions;
+  complete: boolean;
 }
 
 export interface CodexSessionReadResult {
   session: CodexSessionMeta;
   messages: CodexSessionMessage[];
   truncated: boolean;
+  malformed_records: number;
   direction: "head" | "tail";
   cursor: number;
   resume_cursor: number;
@@ -48,6 +57,10 @@ export interface CodexSessionReadResult {
   source_size_bytes: number;
   text: string;
   observation?: { page_message_count: number; user_steering_count: number; assistant_message_count: number; tool_message_count: number; resume_cursor: number; evidence_status: "transcript_only" };
+  requested_anchor?: number;
+  before_messages?: number;
+  after_messages?: number;
+  duplicate_candidates?: string[];
 }
 
 interface JsonlLine {
@@ -88,8 +101,8 @@ function isSubpath(child: string, parent: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-async function collectJsonlFiles(root: string, files: string[], maxDepth: number, maxFiles: number, depth = 0): Promise<void> {
-  if (depth > maxDepth || files.length >= maxFiles) return;
+async function collectJsonlFiles(root: string, files: string[], maxDepth: number, maxFiles: number, depth: number, omissions: { fileCap: number; depthCap: number }): Promise<void> {
+  if (depth > maxDepth) { omissions.depthCap += 1; return; }
   let entries: Dirent[];
   try {
     entries = await fsp.readdir(root, { withFileTypes: true });
@@ -98,10 +111,10 @@ async function collectJsonlFiles(root: string, files: string[], maxDepth: number
   }
 
   for (const entry of entries) {
-    if (files.length >= maxFiles) return;
+    if (files.length >= maxFiles) { omissions.fileCap += 1; continue; }
     const fullPath = path.join(root, entry.name);
     if (entry.isDirectory()) {
-      await collectJsonlFiles(fullPath, files, maxDepth, maxFiles, depth + 1);
+      await collectJsonlFiles(fullPath, files, maxDepth, maxFiles, depth + 1, omissions);
     } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
       files.push(fullPath);
     }
@@ -151,7 +164,7 @@ async function readHeadTailLines(filePath: string, headLimit: number, tailLimit:
 }
 
 function parseTimestamp(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "number") return Number.isFinite(new Date(value).getTime()) ? value : undefined;
   if (typeof value !== "string" || !value.trim()) return undefined;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : undefined;
@@ -239,7 +252,7 @@ function isSubagentSource(payload: any): boolean {
   return Boolean(payload?.source && typeof payload.source === "object" && "subagent" in payload.source);
 }
 
-async function parseSessionMeta(filePath: string): Promise<CodexSessionMeta | undefined> {
+async function parseSessionMeta(filePath: string): Promise<{ meta?: CodexSessionMeta; subagent: boolean }> {
   const { head, tail } = await readHeadTailLines(filePath, 16, 48);
   let sessionId: string | undefined;
   let projectDir: string | undefined;
@@ -251,7 +264,7 @@ async function parseSessionMeta(filePath: string): Promise<CodexSessionMeta | un
     if (!value) continue;
     createdAt ??= parseTimestamp(value.timestamp);
     if (value.type === "session_meta" && value.payload) {
-      if (isSubagentSource(value.payload)) return undefined;
+      if (isSubagentSource(value.payload)) return { subagent: true };
       sessionId ??= value.payload.id || value.payload.session_id || value.payload.sessionId;
       projectDir ??= value.payload.cwd || value.payload.project_dir || value.payload.projectDir;
       createdAt ??= parseTimestamp(value.payload.timestamp);
@@ -271,33 +284,48 @@ async function parseSessionMeta(filePath: string): Promise<CodexSessionMeta | un
   }
 
   const id = String(sessionId || inferSessionIdFromFilename(filePath) || "").trim();
-  if (!id) return undefined;
+  if (!id) return { subagent: false };
   const title = firstUserMessage ? truncate(firstUserMessage, 96) : basename(projectDir);
 
   return {
-    provider_id: "codex",
-    session_id: id,
-    ...(title ? { title } : {}),
-    ...(projectDir ? { project_dir: projectDir } : {}),
-    ...(createdAt ? { created_at: createdAt } : {}),
-    ...(lastActiveAt ? { last_active_at: lastActiveAt } : {}),
-    source_path: filePath,
-    resume_command: `codex resume ${id}`
+    subagent: false,
+    meta: {
+      provider_id: "codex",
+      session_id: id,
+      ...(title ? { title } : {}),
+      ...(projectDir ? { project_dir: projectDir } : {}),
+      ...(createdAt ? { created_at: createdAt } : {}),
+      ...(lastActiveAt ? { last_active_at: lastActiveAt } : {}),
+      source_path: filePath,
+      resume_command: `codex resume ${id}`
+    }
   };
 }
 
-async function collectSessionMetas(config: CodexProConfig): Promise<CodexSessionMeta[]> {
+interface SessionScan {
+  sessions: CodexSessionMeta[];
+  capped: number;
+  unparsable: number;
+  subagent: number;
+}
+
+async function collectSessionMetas(config: CodexProConfig): Promise<SessionScan> {
   const files: string[] = [];
+  const omissions = { fileCap: 0, depthCap: 0 };
   for (const root of sessionRoots(config)) {
-    await collectJsonlFiles(root, files, 6, 3000);
+    await collectJsonlFiles(root, files, 6, 3000, 0, omissions);
   }
 
   const sessions: CodexSessionMeta[] = [];
+  let unparsable = 0;
+  let subagent = 0;
   for (const file of files) {
-    const meta = await parseSessionMeta(file).catch(() => undefined);
-    if (meta) sessions.push(meta);
+    const parsed = await parseSessionMeta(file).catch(() => undefined);
+    if (parsed?.meta) sessions.push(parsed.meta);
+    else if (parsed?.subagent) subagent += 1;
+    else unparsable += 1;
   }
-  return sessions;
+  return { sessions, capped: omissions.fileCap + omissions.depthCap, unparsable, subagent };
 }
 
 export async function listCodexSessions(
@@ -306,29 +334,32 @@ export async function listCodexSessions(
 ): Promise<CodexSessionListResult> {
   ensureEnabled(config);
   const roots = sessionRoots(config);
-  const sessions = await collectSessionMetas(config);
+  const scan = await collectSessionMetas(config);
 
   const query = options.query?.trim().toLowerCase();
   const filtered = query
-    ? sessions.filter((session) => [
+    ? scan.sessions.filter((session) => [
         session.session_id,
         session.title,
         session.project_dir,
         session.source_path
       ].filter(Boolean).join("\n").toLowerCase().includes(query))
-    : sessions;
+    : scan.sessions;
 
   filtered.sort((a, b) => (b.last_active_at ?? b.created_at ?? 0) - (a.last_active_at ?? a.created_at ?? 0));
   const maxSessions = Math.max(1, Math.min(Number(options.maxSessions ?? 30), 200));
+  const omitted = { capped: scan.capped, unparsable: scan.unparsable, subagent: scan.subagent };
   return {
     codex_dir: codexDir(config),
     roots,
     sessions: filtered.slice(0, maxSessions),
-    total_found: filtered.length
+    total_found: filtered.length,
+    omitted,
+    complete: !omitted.capped && !omitted.unparsable && !omitted.subagent
   };
 }
 
-async function resolveSessionSource(config: CodexProConfig, sessionId?: string, sourcePath?: string): Promise<CodexSessionMeta> {
+async function resolveSessionSource(config: CodexProConfig, sessionId?: string, sourcePath?: string): Promise<{ meta: CodexSessionMeta; duplicate_candidates?: string[] }> {
   ensureEnabled(config, true);
   const roots = await Promise.all(sessionRoots(config).map(async (root) => fsp.realpath(root).catch(() => path.resolve(root))));
 
@@ -338,17 +369,25 @@ async function resolveSessionSource(config: CodexProConfig, sessionId?: string, 
     if (!roots.some((root) => isSubpath(canonical, root))) {
       throw new CodexProError("Codex session source_path is outside configured Codex session roots.");
     }
-    const meta = await parseSessionMeta(canonical);
+    const { meta } = await parseSessionMeta(canonical);
     if (!meta) throw new CodexProError("Could not parse Codex session metadata from source_path.");
     if (sessionId && meta.session_id !== sessionId) throw new CodexProError("Codex session id does not match source_path.");
-    return meta;
+    return { meta };
   }
 
   if (!sessionId) throw new CodexProError("session_id or source_path is required.");
-  const sessions = await collectSessionMetas(config);
-  const match = sessions.find((session) => session.session_id === sessionId);
-  if (!match) throw new CodexProError(`Codex session not found: ${sessionId}`);
-  return match;
+  const { sessions } = await collectSessionMetas(config);
+  const matches = sessions.filter((session) => session.session_id === sessionId);
+  if (!matches.length) throw new CodexProError(`Codex session not found: ${sessionId}`);
+  // Duplicate ids occur when a session exists in more than one root (for example
+  // sessions/ and archived_sessions/). Resolve deterministically by newest
+  // modification time, then path, and disclose the remaining candidates.
+  const ranked = await Promise.all(matches.map(async (session) => ({ session, mtime: (await fsp.stat(session.source_path)).mtimeMs })));
+  ranked.sort((a, b) => b.mtime - a.mtime || a.session.source_path.localeCompare(b.session.source_path));
+  return {
+    meta: ranked[0].session,
+    ...(ranked.length > 1 ? { duplicate_candidates: ranked.slice(1).map((entry) => entry.session.source_path) } : {})
+  };
 }
 
 function clampCursor(value: number | undefined, size: number, direction: "head" | "tail"): number {
@@ -416,7 +455,8 @@ async function* readJsonlLinesFromTail(filePath: string, endOffset: number): Asy
       if (!bytesRead) break;
       const current = chunk.subarray(0, bytesRead);
       let lineEnd = current.length;
-      while (true) {
+      // A negative Buffer.lastIndexOf offset is relative to the end.
+      while (lineEnd > 0) {
         const newline = current.lastIndexOf(0x0a, lineEnd - 1);
         if (newline === -1) break;
         const lineStart = newline + 1;
@@ -471,11 +511,10 @@ function boundedToolOutput(output: unknown, maxBytes: number): string {
   return `${truncateUtf8(content, maxBytes - markerBytes, "")}${marker}`;
 }
 
-function messageFromJsonlLine(
-  line: string,
+function messageFromJsonlRecord(
+  value: any,
   options: { excludeToolOutputs: boolean; maxToolOutputBytes: number }
 ): CodexSessionMessage | undefined {
-  const value = parseJsonLine(line);
   if (value?.type !== "response_item" || !value.payload) return undefined;
   const payload = value.payload;
   let role = "";
@@ -508,7 +547,7 @@ async function loadSessionMessages(
     excludeToolOutputs: boolean;
     maxToolOutputBytes: number;
   }
-): Promise<{ messages: CodexSessionMessage[]; truncated: boolean; cursor: number; resumeCursor: number; nextCursor?: number; hasMore: boolean; sourceSizeBytes: number }> {
+): Promise<{ messages: CodexSessionMessage[]; truncated: boolean; malformedRecords: number; cursor: number; resumeCursor: number; nextCursor?: number; hasMore: boolean; sourceSizeBytes: number }> {
   const sourceSizeBytes = (await fsp.stat(filePath)).size;
   const cursor = clampCursor(options.cursor, sourceSizeBytes, options.direction);
   const lines = options.direction === "tail"
@@ -517,11 +556,23 @@ async function loadSessionMessages(
   const records: SessionMessageRecord[] = [];
   let usedBytes = 0;
   let truncated = false;
+  let malformedRecords = 0;
   let hasMore = false;
 
   for await (const line of lines) {
-    const parsed = messageFromJsonlLine(line.line, options);
-    if (!parsed) continue;
+    if (!line.line.trim()) continue;
+    const value = parseJsonLine(line.line);
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      malformedRecords++;
+      continue;
+    }
+    const limitedToolOutput = value.type === "response_item" && value.payload?.type === "function_call_output" &&
+      !options.excludeToolOutputs && Buffer.byteLength(String(value.payload.output || ""), "utf8") > options.maxToolOutputBytes;
+    const parsed = messageFromJsonlRecord(value, options);
+    if (!parsed) {
+      if (limitedToolOutput) truncated = true;
+      continue;
+    }
     if (records.length >= options.maxMessages || usedBytes >= options.maxTotalBytes) {
       truncated = true;
       hasMore = true;
@@ -537,7 +588,7 @@ async function loadSessionMessages(
       hasMore = true;
       break;
     }
-    if (contentBytes > remainingBytes) truncated = true;
+    if (contentBytes > remainingBytes || limitedToolOutput) truncated = true;
     usedBytes += Buffer.byteLength(message.content, "utf8");
     records.push({ message, start: line.start, end: line.end });
   }
@@ -551,6 +602,7 @@ async function loadSessionMessages(
   return {
     messages: ordered.map((record) => record.message),
     truncated,
+    malformedRecords,
     cursor,
     resumeCursor,
     ...(hasMore ? { nextCursor: resumeCursor } : {}),
@@ -572,12 +624,12 @@ export async function readCodexSession(
     maxToolOutputBytes?: number;
   } = {}
 ): Promise<CodexSessionReadResult> {
-  const session = await resolveSessionSource(config, options.sessionId, options.sourcePath);
+  const { meta: session, duplicate_candidates } = await resolveSessionSource(config, options.sessionId, options.sourcePath);
   const direction = options.direction === "head" ? "head" : "tail";
   const maxMessages = Math.max(1, Math.min(Number(options.maxMessages ?? 80), 400));
   const maxTotalBytes = Math.max(4_000, Math.min(Number(options.maxTotalBytes ?? 80_000), 400_000));
   const maxToolOutputBytes = Math.max(0, Math.min(Number(options.maxToolOutputBytes ?? DEFAULT_TOOL_OUTPUT_BYTES), 400_000));
-  const { messages, truncated, cursor, resumeCursor, nextCursor, hasMore, sourceSizeBytes } = await loadSessionMessages(session.source_path, {
+  const { messages, truncated, malformedRecords, cursor, resumeCursor, nextCursor, hasMore, sourceSizeBytes } = await loadSessionMessages(session.source_path, {
     direction,
     cursor: options.cursor,
     maxMessages,
@@ -610,6 +662,8 @@ export async function readCodexSession(
     hasMore && nextCursor !== undefined ? `Next cursor: ${nextCursor}` : "",
     `Resume: ${session.resume_command}`,
     truncated ? "Transcript truncated by configured limits." : "",
+    malformedRecords ? `Malformed JSONL records omitted in the scanned range: ${malformedRecords}.` : "",
+    duplicate_candidates ? `Duplicate session id resolved by newest modification; also found at: ${duplicate_candidates.join(", ")}. Pass source_path to choose exactly.` : "",
     "",
     "## Transcript",
     "",
@@ -619,12 +673,14 @@ export async function readCodexSession(
     session,
     messages,
     truncated,
+    malformed_records: malformedRecords,
     direction,
     cursor,
     resume_cursor: resumeCursor,
     ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
     has_more: hasMore,
     source_size_bytes: sourceSizeBytes,
+    ...(duplicate_candidates ? { duplicate_candidates } : {}),
     text,
     observation
   };
@@ -645,6 +701,7 @@ export interface CodexSessionSearchResult {
   matches: CodexSessionSearchMatch[];
   truncated: boolean;
   source_size_bytes: number;
+  duplicate_candidates?: string[];
 }
 
 function searchRecordFromLine(line: string, includeToolOutputs: boolean): { role: string; content: string; tool?: string; ts?: number } | undefined {
@@ -682,7 +739,7 @@ export async function searchCodexSession(
     includeToolOutputs?: boolean;
   }
 ): Promise<CodexSessionSearchResult> {
-  const session = await resolveSessionSource(config, options.sessionId, options.sourcePath);
+  const { meta: session, duplicate_candidates } = await resolveSessionSource(config, options.sessionId, options.sourcePath);
   const query = String(options.query ?? "").trim();
   if (!query) throw new CodexProError("query is required.");
   const queryLower = query.toLowerCase();
@@ -714,7 +771,13 @@ export async function searchCodexSession(
     }
     if (visibleMatches > maxResults) break;
   }
-  return { session, matches, truncated: visibleMatches > matches.length, source_size_bytes: sourceSizeBytes };
+  return {
+    session,
+    matches,
+    truncated: visibleMatches > matches.length,
+    source_size_bytes: sourceSizeBytes,
+    ...(duplicate_candidates ? { duplicate_candidates } : {})
+  };
 }
 
 export async function readCodexSessionAround(
@@ -730,7 +793,7 @@ export async function readCodexSessionAround(
     maxToolOutputBytes?: number;
   }
 ): Promise<CodexSessionReadResult> {
-  const session = await resolveSessionSource(config, options.sessionId, options.sourcePath);
+  const { meta: session, duplicate_candidates } = await resolveSessionSource(config, options.sessionId, options.sourcePath);
   const sourceSizeBytes = (await fsp.stat(session.source_path)).size;
   const anchor = clampCursor(options.anchor, sourceSizeBytes, "head");
   const beforeMessages = Math.max(0, Math.min(Number(options.beforeMessages ?? 8), 100));
@@ -742,7 +805,7 @@ export async function readCodexSessionAround(
   const common = { excludeToolOutputs: options.excludeToolOutputs === true, maxToolOutputBytes };
   const before = beforeMessages > 0
     ? await loadSessionMessages(session.source_path, { direction: "tail", cursor: anchor, maxMessages: beforeMessages, maxTotalBytes: beforeBudget, ...common })
-    : { messages: [] as CodexSessionMessage[], truncated: false };
+    : { messages: [] as CodexSessionMessage[], truncated: false, malformedRecords: 0 };
   const after = await loadSessionMessages(session.source_path, { direction: "head", cursor: anchor, maxMessages: afterMessages, maxTotalBytes: afterBudget, ...common });
   const messages = [...before.messages, ...after.messages];
   const transcript = messages.map((message) => `### ${message.role}${message.ts ? ` ${new Date(message.ts).toISOString()}` : ""}\n\n${message.content}`).join("\n\n");
@@ -750,11 +813,19 @@ export async function readCodexSessionAround(
     session,
     messages,
     truncated: Boolean(before.truncated || after.truncated),
+    malformed_records: before.malformedRecords + after.malformedRecords,
     direction: "head",
     cursor: anchor,
     resume_cursor: anchor,
     has_more: false,
     source_size_bytes: sourceSizeBytes,
-    text: ["# Codex Session Around", "", `Session: ${session.session_id}`, `Anchor: ${anchor}`, "", "## Transcript", "", transcript || "No readable transcript messages found."].join("\n")
+    requested_anchor: options.anchor,
+    before_messages: beforeMessages,
+    after_messages: afterMessages,
+    ...(duplicate_candidates ? { duplicate_candidates } : {}),
+    text: ["# Codex Session Around", "", `Session: ${session.session_id}`, `Anchor: ${anchor}`,
+      ...(before.truncated || after.truncated ? ["Transcript truncated by configured limits."] : []),
+      ...(before.malformedRecords + after.malformedRecords ? [`Malformed JSONL records omitted in the scanned range: ${before.malformedRecords + after.malformedRecords}.`] : []),
+      "", "## Transcript", "", transcript || "No readable transcript messages found."].join("\n")
   };
 }

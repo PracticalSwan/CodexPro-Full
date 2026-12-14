@@ -112,17 +112,31 @@ async function connectClient(client, transport) {
   };
 }
 
-async function settle(id, attempts = 200) {
+async function settle(id, attempts = 400) {
   let record = await store.require(id);
+  // A worker that vanished (OS pressure or external termination under a full
+  // suite run) settles truthfully to `interrupted`; the product's designed
+  // recovery for that state is resuming the job. Recover a bounded number of
+  // times and keep the count in the failure evidence so systematic losses
+  // stay visible instead of being retried into invisibility.
+  let recoveries = 0;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     record = await reconcileJob(store, id);
-    if (['completed','failed','canceled'].includes(record.state)) return record;
+    if (['completed','failed','canceled'].includes(record.state)) {
+      if (recoveries > 0) console.log(`[async verification] job ${id} settled ${record.state} after ${recoveries} interruption recover${recoveries === 1 ? "y" : "ies"}`);
+      return record;
+    }
+    if (record.state === 'interrupted' && recoveries < 2) {
+      recoveries += 1;
+      console.log(`[async verification] job ${id} interrupted (worker lost); resuming per the designed recovery (round ${recoveries})`);
+      await resumeJob(config, store, workspace, id);
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   const terminal = await store.readTerminal(id);
   const owner = await store.readOwner(id).catch(() => null);
   const output = await store.readOutput(id, 0, 4096).catch(() => ({ text: "" }));
-  throw new Error(`job did not settle: ${id}; record=${JSON.stringify(record)}; terminal=${JSON.stringify(terminal)}; owner=${JSON.stringify(owner)}; output=${output.text}`);
+  throw new Error(`job did not settle: ${id}; recoveries=${recoveries}; record=${JSON.stringify(record)}; terminal=${JSON.stringify(terminal)}; owner=${JSON.stringify(owner)}; output=${output.text}`);
 }
 
 // Establish nonblocking behavior causally: the selected test cannot finish

@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://practicalswan.github.io/codexpro/sitemap.xml
+Sitemap: https://practicalswan.github.io/CodexPro-Full/sitemap.xml

@@ -23,6 +23,9 @@ const config=loadConfig(["--root",root,"--allow-root",root]); const ws={id:"ws_g
  assert(graph.packages.some(p=>p.name==="@x/a")); assert(graph.edges.some(e=>e.from==="@x/b"&&e.to==="@x/a"));
  const history=gitHistory(config,guard,ws,{maxCount:5,path:"packages/a/src/index.js"}); assert.equal(history.commits.length,1);
  const shown=gitShow(config,guard,ws,{revision:"HEAD",path:"packages/a/src/index.js"}); assert(shown.text.includes("export const a=1"));
+ for (const revision of ["--help", "HEAD" + String.fromCharCode(10) + "--help", "HEAD" + String.fromCharCode(0)]) {
+   assert.throws(()=>gitShow(config,guard,ws,{revision}),/Invalid Git revision/);
+ }
  const blame=gitBlame(config,guard,ws,{path:"packages/a/src/index.js"}); assert.equal(blame.lines[0].line,1);
  await fs.writeFile(path.join(root,"packages","a","src","bad.txt"),"<<<<<<< HEAD\nTOKEN=ghp_abcdefghijklmnopqrstuvwxyz123456\n=======\nx\n>>>>>>> x\n");
  const pre=await preflightChanges(config,guard,ws,{paths:["packages/a/src/bad.txt"],maxFileBytes:4096});

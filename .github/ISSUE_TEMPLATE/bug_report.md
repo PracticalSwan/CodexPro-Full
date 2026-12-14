@@ -25,4 +25,4 @@ Use a small disposable fixture if possible.
 
 Include sanitized error/reason codes, completion status and relevant output. Do not share tokens, API keys, private paths, personal data, source code, profiles or raw logs. Mark unavailable information explicitly.
 
-For vulnerabilities, use the [security reporting process](https://github.com/PracticalSwan/codexpro/blob/main/SECURITY.md) instead of a public issue.
+For vulnerabilities, use the [security reporting process](https://github.com/PracticalSwan/CodexPro-Full/blob/main/SECURITY.md) instead of a public issue.

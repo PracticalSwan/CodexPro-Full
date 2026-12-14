@@ -1,6 +1,5 @@
 ﻿import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../dist/config.js';
 import { PathGuard, WorkspaceManager } from '../dist/guard.js';
@@ -8,8 +7,9 @@ import { readMany, searchMany, gatherContext } from '../dist/contextOps.js';
 import { instructionsForPath } from '../dist/instructionOps.js';
 import { WorkspaceEventTracker } from '../dist/workspaceEvents.js';
 import { TaskStateStore, captureTaskIdentity, assessTaskFreshness } from '../dist/taskStateOps.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-context-continuity-'));
+const root = await fixtureDir('codexpro-context-continuity-');
 process.env.CODEX_HOME = path.join(root, "isolated-codex-home");
 const taskDir = path.join(root, '.task-state');
 const keys = ['CODEXPRO_ROOT','CODEXPRO_ALLOWED_ROOTS','CODEXPRO_ALLOW_NO_HTTP_TOKEN','CODEXPRO_OPERATION_DIR'];

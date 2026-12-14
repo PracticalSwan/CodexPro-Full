@@ -9,8 +9,9 @@ import { loadConfig } from '../dist/config.js';
 import { WorkspaceManager, PathGuard } from '../dist/guard.js';
 import { ContextCache } from '../dist/contextCache.js';
 import { gatherContextV2, prepareSubtaskContext } from '../dist/contextOps.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-context-v2-'));
+const root = await fixtureDir('codexpro-context-v2-');
 process.env.CODEX_HOME = path.join(root, "isolated-codex-home");
 await fs.mkdir(path.join(root, 'src'), { recursive: true });
 await fs.mkdir(path.join(root, 'test'), { recursive: true });
@@ -144,5 +145,13 @@ for (const [name,args] of comparisons) {
 const compactTiny = await client.callTool({name:'gather_context',arguments:{target_path:'src/a.ts',target_tokens:8,result_format:'compact'}});
 assert.equal(compactTiny.structuredContent.instructionsComplete,false);
 assert.match(compactTiny.content[0].text,/instructions_for_path/);
+// Legacy results must carry the same incompleteness notices the compact format shows.
+const legacyNotices = await client.callTool({name:'gather_context',arguments:{target_path:'src/a.ts',target_tokens:8,result_format:'legacy'}});
+assert.equal(legacyNotices.structuredContent.truncated,true);
+assert.ok(Array.isArray(legacyNotices.structuredContent.notices) && legacyNotices.structuredContent.notices.length >= 1, 'legacy context results must carry the incompleteness notices as a field');
+assert.match(legacyNotices.structuredContent.notices.join(' '),/instructions_for_path/);
+assert.match(legacyNotices.content[0].text,/Notices:/,'legacy context text must summarize incompleteness in one line');
+const completeLegacy = await client.callTool({name:'gather_context',arguments:{target_path:'src/a.ts',strategy:'task',max_bytes:6000,result_format:'legacy'}});
+assert.equal(completeLegacy.structuredContent.notices,undefined,'complete legacy results must not gain a notices field');
 await client.close();
 console.log('context v2 smoke passed');

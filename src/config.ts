@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isFullyQualifiedNativePath, isUnambiguousDirectoryInput } from "../scripts/native-path.mjs";
 import { DEFAULT_ANALYSIS_LIMITS, type AnalysisLimits } from "./analysis/types.js";
 export type BashMode = "off" | "safe" | "full";
 // Legacy Full keeps its existing scope until the operator explicitly selects a new profile.
@@ -8,7 +9,7 @@ export type AccessProfile = "safe" | "full" | "unrestricted" | "legacy-full";
 export function hasExpandedNativeAccess(profile?: AccessProfile): boolean { return profile === "full" || profile === "unrestricted"; }
 export const WORKSPACE_POLICY_FILE = ".codexpro-policy.json";
 export type BashTranscriptMode = "auto" | "compact" | "full";
-export type BashRuntimePreference = "auto" | "native-bash" | "wsl";
+export type BashRuntimePreference = "auto" | "native-bash" | "wsl" | "powershell" | "cmd";
 export type CodexSessionsMode = "off" | "metadata" | "read";
 export type WriteMode = "off" | "handoff" | "workspace";
 export type ToolMode = "minimal" | "standard" | "full";
@@ -150,6 +151,7 @@ const DEFAULT_BLOCKED_GLOBS = [
   ".cache/**",
   "**/.cache/**"
 ];
+const PROTECTED_LOCATION_GLOBS = [".codexpro", ".ssh", ".aws", ".gnupg", ".kube", ".npmrc", ".netrc", ".pypirc", "**/*.pfx", "**/*.p12"];
 
 function parseArgs(argv: string[]): Record<string, string | string[] | boolean> {
   const out: Record<string, string | string[] | boolean> = {};
@@ -175,6 +177,7 @@ function parseArgs(argv: string[]): Record<string, string | string[] | boolean> 
     }
 
     if (key.startsWith("sync-call-deadline")) throw new Error("Synchronous tool-call deadlines were removed in 0.34.0; remove the obsolete argument.");
+    if (key === "root" && (typeof value !== "string" || !value.trim())) throw new Error("--root requires an explicit directory.");
     if (key === "allow-root") {
       if (typeof value !== "string" || !value.trim()) throw new Error("--allow-root requires an explicit directory.");
       const prev = out[key];
@@ -194,6 +197,25 @@ export function expandHome(input: string): string {
   return input;
 }
 
+// One Codex home for instructions, sessions, capabilities and skills:
+// --codex-dir > CODEXPRO_CODEX_DIR > CODEX_HOME > ~/.codex. Relative values are
+// refused at load so every consumer resolves the same absolute directory.
+function resolveCodexHome(explicit: string | undefined): string {
+  const candidates: Array<[string, string | undefined]> = [
+    ["--codex-dir", explicit],
+    ["CODEXPRO_CODEX_DIR", process.env.CODEXPRO_CODEX_DIR],
+    ["CODEX_HOME", process.env.CODEX_HOME]
+  ];
+  for (const [name, raw] of candidates) {
+    const value = raw?.trim();
+    if (!value) continue;
+    const expanded = value === "~" || value.startsWith("~/") || value.startsWith("~\\") ? path.join(os.homedir(), value.slice(2)) : value;
+    if (!path.isAbsolute(expanded)) throw new Error(`${name} must be an absolute Codex home directory: ${value}`);
+    return path.resolve(expanded);
+  }
+  return path.join(os.homedir(), ".codex");
+}
+
 function splitList(value: string | undefined, delimiter: string = path.delimiter): string[] {
   if (!value) return [];
   return value
@@ -211,14 +233,16 @@ function exactEnvRoots(json: string | undefined, legacy: string | undefined): st
   if (json === undefined) return splitRoots(legacy);
   let values: unknown;
   try { values = JSON.parse(json); } catch { throw new Error("Invalid CODEXPRO_ALLOWED_ROOTS_JSON: expected an array of absolute directories."); }
-  if (!Array.isArray(values) || values.some(value => typeof value !== "string" || !path.isAbsolute(value))) {
+  if (!Array.isArray(values) || values.some(value => !isFullyQualifiedNativePath(value))) {
     throw new Error("Invalid CODEXPRO_ALLOWED_ROOTS_JSON: expected an array of absolute directories.");
   }
   return values;
 }
 
 function toRealDir(input: string): string {
+  if (typeof input !== "string" || !input.trim()) throw new Error("Directory requires an explicit path.");
   const expanded = expandHome(input);
+  if (!isUnambiguousDirectoryInput(expanded)) throw new Error("Invalid directory path: use an unambiguous native path.");
   const resolved = path.resolve(expanded);
   if (!fs.existsSync(resolved)) {
     throw new Error(`Directory does not exist: ${resolved}`);
@@ -228,6 +252,21 @@ function toRealDir(input: string): string {
     throw new Error(`Not a directory: ${resolved}`);
   }
   return fs.realpathSync.native(resolved);
+}
+
+// A deliberately selected native profile discovers mounted filesystem roots.
+export function nativeFilesystemRoots(defaultRoot: string): string[] {
+  const roots = [defaultRoot];
+  const candidates = process.platform === "win32"
+    ? [path.parse(defaultRoot).root, ...Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i) + ":" + path.sep)]
+    : [path.parse(defaultRoot).root];
+  for (const candidate of candidates) {
+    try {
+      const real = toRealDir(candidate);
+      if (!roots.some(root => path.relative(root, real) === "")) roots.push(real);
+    } catch { /* unavailable volume; OS permissions still apply */ }
+  }
+  return roots;
 }
 
 function numberFrom(value: string | undefined, fallback: number, min: number, max: number): number {
@@ -252,7 +291,7 @@ function bashModeFrom(value: string | undefined): BashMode {
 }
 
 function bashRuntimeFrom(value: string | undefined): BashRuntimePreference {
-  if (value === "auto" || value === "native-bash" || value === "wsl") return value;
+  if (value === "auto" || value === "native-bash" || value === "wsl" || value === "powershell" || value === "cmd") return value;
   return "auto";
 }
 
@@ -428,7 +467,7 @@ export function loadConfig(argv = process.argv.slice(2)): CodexProConfig {
   }
   const rootFromArgs = typeof args.root === "string" ? args.root : undefined;
   if (selectedProfile === "unrestricted" && !rootFromArgs?.trim()) {
-    throw new Error("Unrestricted requires an explicit local --root; additional host directories require --allow-root or --allow-home at launch.");
+    throw new Error("Unrestricted requires an explicit local --root.");
   }
   const root = rootFromArgs ?? process.env.CODEXPRO_ROOT ?? process.env.CODEBASE_BRIDGE_REPO_ROOT ?? process.cwd();
   const defaultRoot = toRealDir(root);
@@ -438,14 +477,21 @@ export function loadConfig(argv = process.argv.slice(2)): CodexProConfig {
     : typeof args["allow-root"] === "string"
       ? [args["allow-root"]]
       : [];
+  const exactRootList = process.env.CODEXPRO_ALLOWED_ROOTS_JSON !== undefined;
   const envAllowedRoots = selectedProfile === "unrestricted" ? [] : [
     ...exactEnvRoots(process.env.CODEXPRO_ALLOWED_ROOTS_JSON, process.env.CODEXPRO_ALLOWED_ROOTS),
-    ...splitRoots(process.env.CODEBASE_BRIDGE_ALLOWED_ROOTS)
+    ...(exactRootList ? [] : splitRoots(process.env.CODEBASE_BRIDGE_ALLOWED_ROOTS))
   ];
 
-  const allowHome = args["allow-home"] === true || (selectedProfile !== "unrestricted" && process.env.CODEXPRO_ALLOW_HOME === "1");
+  if (args["allow-home"] !== undefined && args["allow-home"] !== true) throw new Error("--allow-home is a flag, not a value.");
+  // The launcher's reviewed array is authoritative. Legacy environment flags
+  // remain supported for direct servers only when no exact array was supplied.
+  const allowHome = args["allow-home"] === true || (selectedProfile !== "unrestricted" && !exactRootList && process.env.CODEXPRO_ALLOW_HOME === "1");
   const requestedAllowed = [defaultRoot, ...allowRootArgs, ...(selectedProfile === "unrestricted" ? [] : envAllowedRoots), ...(allowHome ? [os.homedir()] : [])];
-  const allowedRoots = [...new Set(requestedAllowed.map(toRealDir))];
+  // Explicit historical scope arguments remain narrow for compatible callers.
+  const allowedRoots = selectedProfile === "unrestricted" && !allowRootArgs.length && !allowHome
+    ? nativeFilesystemRoots(defaultRoot)
+    : [...new Set(requestedAllowed.map(toRealDir))];
 
   const portArg = typeof args.port === "string" ? args.port : undefined;
   const hostArg = typeof args.host === "string" ? args.host : undefined;
@@ -530,7 +576,7 @@ export function loadConfig(argv = process.argv.slice(2)): CodexProConfig {
     bashSessionId,
     requireBashSession,
     codexSessions: codexSessionsFrom(codexSessionsArg ?? process.env.CODEXPRO_CODEX_SESSIONS),
-    codexDir: expandHome(codexDirArg || process.env.CODEXPRO_CODEX_DIR || path.join(os.homedir(), ".codex")),
+    codexDir: resolveCodexHome(codexDirArg),
     stateHome: path.resolve(expandHome(process.env.CODEXPRO_HOME || path.join(os.homedir(), ".codexpro"))),
     writeMode: writeModeFrom(writeArg),
     toolMode: toolModeFrom(toolModeArg),
@@ -563,8 +609,9 @@ export function loadConfig(argv = process.argv.slice(2)): CodexProConfig {
     hookTimeoutMs: numberFrom(process.env.CODEXPRO_HOOK_TIMEOUT_MS, 5_000, 100, 30_000),
     hookMaxOutputBytes: numberFrom(process.env.CODEXPRO_HOOK_MAX_OUTPUT_BYTES, 64_000, 1_024, 1_000_000),
     blockedGlobs: [...(hasExpandedNativeAccess(accessProfile) ? DEFAULT_BLOCKED_GLOBS.filter(glob => !GENERATED_DISCOVERY_SET.has(glob)) : DEFAULT_BLOCKED_GLOBS),
-      // Full may expose generated directories, not known credential or runtime state locations inside them.
-      ...(hasExpandedNativeAccess(accessProfile) ? [".codexpro", ".codegraph", ".ssh", ".aws", ".gnupg", ".kube", ".npmrc", ".netrc", ".pypirc", "**/*.pfx", "**/*.p12"] : []), ...extraBlockedGlobs],
+      // Known credential and runtime state locations are blocked in every profile: exposing
+      // generated directories (Full) or host paths (Unrestricted) never exposes these.
+      ...PROTECTED_LOCATION_GLOBS, ...(hasExpandedNativeAccess(accessProfile) ? [".codegraph"] : []), ...extraBlockedGlobs],
     contextDir: contextDirFrom(process.env.CODEXPRO_CONTEXT_DIR),
     toolCards: !boolFrom(process.env.CODEXPRO_CONNECTION_TEST, false) && boolFrom(toolCardsArg ?? process.env.CODEXPRO_TOOL_CARDS, true),
     connectionTest: boolFrom(process.env.CODEXPRO_CONNECTION_TEST, false),

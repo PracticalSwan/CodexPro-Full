@@ -20,6 +20,7 @@ export interface GoalTask {
 
 export interface GoalIsolation {
   root: string;
+  rootIdentity?: string;
   sourceHead: string;
   createdAt: string;
 }
@@ -29,6 +30,7 @@ export interface GoalRecord {
   id: string;
   workspaceId: string;
   workspaceRoot: string;
+  workspaceRootIdentity?: string;
   title: string;
   summary?: string;
   state: GoalState;
@@ -99,9 +101,10 @@ export function normalizeGoalTasks(inputs: GoalTaskInput[], maxTasks = 64): Goal
   return tasks;
 }
 
-export function proposalFingerprint(input: { workspaceId: string; title: string; summary?: string; maxWorkers: number; tasks: GoalTask[] }): string {
+export function proposalFingerprint(input: { workspaceId: string; workspaceRootIdentity?: string; title: string; summary?: string; maxWorkers: number; tasks: GoalTask[] }): string {
   const canonical = JSON.stringify({
     workspaceId: input.workspaceId,
+    ...(input.workspaceRootIdentity ? { workspaceRootIdentity: input.workspaceRootIdentity } : {}),
     title: input.title,
     summary: input.summary ?? "",
     maxWorkers: input.maxWorkers,

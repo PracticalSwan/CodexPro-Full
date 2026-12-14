@@ -10,7 +10,7 @@ Install CodexPro Full, connect ChatGPT to a local project and verify the connect
 | --- | --- |
 | Node.js and npm | **Node.js 22+ required**; maintained LTS recommended (Node.js 24 LTS preferred) |
 | Git | Required for repository workflows; [Git for Windows](https://git-scm.com/download/win) also supplies native Bash |
-| Bash | Required for shell-backed operations; on Windows, WSL is an explicit alternative |
+| Bash | Required for shell-backed operations; on Windows, explicit WSL, PowerShell and CMD runtimes are alternatives |
 | ChatGPT | Custom MCP access and permission to connect apps |
 | OpenAI Platform | Permission to create/use a Secure MCP Tunnel and a restricted runtime API key |
 
@@ -28,7 +28,7 @@ Windows, Linux and macOS (Intel and Apple Silicon) have passed hosted package ch
 
 ## 1. Install
 
-Download the archive and matching checksum from the [latest stable GitHub release](https://github.com/PracticalSwan/codexpro/releases/latest). Follow [package verification](SECURITY.md#verify-release-packages) before installing. In your download directory, use the actual archive filename:
+Download the archive and matching checksum from the [latest stable GitHub release](https://github.com/PracticalSwan/CodexPro-Full/releases/latest). Follow [package verification](SECURITY.md#verify-release-packages) before installing. In your download directory, use the actual archive filename:
 
 ```bash
 npm install -g --engine-strict=true --force=false ./codexpro-full-VERSION.tgz
@@ -57,7 +57,7 @@ The recommended transport uses outbound HTTPS and a loopback listener; no public
 
 The Tunnel ID is an identifier, not the API key. Do not put the API key or local HTTP bearer token in chat.
 
-### Configure and start CodexPro
+### Configure and start CodexPro Full
 
 Open a terminal in your project directory:
 
@@ -68,7 +68,7 @@ codexpro settings show
 codexpro start --write off --bash off
 ```
 
-In setup, choose OpenAI tunnel mode, enter the Tunnel ID and save the project profile. The launch above disables writes and Bash for your first connection. Keep CodexPro running.
+In setup, choose OpenAI tunnel mode, enter the Tunnel ID and save the project profile. The launch above disables writes and Bash for your first connection. Keep CodexPro Full running.
 
 ### Connect in ChatGPT
 
@@ -78,7 +78,7 @@ Enable custom MCP/Developer mode where required, keep CSP enforcement enabled, a
 
 Ask ChatGPT:
 
-> Use CodexPro. Call `server_config`, then `open_current_workspace`. Confirm the workspace and inspect its files without changing anything.
+> Use CodexPro Full. Call `server_config`, then `open_current_workspace`. Confirm the workspace and inspect its files without changing anything.
 
 Confirm the root and permissions are correct. Keep the returned workspace ID for subsequent calls. For a fuller diagnostic, see [connection verification](docs/usage-workflows.md#connection-verification).
 
@@ -122,6 +122,8 @@ codexpro settings user-default --auto-update off
 codexpro settings user-default --auto-update on
 ```
 
+Older installations whose updater pins the former repository URL may refuse the renamed repository asset URLs. Follow the verified manual installation procedure rather than bypassing checksum or engine checks.
+
 For a one-time launch, use `codexpro start --auto-update off`. For a manual update, stop the intended running instance and repeat the verified installation procedure. If replacing the package fails and leaves an update lock, review the failure before retrying. To build an unreleased version, see [Contributing](CONTRIBUTING.md#build-from-source).
 
 ### Node.js compatibility migration
@@ -141,7 +143,7 @@ Check `npm prefix -g` and `codexpro profiles list` to confirm the intended insta
 npm uninstall -g codexpro-full
 ```
 
-Saved profiles, trust, preferences and credentials remain separate under the CodexPro home (normally `~/.codexpro`). Preserve them by default. Revoke unused keys through their issuing service; do not delete unrelated packages or user state. Reinstall from a verified release archive when needed.
+Saved profiles, trust, preferences and credentials remain separate under the CodexPro Full home (normally `~/.codexpro`). Preserve them by default. Revoke unused keys through their issuing service; do not delete unrelated packages or user state. Reinstall from a verified release archive when needed.
 
 ## Troubleshooting
 

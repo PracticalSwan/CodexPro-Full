@@ -12,5 +12,5 @@ export function assertNoPackageUpdate(packageRoot = path.resolve(path.dirname(fi
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
     throw error;
   }
-  throw new Error("CodexPro package update lock is present; runtime startup is blocked until replacement settles.");
+  throw new Error("CodexPro Full package update lock is present; runtime startup is blocked until replacement settles.");
 }

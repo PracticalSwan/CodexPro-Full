@@ -4,9 +4,9 @@
 
 ## 安装与更新
 
-### 我的 ChatGPT 账号能使用 CodexPro 吗？
+### 我的 ChatGPT 账号能使用 CodexPro Full 吗？
 
-需要账号及工作区具备自定义 MCP 权限。参见 [OpenAI 连接指南](https://developers.openai.com/plugins/deploy/connect-chatgpt)。CodexPro 不会解锁模型或绕过使用限制。
+需要账号及工作区具备自定义 MCP 权限。参见 [OpenAI 连接指南](https://developers.openai.com/plugins/deploy/connect-chatgpt)。CodexPro Full 不会解锁模型或绕过使用限制。
 
 ### 支持哪些 Node.js 版本？如何升级旧版？
 
@@ -36,11 +36,11 @@
 
 ### 访问配置与 Bash 或工具模式有什么区别？
 
-在 v0.37.0 中，`--access-profile` 用于手动启动时选择原生访问范围。Full 扩大已明确授权的工作区内普通文件的访问范围；Unrestricted 还支持明确授权的主机目录范围及其子目录工作区选择。两者均保留 Bash 防护、工作区策略、受保护路径与资源上限。Bash 和工具模式相互独立，均不授予额外权限。具体选项和边界参见[访问模式](FEATURES.md#access-modes)。
+`--access-profile` 用于手动启动时选择原生访问范围。Safe 限制在已配置的工作区，Full 扩大已授权的独立项目根目录内的普通文件访问。v0.37.2 修复候选版本中，经本地确认的 Unrestricted 通过其授权范围根目录管理显式绝对路径，普通主机操作无需登记目录或切换所选工作区；带独立工作区策略的目录必须先打开以使该策略生效。旧版已保存的范围在再次确认前不会扩大。数值型工作区上限在所有模式下都强制执行；仓库工具规则、模式限制和屏蔽通配符在 Safe 与 Full 下强制执行，而在 Unrestricted 下不适用——操作员开关、受保护路径和受保护操作检查仍然生效。拒绝会标明来源。参见[访问模式](FEATURES.md#access-modes)。
 
 ### 能否记住工作区的 Full 或 Unrestricted 配置？
 
-v0.37.0 的启动参数仅对当次启动有效。v0.37.1 支持在本地通过 `settings set --access-profile full` 或 `settings set --access-profile unrestricted` 保存访问配置，并明确确认额外目录范围。保存后，直接执行 `codexpro start` 会恢复该配置。启动参数仅覆盖当次启动。运行时按 `o` 打开状态与设置页面；普通设置可直接保存，访问配置区域提供 **Manage projects and access**，可跨驱动器浏览独立目录，分别显示运行中与已保存的目录范围，将仅当次启动授权的项目导入待确认列表，并添加、移除及确认保存额外项目目录。在同一主工作区直接执行 `codexpro start` 会恢复已保存的项目路径；Unrestricted 使用独立确认的主机目录范围。本地编辑器还支持 Bash 运行时、Bash/Git 可执行文件路径，以及全局自动更新和默认本地服务探测偏好。也可通过 `settings access` 交互菜单进行本地配置。共享 HTTP 接口不能直接授予更大的访问权限。详细说明参见[工作区配置与使用流程](docs/usage-workflows.md)；请使用支持此功能且已通过验证的版本；v0.37.1 已撤回，v0.37.2 在正式发布前仍为修复候选版本。
+在本地执行 `settings set --access-profile full` 或 `settings set --access-profile unrestricted`，确认后直接执行 `codexpro start` 即可恢复配置。启动参数仅覆盖当次启动。运行时按 `o`，选择 **Settings → Manage projects and access**，可跨驱动器浏览、导入、添加、移除及确认独立项目根目录。Unrestricted 无需单独的主机范围列表，原有项目列表保留给 Safe 和 Full 使用。旧版 Unrestricted 范围不会在本地再次确认前自动扩大。本地编辑器也支持 Bash/Git 运行时及全局偏好。共享 HTTP 设置不能直接授予更大的访问权限。参见[工作区配置与使用流程](docs/usage-workflows.md)；v0.37.1 已撤回，v0.37.2 仍为未发布的修复候选版本。
 
 ### 隧道断开时会怎样？
 
@@ -100,4 +100,4 @@ ChatGPT 控制活动分组及保留。需要详细的已保留输出时指定 `t
 
 ### 能否安全地用于生产环境？
 
-CodexPro 面向可信本地开发，不提供操作系统隔离或共享生产授权。授权 Full Bash 或使用公开 HTTP 前请阅读[安全说明](SECURITY.md)。
+CodexPro Full 面向可信本地开发，不提供操作系统隔离或共享生产授权。授权 Full Bash 或使用公开 HTTP 前请阅读[安全说明](SECURITY.md)。

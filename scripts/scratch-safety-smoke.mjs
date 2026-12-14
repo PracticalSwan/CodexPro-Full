@@ -58,4 +58,45 @@ try {
   await fs.rename(moved, changed.root);
   await removeScratch(changed);
 }
+const health = await createScratch();
+try {
+  await fs.writeFile(path.join(health.root,'health.url'),'http://127.0.0.1:1');
+  await fs.writeFile(path.join(health.root,'unexpected.txt'),'retained');
+  await assert.rejects(removeScratch(health,['health.url']),/unexpected scratch contents/);
+  assert.equal(await fs.readFile(path.join(health.root,'health.url'),'utf8'),'http://127.0.0.1:1');
+  assert.equal(await fs.readFile(path.join(health.root,'unexpected.txt'),'utf8'),'retained');
+} finally {
+  // Both entries are explicitly test-owned.
+  await removeScratch(health,['health.url','unexpected.txt']);
+}
+await assert.rejects(fs.lstat(health.root),{code:'ENOENT'});
+// A fixture writer for the disposable scratch can flush after inventory and
+// repopulate a directory before its rmdir: the cleanup must absorb the late
+// writer with a bounded re-sweep (identity checks re-run on every pass) and
+// remove the late file with everything else.
+const raced = await createScratch();
+const racedDirectory = path.join(raced.root, 'home', 'runtime');
+await fs.mkdir(racedDirectory, { recursive: true });
+const realRmdir = fs.rmdir.bind(fs);
+let injected = false;
+fs.rmdir = (target, options) => {
+  if (!injected && String(target) === racedDirectory) {
+    injected = true;
+    fs.writeFile(path.join(racedDirectory, 'late-flush.json'), '{"phase":"starting"}', { flag: 'wx' }).catch(() => {});
+    const error = new Error('directory not empty, rmdir');
+    error.code = 'ENOTEMPTY';
+    error.syscall = 'rmdir';
+    error.path = String(target);
+    return Promise.reject(error);
+  }
+  return realRmdir(target, options);
+};
+try {
+  const cleaned = await removeScratch(raced);
+  assert.ok(injected, 'the ENOTEMPTY injection never fired');
+  assert.equal(cleaned.removed, true);
+  await assert.rejects(fs.lstat(raced.root), { code: 'ENOENT' }, 'the late-writer race must still end with the scratch fully removed');
+} finally {
+  fs.rmdir = realRmdir;
+}
 console.log('owned scratch safety smoke passed');

@@ -324,8 +324,39 @@ async function finalizeImportFile(tempPath: string, destinationAbs: string, over
       }
     }
   }
-  await fsp.rename(tempPath, destinationAbs);
-  return true;
+  // Publish through a staging file inside the destination directory: a rename from
+  // os.tmpdir() fails with EXDEV across filesystems, while a same-directory rename
+  // cannot cross a filesystem boundary.
+  const source = await importTargetIdentity(tempPath);
+  if (!source || !source.isFile()) throw new CodexProError(`Import staging source vanished before publication: ${path.basename(destinationAbs)}`);
+  const stagingPath = path.join(parent, "." + path.basename(destinationAbs) + ".codexpro-import-" + process.pid + "-" + randomBytes(8).toString("hex") + ".tmp");
+  let claimed: fs.BigIntStats | undefined;
+  try {
+    const handle = await fsp.open(stagingPath, "wx", 0o666);
+    claimed = await handle.stat({ bigint: true });
+    await handle.close();
+    await fsp.copyFile(tempPath, stagingPath);
+    const staged = await importTargetIdentity(stagingPath);
+    if (!claimed || !staged || !staged.isFile() || staged.ino === 0n || staged.nlink !== 1n ||
+        staged.dev !== claimed.dev || staged.ino !== claimed.ino || staged.birthtimeNs !== claimed.birthtimeNs || staged.size !== source.size) {
+      throw new CodexProError(`Import staging identity changed; refusing publication: ${path.basename(destinationAbs)}`);
+    }
+    await verifyDestination();
+    await fsp.rename(stagingPath, destinationAbs);
+    const published = await importTargetIdentity(destinationAbs);
+    if (!published || !published.isFile() || published.dev !== staged.dev || published.ino !== staged.ino || published.birthtimeNs !== staged.birthtimeNs) {
+      throw new CodexProError(`Import destination identity changed after publish; reconcile actual state before retrying: ${path.basename(destinationAbs)}`);
+    }
+    claimed = undefined;
+    await fsp.rm(tempPath, { force: true });
+    return true;
+  } catch (error) {
+    const current = await importTargetIdentity(stagingPath);
+    if (claimed && current && current.isFile() && current.nlink === 1n && current.dev === claimed.dev && current.ino === claimed.ino && current.birthtimeNs === claimed.birthtimeNs) {
+      await fsp.rm(stagingPath, { force: true }).catch(() => undefined);
+    }
+    throw error;
+  }
 }
 
 export async function importAttachmentFile(

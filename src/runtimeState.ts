@@ -11,7 +11,7 @@ export class CodexProRuntimeState {
   private closing = false;
 
   processManagerFor(workspaceId: string, create: () => WorkspaceProcessManager): WorkspaceProcessManager {
-    if (this.closing) throw new Error("CodexPro runtime state is closing.");
+    if (this.closing) throw new Error("CodexPro Full runtime state is closing.");
     const existing = this.processManagers.get(workspaceId);
     if (existing) return existing;
     const manager = create();
@@ -19,8 +19,22 @@ export class CodexProRuntimeState {
     return manager;
   }
 
+  // An interactive process started under a host-scope workspace lives in that
+  // workspace's manager; later status/read/stop/input calls must reach the
+  // same owning manager regardless of which workspace is now selected. Only
+  // ids issued by one of these managers ever match.
+  processManagerOwning(processId: string): WorkspaceProcessManager | undefined {
+    for (const manager of this.processManagers.values()) {
+      try {
+        manager.status(processId);
+        return manager;
+      } catch { /* not this manager's process */ }
+    }
+    return undefined;
+  }
+
   eventTrackerFor(workspaceId: string, create: () => WorkspaceEventTracker): WorkspaceEventTracker {
-    if (this.closing) throw new Error("CodexPro runtime state is closing.");
+    if (this.closing) throw new Error("CodexPro Full runtime state is closing.");
     const existing = this.eventTrackers.get(workspaceId);
     if (existing) return existing;
     const tracker = create();
@@ -30,7 +44,7 @@ export class CodexProRuntimeState {
 
 
   contextCacheFor<T = unknown>(workspaceId: string): ContextCache<T> {
-    if (this.closing) throw new Error("CodexPro runtime state is closing.");
+    if (this.closing) throw new Error("CodexPro Full runtime state is closing.");
     const existing = this.contextCaches.get(workspaceId);
     if (existing) return existing as ContextCache<T>;
     const cache = new ContextCache<T>(32);

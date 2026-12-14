@@ -34,6 +34,8 @@ interface InternalChangeSet {
   createdAt: number;
   idempotencyKey?: string;
   operationId?: string;
+  busy?: boolean;
+  revertOperationId?: string;
 }
 
 const changeSets = new Map<string, InternalChangeSet>();
@@ -42,9 +44,9 @@ const operationToChangeSet = new Map<string, string>();
 function pruneChangeSets(maxEntries: number): void {
   const limit = Math.max(8, Math.min(2048, Math.floor(maxEntries)));
   if (changeSets.size <= limit) return;
-  const oldest = [...changeSets.entries()].sort((left, right) => left[1].createdAt - right[1].createdAt);
+  const oldest = [...changeSets.entries()].filter(([, changeSet]) => !changeSet.busy).sort((left, right) => left[1].createdAt - right[1].createdAt);
   for (const [id, changeSet] of oldest.slice(0, changeSets.size - limit)) {
-    if (changeSet.operationId) operationToChangeSet.delete(changeSet.operationId);
+    if (changeSet.operationId && operationToChangeSet.get(changeSet.operationId) === id) operationToChangeSet.delete(changeSet.operationId);
     changeSets.delete(id);
   }
 }
@@ -200,24 +202,42 @@ export async function prepareChangeSet(request: ChangeSetRequest): Promise<Prepa
   return { ...prepared, paths: [...prepared.paths] };
 }
 
-export async function applyChangeSet(id: string): Promise<OperationReceipt> {
+export async function applyChangeSet(id: string, checkpoint?: {
+  capture: (operationId: string) => Promise<void>;
+  finalize: () => Promise<void>;
+}): Promise<OperationReceipt> {
   const changeSet = changeSets.get(id);
   if (!changeSet) throw new CodexProError(`Unknown or expired change set id: ${id}`);
   if (changeSet.operationId) {
     const existing = await changeSet.request.operationManager.status(changeSet.operationId);
     if (existing) return { ...existing, reused: true };
+    throw new CodexProError("Prior change-set receipt is unavailable; reconcile before retrying.");
   }
 
-  const started = await changeSet.request.operationManager.start({
-    kind: "change_set",
-    idempotencyKey: changeSet.idempotencyKey ?? `changeset:${id}`
-  });
-  changeSet.operationId = started.id;
+  if (changeSet.busy) throw new CodexProError("Change set admission is in progress; reconcile the original request before retrying.");
+  changeSet.busy = true;
+  let started: OperationReceipt;
+  try {
+    started = await changeSet.request.operationManager.start({
+      kind: "change_set",
+      idempotencyKey: changeSet.idempotencyKey ?? `changeset:${id}`,
+      intent: { changes: changeSet.changes.map(change => ({
+        path: change.path, canonicalPath: change.canonicalPath,
+        beforeExists: change.beforeExists, beforeSha: change.beforeSha,
+        beforeIdentity: change.beforeIdentity ? [String(change.beforeIdentity.dev), String(change.beforeIdentity.ino), String(change.beforeIdentity.birthtimeNs)] : undefined,
+        afterSha: change.afterSha
+      })) }
+    });
+  } catch (error) {
+    changeSet.busy = false;
+    throw error;
+  }
   if (started.reused) {
-    operationToChangeSet.set(started.id, id);
-    changeSet.prepared = { ...changeSet.prepared, state: started.state === "completed" ? "applied" : changeSet.prepared.state, operationId: started.id };
+    // A historical receipt cannot transfer authoritative rollback preimages.
+    changeSet.busy = false;
     return started;
   }
+  changeSet.operationId = started.id;
 
   const budget = budgetFor(changeSet.request);
   const applied: InternalChange[] = [];
@@ -228,6 +248,7 @@ export async function applyChangeSet(id: string): Promise<OperationReceipt> {
         budget.consumeBytes(Buffer.byteLength(change.content, "utf8"));
         assertMatchesBefore(change, await currentState(changeSet.request, change));
       }
+      if (checkpoint) await checkpoint.capture(started.id);
       for (const change of changeSet.changes) {
         budget.checkTime();
         assertMatchesBefore(change, await currentState(changeSet.request, change));
@@ -250,6 +271,7 @@ export async function applyChangeSet(id: string): Promise<OperationReceipt> {
         }
         change.appliedIdentity = state.identity;
       }
+      if (checkpoint) await checkpoint.finalize();
     });
     const beforeHashes: Record<string, string> = {};
     const afterHashes: Record<string, string> = {};
@@ -286,6 +308,8 @@ export async function applyChangeSet(id: string): Promise<OperationReceipt> {
       : error;
     try { await changeSet.request.operationManager.fail(started.id, finalError); } catch {}
     throw finalError;
+  } finally {
+    changeSet.busy = false;
   }
 }
 
@@ -295,16 +319,36 @@ export async function revertOperation(operationId: string): Promise<OperationRec
     throw new CodexProError(`Revert data is unavailable for operation ${operationId}. Change-set preimages are intentionally memory-only.`);
   }
   const changeSet = changeSets.get(changeSetId);
-  if (!changeSet || changeSet.prepared.state !== "applied") {
+  if (!changeSet) throw new CodexProError("Change-set revert data expired.");
+  const manager = changeSet.request.operationManager;
+  if (changeSet.revertOperationId) {
+    const existing = await manager.status(changeSet.revertOperationId);
+    if (existing) return { ...existing, reused: true };
+    throw new CodexProError("Prior revert receipt is unavailable; reconcile before retrying.");
+  }
+  if (changeSet.prepared.state !== "applied") {
     throw new CodexProError(`Operation ${operationId} is not an applied change set that can be reverted.`);
   }
-  const manager = changeSet.request.operationManager;
-  const started = await manager.start({ kind: "revert", idempotencyKey: `revert:${operationId}` });
-  if (started.reused) return started;
+  if (changeSet.busy) throw new CodexProError("Change set operation is in progress; reconcile before retrying.");
+  changeSet.busy = true;
+  let started: OperationReceipt | undefined;
   try {
+    started = await manager.start({ kind: "revert", idempotencyKey: `revert:${operationId}`, intent: { operationId, changeSetId } });
+    changeSet.revertOperationId = started.id;
+    if (started.reused) return started;
     await withFileWriteLocks(changeSet.changes.map((change) => change.absPath), async () => {
       for (const change of changeSet.changes) assertMatchesAfter(change, await currentState(changeSet.request, change));
-      for (const change of [...changeSet.changes].reverse()) await restoreRaw(changeSet.request, change);
+      for (const change of [...changeSet.changes].reverse()) {
+        await restoreRaw(changeSet.request, change);
+        // A revert receipt must carry verified evidence, matching checkpoint
+        // restore: the restored state is re-observed and compared before the
+        // operation completes.
+        const restored = await currentState(changeSet.request, change);
+        if (restored.exists !== change.beforeExists ||
+            (change.beforeExists && restored.sha !== change.beforeSha)) {
+          throw new CodexProError(`Revert could not be verified for ${change.path}; reconcile the actual state before retrying.`);
+        }
+      }
     });
     const receipt = await manager.complete(started.id, {
       paths: changeSet.changes.map((change) => change.path),
@@ -315,8 +359,10 @@ export async function revertOperation(operationId: string): Promise<OperationRec
     changeSet.prepared = { ...changeSet.prepared, state: "reverted" };
     return receipt;
   } catch (error) {
-    try { await manager.fail(started.id, error); } catch {}
+    if (started && !started.reused) try { await manager.fail(started.id, error); } catch {}
     throw error;
+  } finally {
+    changeSet.busy = false;
   }
 }
 export function getPreparedChangeSet(id: string): PreparedChangeSet | null {

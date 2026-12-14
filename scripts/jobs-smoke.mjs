@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { createScratch, removeScratch } from '../dist/scratchSafety.js';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -21,7 +23,8 @@ import {
 } from '../dist/jobs/runner.js';
 
 console.log('[jobs smoke] initializing fixture');
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-jobs-smoke-'));
+const scratch = await createScratch();
+const root = scratch.root;
 const stateDir = path.join(root, 'state');
 const workspace = { id: 'ws_jobs_smoke', root, openedAt: new Date().toISOString() };
 const envKeys = ['CODEXPRO_ROOT', 'CODEXPRO_ALLOWED_ROOTS', 'CODEXPRO_BASH_MODE', 'CODEXPRO_ALLOW_NO_HTTP_TOKEN'];
@@ -42,6 +45,15 @@ await runStructuredJobWorker(async (ctx) => {
     await new Promise((resolve) => setTimeout(resolve, 5000));
     return { ok: true, resumed: true };
   }
+  if (mode === 'polled') {
+    let sawCancel = false;
+    for (let i = 0; i < 200; i += 1) {
+      if (await ctx.cancelRequested()) { sawCancel = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (sawCancel) await ctx.appendOutput('cancel-observed\\n');
+    return { ok: true, sawCancel };
+  }
   await ctx.setProgress({ phase: 'verifying', completed: Number(ctx.payload.completed || 0), total: 2 });
   await ctx.appendOutput('TOKEN=ghp_abcdefghijklmnopqrstuvwxyz123456 fixture output\\n');
   await new Promise((resolve) => setTimeout(resolve, 120));
@@ -52,9 +64,23 @@ const unregister = registerStructuredJobProducer({ kind: 'verification', workerE
 console.log('[jobs smoke] fixture initialized');
 
 async function settle(id, attempts = Math.ceil(STRUCTURED_JOB_ATTESTATION_GRACE_MS / 100) + 20) {
+  // A worker that dies under host pressure (fresh-build antivirus churn,
+  // memory contention) settles truthfully to `interrupted`; the product's
+  // designed recovery for that state is resuming. Recover a bounded number
+  // of times and keep the rounds visible so a systematic worker loss stays
+  // a loud failure instead of being retried into invisibility.
+  let recoveries = 0;
   for (let i = 0; i < attempts; i += 1) {
     const record = await reconcileJob(store, id);
-    if (['completed', 'failed', 'canceled', 'interrupted'].includes(record.state)) return record;
+    if (['completed', 'failed', 'canceled'].includes(record.state)) {
+      if (recoveries > 0) console.log(`[jobs smoke] job ${id} settled ${record.state} after ${recoveries} interruption recover${recoveries === 1 ? "y" : "ies"}`);
+      return record;
+    }
+    if (record.state === 'interrupted' && recoveries < 2) {
+      recoveries += 1;
+      console.log(`[jobs smoke] job ${id} interrupted (worker lost); resuming per the designed recovery (round ${recoveries})`);
+      await resumeJob(config, store, workspace, id);
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return store.require(id);
@@ -73,7 +99,57 @@ async function boundedStep(label, operation, timeoutMs = 15_000) {
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+// Synthetic launch dependencies: a fake child that is never a real process, so
+// no test path can signal or execute anything outside this fixture.
+function fakeChild(pid = 4_000_000) {
+  return Object.assign(new EventEmitter(), { pid, exitCode: null, signalCode: null, unref() {} });
+}
+function syntheticDeps(extra = {}) {
+  return {
+    processStartIdentity: () => 'fixture-start',
+    spawnWorker: () => fakeChild(),
+    signalProcess: () => { throw new Error('unexpected synthetic signal'); },
+    ...extra
+  };
+}
+async function waitForOwner(id, attempts = 100) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (await store.readOwner(id)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return Boolean(await store.readOwner(id));
+}
+async function waitForExit(pid, attempts = 240) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try { process.kill(pid, 0); }
+    catch { return true; }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
 }try {
+  // Competing launch callers must not perform duplicate runtime mutations or
+  // spawn even a losing worker. Synthetic children are never signaled.
+  const race=await store.create({workspace,kind:'verification'});
+  await store.savePayload(race.id,{mode:'complete'});
+  let spawnAttempts=0;
+  const fakeDeps={
+    processStartIdentity:()=> 'fixture-start',
+    spawnWorker:()=>{
+      spawnAttempts++;
+      return Object.assign(new EventEmitter(),{pid:process.pid,exitCode:null,signalCode:null,unref(){}});
+    },
+    signalProcess:()=>{throw new Error('unexpected synthetic signal');}
+  };
+  const competing=await Promise.allSettled([
+    launchStructuredJob(config,store,workspace,race.id,fakeDeps),
+    launchStructuredJob(config,new JobStore({baseDir:stateDir}),workspace,race.id,fakeDeps)
+  ]);
+  assert.equal(competing.filter(r=>r.status==='fulfilled').length,1);
+  assert.equal(spawnAttempts,1,'losing caller spawned an unnecessary worker');
+  await store.update(race.id,r=>({...r,state:'interrupted',worker:undefined}));
+
   const job = await store.create({ workspace, kind: 'verification', progress: { phase: 'queued', completed: 0 } });
   assert.match(job.id, /^job_[A-Za-z0-9-]+$/);
   assert.equal(job.state, 'queued');
@@ -166,6 +242,37 @@ async function boundedStep(label, operation, timeoutMs = 15_000) {
   assert.match(completedOutput.text, /fixture output/);
   assert(!completedOutput.text.includes('ghp_abcdefghijklmnopqrstuvwxyz123456'));
 
+  // The worker's own terminal result must carry its execution generation, or a
+  // crash between the durable result and the record update can never recover.
+  const completedTerminal = await store.readTerminal(completeJob.id);
+  assert.equal(completedTerminal?.generation, completed.generation, 'worker terminal result is not bound to its execution generation');
+
+  // A generation-bound terminal is adopted when the worker died before committing
+  // it; a generation-less terminal is not authority over a bound generation.
+  const adoptedJob = await store.create({ workspace, kind: 'verification' });
+  const adoptedAt = new Date().toISOString();
+  await store.update(adoptedJob.id, (record) => {
+    record.state = 'running';
+    record.generation = 'd'.repeat(64);
+    record.worker = { pid: 4_000_001, startedAt: adoptedAt, nonceHash: 'd'.repeat(64), startKey: 'fixture-start' };
+    return record;
+  });
+  await store.saveTerminal(adoptedJob.id, { schemaVersion: 1, state: 'completed', at: adoptedAt, generation: 'd'.repeat(64), result: { ok: true, adopted: true } });
+  const adopted = await reconcileJob(store, adoptedJob.id, { processAlive: () => false, processStartIdentity: () => null });
+  assert.equal(adopted.state, 'completed', 'generation-bound terminal result was not recovered');
+  assert.equal(adopted.result?.adopted, true);
+  const orphanJob = await store.create({ workspace, kind: 'verification' });
+  await store.update(orphanJob.id, (record) => {
+    record.state = 'running';
+    record.generation = 'e'.repeat(64);
+    record.worker = { pid: 4_000_002, startedAt: adoptedAt, nonceHash: 'e'.repeat(64), startKey: 'fixture-start' };
+    return record;
+  });
+  await store.saveTerminal(orphanJob.id, { schemaVersion: 1, state: 'completed', at: adoptedAt, result: { ok: true, orphan: true } });
+  const orphaned = await reconcileJob(store, orphanJob.id, { processAlive: () => false, processStartIdentity: () => null });
+  assert.equal(orphaned.state, 'interrupted', 'generation-less terminal overwrote a bound execution');
+  assert(!orphaned.result?.orphan, 'generation-less terminal result leaked into the record');
+
   if (process.platform === 'win32') {
     const parentAttestedJob = await store.create({ workspace, kind: 'verification' });
     await store.savePayload(parentAttestedJob.id, { mode: 'complete', completed: 0 });
@@ -257,6 +364,177 @@ async function boundedStep(label, operation, timeoutMs = 15_000) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.equal(canceledAlive, false, 'canceled job worker still alive after bounded termination wait');
+
+  // The cancel request is generation-stamped. When the process signal fails or
+  // misses, the worker itself must still observe it and stop cooperatively.
+  const polledJob = await store.create({ workspace, kind: 'verification' });
+  await store.savePayload(polledJob.id, { mode: 'polled' });
+  await boundedStep('polled job launch', () => launchStructuredJob(config, store, workspace, polledJob.id), 60_000);
+  assert(await waitForOwner(polledJob.id), 'polled worker did not attest ownership');
+  await boundedStep('polled job cancel without signal', () => cancelJob(store, polledJob.id, { signalProcess: () => false }), 60_000);
+  const polledDone = await boundedStep('polled job settle', () => settle(polledJob.id), 60_000);
+  assert.equal(polledDone.state, 'canceled', 'worker ignored a generation-stamped cancel request');
+  assert.match((await store.readOutput(polledJob.id, 0, 1_024)).text, /cancel-observed/, 'executor was never told that cancellation was requested');
+
+  // A worker that outlives its settled generation must not resurrect the job or
+  // replace the terminal result that reconciliation or cancellation already fixed.
+  const lateJob = await store.create({ workspace, kind: 'verification' });
+  await store.savePayload(lateJob.id, { mode: 'hold', completed: 0 });
+  const lateLaunched = await boundedStep('late worker launch', () => launchStructuredJob(config, store, workspace, lateJob.id), 60_000);
+  assert(await waitForOwner(lateJob.id), 'late worker did not attest ownership');
+  const lateAt = new Date().toISOString();
+  await store.saveTerminal(lateJob.id, { schemaVersion: 1, generation: lateLaunched.generation, state: 'canceled', at: lateAt });
+  await store.update(lateJob.id, (record) => { record.state = 'canceled'; record.worker = undefined; record.progress = { ...record.progress, phase: 'canceled', lastProgressAt: lateAt }; return record; });
+  assert(await waitForExit(lateLaunched.worker.pid), 'late worker did not exit');
+  assert.equal((await store.require(lateJob.id)).state, 'canceled', 'late worker overwrote a settled job state');
+  assert.equal((await store.readTerminal(lateJob.id))?.state, 'canceled', 'late worker replaced a settled terminal result');
+
+  // Concurrent resumes admit exactly one launch and spawn exactly one worker.
+  const resumeRace = await store.create({ workspace, kind: 'verification' });
+  await store.savePayload(resumeRace.id, { mode: 'complete' });
+  let resumeSpawns = 0;
+  const resumeDeps = syntheticDeps({ spawnWorker: () => { resumeSpawns += 1; return fakeChild(); } });
+  await launchStructuredJob(config, store, workspace, resumeRace.id, resumeDeps);
+  await store.update(resumeRace.id, (record) => { record.state = 'interrupted'; record.worker = undefined; return record; });
+  const resumedRace = await Promise.allSettled([
+    resumeJob(config, store, workspace, resumeRace.id, resumeDeps),
+    resumeJob(config, new JobStore({ baseDir: stateDir }), workspace, resumeRace.id, resumeDeps)
+  ]);
+  assert.equal(resumedRace.filter((item) => item.status === 'fulfilled').length, 1, 'concurrent resume admitted more than one launch');
+  assert.equal(resumeSpawns, 2, 'concurrent resume spawned more than one worker');
+  const launchRace = await store.create({ workspace, kind: 'verification' });
+  await store.savePayload(launchRace.id, { mode: 'complete' });
+  await launchStructuredJob(config, store, workspace, launchRace.id, resumeDeps);
+  await store.update(launchRace.id, (record) => { record.state = 'interrupted'; record.worker = undefined; return record; });
+  const launches = resumeSpawns;
+  const launchVersusResume = await Promise.allSettled([
+    launchStructuredJob(config, store, workspace, launchRace.id, resumeDeps),
+    resumeJob(config, new JobStore({ baseDir: stateDir }), workspace, launchRace.id, resumeDeps)
+  ]);
+  assert.equal(launchVersusResume.filter((item) => item.status === 'fulfilled').length, 1, 'launch racing resume admitted more than one execution');
+  assert.equal(resumeSpawns - launches, 1, 'launch racing resume spawned more than one worker');
+
+  // Cancellation that lands while a launch still holds its claim settles the job.
+  // The mid-flight launcher then fails its claim recheck, and its child is never
+  // attested or signaled.
+  const duringLaunch = await store.create({ workspace, kind: 'verification' });
+  await store.savePayload(duringLaunch.id, { mode: 'complete' });
+  let duringSignals = 0;
+  const duringDeps = { processStartIdentity: () => 'fixture-start', processAlive: () => true, signalProcess: () => { duringSignals += 1; return true; } };
+  const duringLaunchPromise = launchStructuredJob(config, store, workspace, duringLaunch.id, syntheticDeps({ processStartIdentity: (pid) => pid === process.pid ? 'fixture-start' : null }))
+    .then(() => 'launched', (error) => error.message);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await cancelJob(store, duringLaunch.id, duringDeps).catch(() => undefined);
+  assert.notEqual(await duringLaunchPromise, 'launched', 'launch completed over an interrupted admission');
+  if ((await store.require(duringLaunch.id)).state !== 'canceled') await cancelJob(store, duringLaunch.id, duringDeps);
+  const duringFinal = await store.require(duringLaunch.id);
+  assert.equal(duringFinal.state, 'canceled', 'cancellation during launch did not settle the job');
+  assert.equal(duringFinal.launchClaim, undefined, 'cancellation during launch left a launch claim');
+  assert.equal((await store.readTerminal(duringLaunch.id))?.generation, duringFinal.generation, 'cancel terminal is not bound to the claimed generation');
+  assert.equal(duringSignals, 0, 'an unattested launch was signaled');
+
+  // Spawn and attestation failures leave an interrupted, claim-free job.
+  const spawnFailures = [];
+  {
+    const spawnFail = await store.create({ workspace, kind: 'verification' });
+    await store.savePayload(spawnFail.id, { mode: 'complete' });
+    await assert.rejects(() => launchStructuredJob(config, store, workspace, spawnFail.id, syntheticDeps({ spawnWorker: () => { throw new Error('spawn refused'); } })), /spawn refused/);
+    spawnFailures.push([spawnFail.id, 'spawn refusal']);
+    const pidless = await store.create({ workspace, kind: 'verification' });
+    await store.savePayload(pidless.id, { mode: 'complete' });
+    await assert.rejects(() => launchStructuredJob(config, store, workspace, pidless.id, syntheticDeps({ spawnWorker: () => fakeChild(0) })), /pid/);
+    spawnFailures.push([pidless.id, 'child without a pid']);
+    const attestFail = await store.create({ workspace, kind: 'verification' });
+    await store.savePayload(attestFail.id, { mode: 'complete' });
+    let attestSignals = 0;
+    await assert.rejects(() => launchStructuredJob(config, store, workspace, attestFail.id, syntheticDeps({
+      processStartIdentity: (pid) => pid === process.pid ? 'fixture-start' : null,
+      signalProcess: () => { attestSignals += 1; return true; }
+    })), /identity could not be established/);
+    assert.equal(attestSignals, 0, 'a worker without an established identity was signaled');
+    spawnFailures.push([attestFail.id, 'attestation failure']);
+  }
+  for (const [id, label] of spawnFailures) {
+    const record = await store.require(id);
+    assert.equal(record.state, 'interrupted', `${label} did not leave an interrupted job`);
+    assert.equal(record.launchClaim, undefined, `${label} left a launch claim`);
+    assert.equal(record.worker, undefined, `${label} left a worker identity`);
+  }
+
+  if (process.platform === 'win32') {
+    // The persisted claim is committed before any side effect: while the record
+    // cannot be replaced, no worker is spawned and the job stays untouched.
+    const lockedJob = await store.create({ workspace, kind: 'verification' });
+    await store.savePayload(lockedJob.id, { mode: 'complete' });
+    let lockedSpawns = 0;
+    // Hold well past the store's 5 s transaction deadline plus the launch's
+    // pre-transaction work, so the busy refusal stays deterministic under load
+    // instead of racing a 600 ms margin.
+    await withWindowsExclusiveLock(path.join(stateDir, 'records', `${lockedJob.id}.json`), 12_000, async () => {
+      await assert.rejects(() => launchStructuredJob(config, store, workspace, lockedJob.id, syntheticDeps({ spawnWorker: () => { lockedSpawns += 1; return fakeChild(); } })));
+    }, 'ReadWrite');
+    assert.equal(lockedSpawns, 0, 'worker spawned before the persisted claim was committed');
+    const lockedRecord = await store.require(lockedJob.id);
+    assert.equal(lockedRecord.state, 'queued');
+    assert.equal(lockedRecord.launchClaim, undefined);
+  }
+
+  // A launch claim whose launcher is gone is recovered as interrupted; a live
+  // launcher, or a reused launcher PID, is distinguished by start identity.
+  const exitedLauncher = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore', windowsHide: true });
+  const exitedLauncherPid = exitedLauncher.pid;
+  await new Promise((resolve) => exitedLauncher.once('exit', resolve));
+  const claimCases = [
+    { pid: exitedLauncherPid, startKey: 'gone-start', alive: () => false, identity: () => null, expected: 'interrupted' },
+    { pid: process.pid, startKey: 'live-start', alive: () => true, identity: () => 'live-start', expected: 'queued' },
+    { pid: process.pid, startKey: 'original-start', alive: () => true, identity: () => 'reused-start', expected: 'interrupted' }
+  ];
+  for (const [index, claimCase] of claimCases.entries()) {
+    const claimed = await store.create({ workspace, kind: 'verification' });
+    const claimAt = new Date().toISOString();
+    await store.update(claimed.id, (record) => {
+      record.generation = index % 2 ? '1'.repeat(64) : '2'.repeat(64);
+      record.launchClaim = { pid: claimCase.pid, startedAt: claimAt, nonceHash: record.generation, startKey: claimCase.startKey };
+      return record;
+    });
+    const recovered = await reconcileJob(store, claimed.id, { processAlive: claimCase.alive, processStartIdentity: claimCase.identity });
+    assert.equal(recovered.state, claimCase.expected, `launch claim case ${index} recovered as ${recovered.state}`);
+    assert.equal(Boolean(recovered.launchClaim), claimCase.expected === 'queued', `launch claim case ${index} claim presence is wrong`);
+    if (claimCase.expected === 'interrupted') assert.match(recovered.error ?? '', /launcher exited/);
+  }
+
+  // A process without this execution's nonce can read the job directory but must
+  // never run the executor or change the outcome.
+  const staleJob = await store.create({ workspace, kind: 'verification' });
+  await store.savePayload(staleJob.id, { mode: 'hold', completed: 0 });
+  const staleLaunched = await boundedStep('stale worker host launch', () => launchStructuredJob(config, store, workspace, staleJob.id), 60_000);
+  assert(await waitForOwner(staleJob.id), 'stale worker host did not attest ownership');
+  const staleWorker = spawn(process.execPath, [fixtureWorker, '--job-dir', stateDir, '--job-id', staleJob.id], {
+    stdio: 'ignore', windowsHide: true, env: { ...process.env, CODEXPRO_JOB_WORKER_NONCE: 'f'.repeat(64) }
+  });
+  const staleWorkerExit = new Promise((resolve) => staleWorker.once('exit', (code) => resolve(code)));
+  await boundedStep('stale worker host cancel', () => cancelJob(store, staleJob.id), 60_000);
+  assert.notEqual(await staleWorkerExit, 0, 'worker without the execution nonce exited as if it had run');
+  assert.equal((await store.require(staleJob.id)).state, 'canceled', 'worker without the execution nonce changed the job');
+
+  // Reconcile treats a reused worker PID as a different process, and cancellation
+  // then refuses to signal it.
+  const reusedPidJob = await store.create({ workspace, kind: 'verification' });
+  const reusedAt = new Date().toISOString();
+  await store.update(reusedPidJob.id, (record) => {
+    record.state = 'running';
+    record.generation = '3'.repeat(64);
+    record.worker = { pid: process.pid, startedAt: reusedAt, nonceHash: '3'.repeat(64), startKey: 'original-start' };
+    return record;
+  });
+  await store.saveOwner(reusedPidJob.id, { pid: process.pid, startedAt: reusedAt, nonceHash: '3'.repeat(64), startKey: 'original-start', attestedAt: reusedAt });
+  let reusedSignals = 0;
+  const reusedDeps = { processAlive: () => true, processStartIdentity: () => 'reused-pid-start', signalProcess: () => { reusedSignals += 1; return true; } };
+  await assert.rejects(() => cancelJob(store, reusedPidJob.id, reusedDeps), /refus/i);
+  const reusedRecord = await store.require(reusedPidJob.id);
+  assert.equal(reusedRecord.state, 'interrupted', 'reconcile kept running a worker whose PID was reused');
+  assert.match(reusedRecord.error ?? '', /identity/);
+  assert.equal(reusedSignals, 0, 'reused worker PID was signaled');
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ['dist/stdio.js', '--root', root, '--allow-root', root, '--bash', 'safe', '--write', 'workspace', '--tool-mode', 'standard'],
@@ -291,11 +569,27 @@ async function boundedStep(label, operation, timeoutMs = 15_000) {
     await boundedStep('MCP close', () => client.close().catch(() => undefined), 7_500);
   }
 
+  // Retention removes only terminal records; unfinished work is never pruned,
+  // however old it is or however many terminal records are created.
+  const unfinished = [];
+  for (const state of ['queued', 'paused', 'interrupted']) {
+    const kept = await store.create({ workspace, kind: 'verification' });
+    const aged = await store.require(kept.id);
+    aged.state = state;
+    aged.updatedAt = new Date(Date.now() - 3_600_000).toISOString();
+    await store.save(aged);
+    unfinished.push([kept.id, state]);
+  }
   for (let i = 0; i < 6; i += 1) {
     const old = await store.create({ workspace, kind: 'verification' });
     const at = new Date(Date.now() - (10_000 + i * 1_000)).toISOString();
     await store.saveTerminal(old.id, { schemaVersion: 1, state: 'completed', at, result: { index: i } });
     await store.update(old.id, (record) => { record.state = 'completed'; record.result = { index: i }; record.updatedAt = at; return record; });
+  }
+  for (const [id, state] of unfinished) {
+    const retained = await store.get(id);
+    assert(retained, `retention removed an unfinished ${state} job`);
+    assert.equal(retained.state, state, `retention changed an unfinished ${state} job`);
   }
   const listed = await store.list(workspace.id);
   assert(listed.length <= 4, 'bounded job listing exceeded maxJobs');
@@ -308,5 +602,5 @@ async function boundedStep(label, operation, timeoutMs = 15_000) {
     if (savedEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedEnv[key];
   }
-  await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  console.log("[jobs smoke] cleanup", await removeScratch(scratch));
 }

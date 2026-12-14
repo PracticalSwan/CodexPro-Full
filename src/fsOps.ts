@@ -5,9 +5,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { minimatch } from "minimatch";
 import { isGeneratedDiscoveryPath, type CodexProConfig } from "./config.js";
 import type { Workspace } from "./guard.js";
-import { CodexProError, displayPath, normalizeRelPath, PathGuard } from "./guard.js";
+import { CodexProError, displayPath, isHostScopedWorkspace, normalizeRelPath, PathGuard, sameRegularFileSnapshot } from "./guard.js";
 import { introducedSecretFindings, redactSensitiveText } from "./redact.js";
 import { withResourceLease } from "./operations/locks.js";
+import { readBoundedHandle } from "./stateRecord.js";
 
 export interface TreeOptions {
   path?: string;
@@ -72,22 +73,26 @@ export async function withFileWriteLocks<T>(absPaths: string[], task: () => Prom
   return withResourceLease(keys.map((key) => `file:${key}`), task);
 }
 
-async function writeText(absPath: string, content: string, existingText?: string, relPath = path.basename(absPath), verifyTarget?: () => void): Promise<void> {
+// Shared guarded in-place write / exclusive creation path for text and exact
+// binary checkpoint preimages. Existing text semantics remain unchanged.
+export async function writeGuardedFile(absPath: string, content: string | Buffer, existingText?: string | Buffer, relPath = path.basename(absPath), verifyTarget?: () => void | Promise<void>, expectedSnapshot?: fs.BigIntStats, mode?: number): Promise<void> {
   if (existingText !== undefined) {
     const initial = await fsp.lstat(absPath, { bigint: true });
-    if (!initial.isFile() || initial.ino === 0n) throw new CodexProError("Unverified write target: " + relPath);
+    if (!initial.isFile() || initial.ino === 0n || (expectedSnapshot && !sameRegularFileSnapshot(expectedSnapshot, initial))) throw new CodexProError("Unverified or changed write target: " + relPath);
     const handle = await fsp.open(absPath, "r+");
     const sameIdentity = (stat: fs.BigIntStats) => stat.isFile() && stat.dev === initial.dev &&
       stat.ino === initial.ino && stat.birthtimeNs === initial.birthtimeNs && stat.nlink === initial.nlink &&
       stat.size === initial.size && stat.mtimeNs === initial.mtimeNs && stat.ctimeNs === initial.ctimeNs;
     try {
       if (!sameIdentity(await handle.stat({ bigint: true }))) throw new CodexProError("Write target changed during open: " + relPath);
-      const currentText = await handle.readFile("utf8");
-      if (currentText !== existingText) {
+      const matches = Buffer.isBuffer(existingText)
+        ? (await readBoundedHandle(handle, initial, existingText.length)).equals(existingText)
+        : (await handle.readFile("utf8")) === existingText;
+      if (!matches) {
         throw new CodexProError(`File changed during write: ${relPath}. Read the file again before writing.`);
       }
-      const buffer = Buffer.from(content, "utf8");
-      verifyTarget?.();
+      const buffer = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+      await verifyTarget?.();
       if (!sameIdentity(await fsp.lstat(absPath, { bigint: true })) || !sameIdentity(await handle.stat({ bigint: true })))
         throw new CodexProError("Write target changed before mutation: " + relPath);
       await handle.truncate(0);
@@ -99,7 +104,16 @@ async function writeText(absPath: string, content: string, existingText?: string
         }
         offset += bytesWritten;
       }
+      if (mode !== undefined && Number(initial.mode & 0o777n) !== mode) await handle.chmod(mode);
       await handle.sync();
+      // A competitor's unlink+recreate during the write would leave this
+      // content on a detached inode while the visible path holds other data.
+      // Verify the written inode is still the one published at the path
+      // (identity fields only: content naturally changes size and timestamps).
+      const after = await fsp.lstat(absPath, { bigint: true });
+      if (!after.isFile() || after.ino === 0n || after.dev !== initial.dev || after.ino !== initial.ino || after.birthtimeNs !== initial.birthtimeNs) {
+        throw new CodexProError(`Write target was replaced during the write; the visible file may not contain this content. Reconcile the actual state: ${relPath}`);
+      }
     } finally {
       await handle.close();
     }
@@ -128,15 +142,16 @@ async function writeText(absPath: string, content: string, existingText?: string
       throw new CodexProError("Staged file identity changed; refusing publication or cleanup: " + relPath);
   };
   try {
-    verifyTarget?.();
+    await verifyTarget?.();
     await verifyParent();
     handle = await fsp.open(tempPath, "wx", 0o666);
     owned = await handle.stat({ bigint: true });
-    await handle.writeFile(content, "utf8");
+    await handle.writeFile(content);
+    if (mode !== undefined) await handle.chmod(mode);
     await handle.sync();
     await handle.close();
     handle = undefined;
-    verifyTarget?.();
+    await verifyTarget?.();
     await verifyStage(1n);
     // A same-directory hard link is atomic and fails if the destination
     // was created by another process. Never fall back to overwrite rename.
@@ -296,12 +311,17 @@ export async function listFiles(
   const target = guard.resolve(workspace, options.root ?? ".");
   const stat = await fsp.stat(target.absPath);
   const files: string[] = [];
+  // A host-scope listing is labelled with absolute paths, which round-trip
+  // through guard.resolve; a project listing stays workspace-relative.
+  const hostScope = isHostScopedWorkspace(workspace);
+  const globBase = hostScope && stat.isDirectory() ? target.absPath : workspace.root;
+  const label = (abs: string) => hostScope ? abs : displayPath(abs, workspace.root);
 
   async function addFile(absFile: string): Promise<void> {
-    const rel = displayPath(absFile, workspace.root);
+    const rel = label(absFile);
     if (guard.isBlockedRelativePath(rel, workspace) || isGeneratedDiscoveryPath(rel, target.relPath)) return;
     if (!options.includeHidden && rel.split("/").some(isHiddenName)) return;
-    if (options.glob && !minimatch(rel, options.glob, { dot: true })) return;
+    if (options.glob && !minimatch(displayPath(absFile, globBase), options.glob, { dot: true })) return;
     files.push(rel);
   }
 
@@ -318,7 +338,7 @@ export async function listFiles(
     for (const entry of entries) {
       if (files.length >= options.maxFiles) return;
       const abs = path.join(absDir, entry.name);
-      const rel = displayPath(abs, workspace.root);
+      const rel = label(abs);
       if (guard.isBlockedRelativePath(rel, workspace) || isGeneratedDiscoveryPath(rel, target.relPath)) continue;
       if (!options.includeHidden && rel.split("/").some(isHiddenName)) continue;
       if (entry.isDirectory()) await walk(abs);
@@ -410,7 +430,7 @@ export async function writeTextFile(
 
     const diff = makeUnifiedDiff(oldText, content, resolved.relPath);
     guard.resolve(workspace, filePath, { forWrite: true });
-    await writeText(resolved.absPath, content, existed ? oldText : undefined, resolved.relPath, () => { guard.resolve(workspace, filePath, { forWrite: true }); });
+    await writeGuardedFile(resolved.absPath, content, existed ? oldText : undefined, resolved.relPath, () => { guard.resolve(workspace, filePath, { forWrite: true }); });
     return { path: resolved.relPath, bytes: contentBytes, sha256: sha256(content), existed, diff };
   });
 }
@@ -462,7 +482,7 @@ export async function editTextFile(
 
     const diff = makeUnifiedDiff(before, after, resolved.relPath);
     guard.resolve(workspace, filePath, { forWrite: true });
-    await writeText(resolved.absPath, after, before, resolved.relPath, () => { guard.resolve(workspace, filePath, { forWrite: true }); });
+    await writeGuardedFile(resolved.absPath, after, before, resolved.relPath, () => { guard.resolve(workspace, filePath, { forWrite: true }); });
     return { path: resolved.relPath, replacements, bytes: afterBytes, sha256: sha256(after), diff };
   });
 }
@@ -486,7 +506,7 @@ export async function ensureAiBridge(config: CodexProConfig, guard: PathGuard, w
     if (!fs.existsSync(resolved.absPath)) {
       await fsp.mkdir(path.dirname(resolved.absPath), { recursive: true });
       try {
-        await writeText(resolved.absPath, content, undefined, rel, () => { guard.resolve(workspace, rel, { forWrite: true }); });
+        await writeGuardedFile(resolved.absPath, content, undefined, rel, () => { guard.resolve(workspace, rel, { forWrite: true }); });
         created.push(rel);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;

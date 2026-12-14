@@ -22,7 +22,7 @@ try {
   const release = assertCodexProReleaseEnvironment();
   const publishArgs = process.argv.slice(2);
   if (publishArgs.some((arg) => arg === "--ignore-scripts" || arg.startsWith("--ignore-scripts="))) {
-    throw new Error("--ignore-scripts is not allowed for CodexPro releases.");
+    throw new Error("--ignore-scripts is not allowed for CodexPro Full releases.");
   }
 
   runNpm(["run", "release:check"], release.root);

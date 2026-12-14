@@ -110,7 +110,7 @@ export async function runOpenAiKeyCommand({
   const secret = fromEnv || await readHiddenSecret(input, output, 'OpenAI runtime API key (masked): ');
   const filePath = saveOpenAiRuntimeKey(homeDir, secret);
   output.write(`OK Saved OpenAI runtime API key to protected file: ${filePath}\n`);
-  output.write('   CodexPro profiles never store the key value.\n');
+  output.write('   CodexPro Full profiles never store the key value.\n');
 }
 export function resolveOpenAiRuntimeKey(homeDir, env = process.env) {
   if (env.CONTROL_PLANE_API_KEY) {

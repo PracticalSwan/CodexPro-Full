@@ -299,11 +299,81 @@ try {
       if (String(JSON.stringify(viaTool)).includes(fixture.url)) {
         throw new Error('import_file result leaked download_url');
       }
+      } finally {
+        client.close();
+      }
+
+      // IMPORT-01 regression: the overwrite branch must publish through a staging
+      // file inside the destination directory. The download staging file lives in
+      // os.tmpdir(), so a cross-filesystem rename (EXDEV) fails there; the fixture
+      // workspace normally shares the temp volume, which is why that failure is
+      // masked. Simulate it deterministically in-process: while the wrapper is
+      // active, any rename whose source directory differs from the destination
+      // directory is rejected with EXDEV, exactly as rename(2) does across volumes.
+      // A fix that stages inside the destination directory publishes via a
+      // same-directory rename and succeeds.
+      const crossVolumeScratch = process.env.CODEXPRO_SMOKE_ALT_VOLUME_PARENT
+        ? await createScratch(process.env.CODEXPRO_SMOKE_ALT_VOLUME_PARENT)
+        : null;
+      try {
+        const exdevTarget = path.join(root, 'docs/evidence/overwrite-exdev.png');
+        await fs.writeFile(exdevTarget, png);
+        const originalRename = fs.rename;
+        fs.rename = async (source, destination) => {
+          if (path.dirname(String(source)) !== path.dirname(String(destination))) {
+            const error = new Error(`rename ${source} -> ${destination}: cross-filesystem rename refused`);
+            error.code = 'EXDEV';
+            error.errno = 18;
+            error.syscall = 'rename';
+            throw error;
+          }
+          return originalRename(source, destination);
+        };
+        try {
+          const exdevOverwrite = await importAttachmentFile(config, guard, workspace, {
+            file: { download_url: fixture.url, file_id: 'file_smoke_exdev', mime_type: 'image/png' },
+            destination: 'docs/evidence/overwrite-exdev.png',
+            overwrite: true,
+            env
+          });
+          if (!exdevOverwrite.overwritten) throw new Error('simulated cross-volume overwrite did not report overwritten');
+          const exdevSaved = await fs.readFile(exdevTarget);
+          if (!exdevSaved.equals(png)) throw new Error('simulated cross-volume overwrite bytes mismatch');
+          const evidence = await fs.readdir(path.join(root, 'docs/evidence'));
+          const leftovers = evidence.filter((entry) => entry.includes('codexpro-'));
+          if (leftovers.length) throw new Error(`overwrite import left staging files behind: ${leftovers.join(', ')}`);
+        } finally {
+          fs.rename = originalRename;
+        }
+
+        // Optional real cross-volume check: with CODEXPRO_SMOKE_ALT_VOLUME_PARENT set
+        // to a directory on another volume, the same overwrite case runs without the
+        // simulated wrapper and must survive the genuine EXDEV condition.
+        if (crossVolumeScratch) {
+          const altRoot = crossVolumeScratch.root;
+          const altConfig = loadConfig(['--root', altRoot, '--write', 'workspace', '--bash', 'off']);
+          const altGuard = new PathGuard(altConfig);
+          const altWorkspace = new WorkspaceManager(altConfig).defaultWorkspace();
+          await importAttachmentFile(altConfig, altGuard, altWorkspace, {
+            file: { download_url: fixture.url, file_id: 'file_smoke_alt_volume', mime_type: 'image/png' },
+            destination: 'docs/evidence/alt-volume.png',
+            env
+          });
+          const altOverwrite = await importAttachmentFile(altConfig, altGuard, altWorkspace, {
+            file: { download_url: fixture.url, file_id: 'file_smoke_alt_volume', mime_type: 'image/png' },
+            destination: 'docs/evidence/alt-volume.png',
+            overwrite: true,
+            env
+          });
+          if (!altOverwrite.overwritten) throw new Error('alt-volume overwrite did not report overwritten');
+          const altSaved = await fs.readFile(path.join(altRoot, 'docs/evidence/alt-volume.png'));
+          if (!altSaved.equals(png)) throw new Error('alt-volume overwrite bytes mismatch');
+        }
+      } finally {
+        if (crossVolumeScratch) await removeScratch(crossVolumeScratch);
+      }
     } finally {
-      client.close();
-    }
-  } finally {
-    await fixture.close();
+      await fixture.close();
     await redirectFixture.close();
     await redirector.close();
   }

@@ -1,16 +1,16 @@
 // Isolated HTTP lifecycle fixture. Pass an installed http.js path for baseline reproduction.
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import net from "node:net";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "codexpro-session-test-"));
-const identity = await fs.lstat(root);
+import { createScratch, removeScratch } from "../dist/scratchSafety.js";
+const scratch = await createScratch();
+const root = scratch.root;
 const workspace = path.join(root, "workspace");
 await fs.mkdir(workspace);
 const port = await new Promise((resolve, reject) => {
@@ -18,9 +18,10 @@ const port = await new Promise((resolve, reject) => {
   s.listen(0,"127.0.0.1",()=>{const p=s.address().port;s.close(e=>e?reject(e):resolve(p));});
 });
 const credential = randomBytes(32).toString("hex");
-const env = Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^CODEXPRO_|^CODEXBASE_BRIDGE_|^CODEX_HOME$/i.test(k)));
-Object.assign(env,{CODEXPRO_ROOT:workspace,CODEXPRO_HOST:"127.0.0.1",CODEXPRO_PORT:String(port),
+const env = Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^CODEXPRO_|^CODEBASE_BRIDGE_|^CODEX_HOME$/i.test(k)));
+Object.assign(env,{CODEXPRO_HOME:path.join(root,"home"),CODEXPRO_ROOT:workspace,CODEXPRO_HOST:"127.0.0.1",CODEXPRO_PORT:String(port),
   CODEXPRO_HTTP_TOKEN:credential,CODEXPRO_MCP_ALLOW_QUERY_TOKEN:"0",CODEXPRO_MAX_HTTP_SESSIONS:"1",
+  CODEXPRO_TUNNEL:"openai",CODEXPRO_MAX_READ_BYTES:"2000000",
   CODEXPRO_HTTP_SESSION_TTL_MS:"60000",CODEXPRO_BASH_MODE:"full",CODEXPRO_WRITE_MODE:"workspace",
   CODEXPRO_TOOL_MODE:"full",CODEXPRO_CODEX_SESSIONS:"off",CODEX_HOME:path.join(root,"codex"),
   CODEXPRO_CODEX_DIR:path.join(root,"codex")});
@@ -35,12 +36,13 @@ const url="http://127.0.0.1:"+port;
 const headers={Authorization:"Bearer "+credential,Accept:"application/json, text/event-stream","Content-Type":"application/json"};
 const post=(body,session,extra={})=>fetch(url+"/mcp",{method:"POST",headers:{...headers,...(session?{"Mcp-Session-Id":session}:{}),...extra},body:JSON.stringify(body),signal:AbortSignal.timeout(10000)});
 const init=()=>post({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-03-26",capabilities:{},clientInfo:{name:"session-capacity-fixture",version:"1.0"}}});
-const list=session=>post({jsonrpc:"2.0",id:2,method:"tools/list",params:{}},session);
+const list=session=>post({jsonrpc:"2.0",id:randomUUID(),method:"tools/list",params:{}},session);
 const diagnostics=async()=>{const r=await fetch(url+"/admin/diagnostics",{headers});assert.equal(r.status,200);return (await r.json()).connection;};
 let client;
 try{
   for(let i=0;i<150&&!stderr.includes("HTTP MCP listening");i++){if(child.exitCode!==null)throw Error("fixture server exited");await delay(100);}
   assert(stderr.includes("HTTP MCP listening"),"fixture server not ready");
+  const blank=await post({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-03-26",capabilities:{},clientInfo:{name:"blank-fixture",version:"1.0"}}},undefined,{"Mcp-Session-Id":""});assert.equal(blank.status,400);await blank.text();
   const missing=await list();assert.equal(missing.status,400);await missing.text();
   const unknown=await list(randomUUID());assert.equal(unknown.status,404);await unknown.text();
   const wrongOrigin=await post({jsonrpc:"2.0",method:"tools/list"},undefined,{Origin:"https://not-authorized.invalid"});assert.equal(wrongOrigin.status,403);await wrongOrigin.text();
@@ -63,6 +65,16 @@ try{
   const compact = await client.callTool({name:"read_many",arguments:{...args,result_format:"compact"}});
   assert.deepEqual(compact.structuredContent.items,legacy.structuredContent.items);
   assert(Buffer.byteLength(JSON.stringify(compact)) < Buffer.byteLength(JSON.stringify(legacy)) * 0.75);
+  // Escaped control characters expand in both structured and legacy JSON;
+  // measure the actual result, not just the file byte budget.
+  await fs.writeFile(path.join(workspace,"escaping.txt"),"\u0001".repeat(1000000));
+  const largeArgs={items:[{path:"escaping.txt"}],max_total_bytes:2000000};
+  const oversized=await client.callTool({name:"read_many",arguments:largeArgs});
+  assert.equal(oversized.isError,true);assert.equal(oversized.structuredContent.response_budget_exceeded,true);
+  assert(oversized.structuredContent.serialized_result_bytes>9*1024*1024);
+  const compactLarge=await client.callTool({name:"read_many",arguments:{...largeArgs,result_format:"compact"}});
+  assert.notEqual(compactLarge.isError,true);assert.equal(compactLarge.structuredContent.items[0].bytes,1000000);assert.equal(compactLarge.structuredContent.items[0].text.slice(4),"\u0001".repeat(1000000));
+  assert(Buffer.byteLength(JSON.stringify(compactLarge))<=9*1024*1024);
 
   const active=client.callTool({name:"bash",arguments:{command:"node -e \"require('node:fs').writeFileSync('active.marker','ready'); setTimeout(()=>console.log('finished'),3500)\""}});
   active.catch(()=>{});
@@ -78,11 +90,15 @@ try{
   const controller = new AbortController();
   const disconnected = fetch(url+"/mcp", {
     method:"POST", headers:{...headers,"Mcp-Session-Id":id,"MCP-Protocol-Version":"2025-03-26"},
-    body:JSON.stringify({jsonrpc:"2.0",id:91,method:"tools/call",params:{name:"bash",arguments:{command:"node -e \"require('node:fs').appendFileSync('disconnect.marker','started;'); setTimeout(()=>require('node:fs').appendFileSync('disconnect.marker','finished;'),1500)\""}}}),
+    body:JSON.stringify({jsonrpc:"2.0",id:91,method:"tools/call",params:{name:"bash",arguments:{command:"node -e \"require('node:fs').appendFileSync('disconnect.marker','started;'); const gate=setInterval(()=>{if(require('node:fs').existsSync('release.marker')){clearInterval(gate);require('node:fs').appendFileSync('disconnect.marker','finished;')}},50);setTimeout(()=>{clearInterval(gate)},12000).unref()\""}}}),
     signal:controller.signal
   }).then(response=>response.text()).catch(()=>null);
   for(let i=0;i<100;i++){if(await fs.stat(path.join(workspace,"disconnect.marker")).catch(()=>null))break;await delay(50);}
   assert(await fs.stat(path.join(workspace,"disconnect.marker")).catch(()=>null),"disconnect mutation marker missing");
+  const duplicate = await post({jsonrpc:"2.0",id:91,method:"tools/call",params:{name:"bash",arguments:{command:"node -e \"require('node:fs').writeFileSync('duplicate.marker','unexpected')\""}}},id);
+  await duplicate.text();
+  assert.equal(await fs.stat(path.join(workspace,"duplicate.marker")).catch(()=>null),null,"duplicate in-flight request ID executed a second mutation");
+  assert.equal(duplicate.status,400,"duplicate request ID must be rejected");
   controller.abort();
   await disconnected;
   let disconnectedEvidence;
@@ -92,11 +108,22 @@ try{
     await delay(50);
   }
   assert(disconnectedEvidence.http_failure_reasons?.transport_interrupted>=1,"aborted POST must have a sanitized interruption reason");
+  const duringDisconnect=await init();await duringDisconnect.text();
+  assert.equal(duringDisconnect.status,503,"disconnected but executing tool must pin its session");
+  const activeDelete=await fetch(url+"/mcp",{method:"DELETE",headers:{...headers,"Mcp-Session-Id":id,"MCP-Protocol-Version":"2025-03-26"}});
+  const deleteBody=await activeDelete.text();
+  assert.equal(activeDelete.status,405,"active session deletion must not remove the executing session");
+  assert.match(deleteBody,/active|execution/i);
+  const afterDelete=await init();await afterDelete.text();assert.equal(afterDelete.status,503,"active DELETE must not release capacity");
+  const cancelled=await post({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:91,reason:"fixture cancellation"}},id);await cancelled.text();
+  assert.equal(cancelled.status,202,"explicit cancellation notification must be accepted");
+  await fs.writeFile(path.join(workspace,"release.marker"),"release");
   for(let i=0;i<100;i++){
     if((await fs.readFile(path.join(workspace,"disconnect.marker"),"utf8"))==="started;finished;")break;
     await delay(50);
   }
   assert.equal(await fs.readFile(path.join(workspace,"disconnect.marker"),"utf8"),"started;finished;","lost response did not cause duplicate execution");
+  const replayed=await post({jsonrpc:"2.0",id:91,method:"tools/list",params:{}},id);await replayed.text();assert.equal(replayed.status,400,"completed/disconnected request ID cannot be reused");
   let next;
   for(let i=0;i<100;i++){
     next=await init();
@@ -108,23 +135,119 @@ try{
   const malformed=await list("invalid-session");assert.equal(malformed.status,400);await malformed.text();
   const evidence=await diagnostics();
   assert.equal(evidence.response_failures>=7,true);
-  for(const reason of ["missing_session","unknown_session","origin_denied","auth_failure","capacity_rejected","session_evicted","invalid_session"]) assert(evidence.http_failure_reasons?.[reason]>=1,"missing reason: "+reason);
+  for(const reason of ["missing_session_reinitialize","unknown_session","origin_denied","auth_failure","capacity_rejected","session_evicted","invalid_session"]) assert(evidence.http_failure_reasons?.[reason]>=1,"missing reason: "+reason);
   assert.equal(evidence.last_http_failure_reason,"invalid_session");
   const good=await list(nextId);assert.equal(good.status,200);await good.text();
+  const pressure=await diagnostics();
+  assert.equal(pressure.state,"degraded");
+  assert.equal(pressure.session_capacity,1);
+  assert.equal(pressure.session_capacity_reached,true);
+  assert(pressure.recent_session_or_transport_failures>=3);
+  assert.equal(pressure.response_evidence,"local_http_only_not_client_delivery");
+  for(let i=0;i<32;i++){const response=await list(nextId);assert.equal(response.status,200);await response.text();}
   assert.equal((await diagnostics()).state,"healthy");
+  // A transport-level rejection happens before dispatch; its admitted request
+  // IDs must be released instead of burning the session history.
+  const batchIds=Array.from({length:101},(_,i)=>5000+i);
+  const oversizedBatch=await post(batchIds.map(id=>({jsonrpc:"2.0",id,method:"ping",params:{}})),nextId);
+  await oversizedBatch.text();
+  assert.equal(oversizedBatch.status,400,"an oversized batch must be rejected at transport level");
+  const releasedId=await post({jsonrpc:"2.0",id:5000,method:"ping",params:{}},nextId);
+  await releasedId.text();
+  assert.equal(releasedId.status,200,"a transport-rejected request ID must be admitted again");
+  const batchHistory=await diagnostics();
+  assert(batchHistory.http_failure_reasons?.protocol_rejected>=1,"transport rejection must keep its sanitized reason");
   if(process.argv.includes("--expiry")){
     await delay(61_100);
     const expired=await list(nextId);assert.equal(expired.status,404);await expired.text();
     assert((await diagnostics()).http_failure_reasons?.session_expired>=1);
     const reconnect=await init();assert.equal(reconnect.status,200);await reconnect.text();
   }
+  if(process.argv.includes("--history")){
+    const rpc=async(response)=>{
+      const body=await response.text();
+      assert.equal(response.status,200,body.slice(0,500));
+      const payload=response.headers.get("content-type")?.includes("text/event-stream")
+        ? JSON.parse(body.split(/\r?\n/).filter(line=>line.startsWith("data: ")).at(-1).slice(6))
+        : JSON.parse(body);
+      assert.equal(payload.error,undefined,JSON.stringify(payload.error));
+      return payload.result;
+    };
+    const initialized=await init();
+    const exhaustedId=initialized.headers.get("mcp-session-id");assert(exhaustedId);await rpc(initialized);
+    const announce=await post({jsonrpc:"2.0",method:"notifications/initialized"},exhaustedId);assert.equal(announce.status,202);await announce.text();
+    const call=(session,requestId,name,args)=>post({jsonrpc:"2.0",id:requestId,method:"tools/call",params:{name,arguments:args}},session);
+    const opened=await rpc(await call(exhaustedId,2,"open_workspace",{root:workspace,include_tree:false}));
+    const workspaceId=opened.structuredContent.workspace_id;assert(workspaceId);
+    const began=Date.now();
+    for(let base=3;base<=4095;base+=32){
+      await Promise.all(Array.from({length:Math.min(32,4096-base)},(_,i)=>base+i).map(async requestId=>{
+        await rpc(await post({jsonrpc:"2.0",id:requestId,method:"ping",params:{}},exhaustedId));
+      }));
+    }
+    console.log("4095 admitted IDs including initialization and explicit workspace; elapsed ms",Date.now()-began);
+    const mutationArgs={workspace_id:workspaceId,idempotency_key:"history-turnover-fixture",command:"node -e \"require('node:fs').appendFileSync('history.marker','started;');const gate=setInterval(()=>{if(require('node:fs').existsSync('history-release.marker')){clearInterval(gate);require('node:fs').appendFileSync('history.marker','finished;')}},30);setTimeout(()=>clearInterval(gate),8000).unref()\""};
+    const mutation=call(exhaustedId,4096,"bash",mutationArgs).then(rpc);
+    mutation.catch(()=>{});
+    for(let i=0;i<100&&!await fs.stat(path.join(workspace,"history.marker")).catch(()=>null);i++)await delay(50);
+    assert.equal(await fs.readFile(path.join(workspace,"history.marker"),"utf8"),"started;");
+    const overflow=await Promise.all([4097,4098,4099].map(requestId=>call(exhaustedId,requestId,"bash",{workspace_id:workspaceId,command:"node -e \"require('node:fs').writeFileSync('history-overflow.marker','unexpected')\""})));
+    for(const response of overflow){assert.equal(response.status,503);assert.match(await response.text(),/not dispatched/);}
+    const cancel=await post({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:3,reason:"completed fixture ping"}},exhaustedId);
+    assert.equal(cancel.status,202);await cancel.text();
+    const busyDelete=await fetch(url+"/mcp",{method:"DELETE",headers:{...headers,"Mcp-Session-Id":exhaustedId,"MCP-Protocol-Version":"2025-03-26"}});
+    assert.equal(busyDelete.status,405);await busyDelete.text();
+    const busyInit=await init();assert.equal(busyInit.status,503);await busyInit.text();
+    await fs.writeFile(path.join(workspace,"history-release.marker"),"release");
+    const original=await mutation;assert.equal(original.structuredContent.operation.state,"completed");
+    const operationId=original.structuredContent.operation.id;
+    let retired=false;
+    for(let i=0;i<100;i++){
+      const response=await list(exhaustedId);const body=await response.text();
+      if(response.status===404){assert.match(body,/history exhausted/);retired=true;break;}
+      assert.equal(response.status,503);await delay(50);
+    }
+    assert(retired,"exhausted idle session did not retire");
+    assert.equal(await fs.stat(path.join(workspace,"history-overflow.marker")).catch(()=>null),null,"over-limit mutation executed");
+    const replacement=await init();const replacementId=replacement.headers.get("mcp-session-id");assert(replacementId&&replacementId!==exhaustedId);await rpc(replacement);
+    const announceNew=await post({jsonrpc:"2.0",method:"notifications/initialized"},replacementId);assert.equal(announceNew.status,202);await announceNew.text();
+    const reopened=await rpc(await call(replacementId,2,"open_workspace",{root:workspace,include_tree:false}));assert.equal(reopened.structuredContent.workspace_id,workspaceId);
+    const recovered=await rpc(await call(replacementId,3,"operation_status",{workspace_id:workspaceId,operation_id:operationId}));assert.equal(recovered.structuredContent.operation.state,"completed");
+    const replay=await rpc(await call(replacementId,4,"bash",mutationArgs));assert.equal(replay.structuredContent.replayed,true);assert.equal(replay.structuredContent.operation.id,operationId);
+    assert.equal(await fs.readFile(path.join(workspace,"history.marker"),"utf8"),"started;finished;","turnover repeated a mutation");
+    const conflicting=await rpc(await call(replacementId,5,"bash",{...mutationArgs,command:"node -e \"console.log('different')\""}));assert.equal(conflicting.isError,true);
+    const idleDelete=await fetch(url+"/mcp",{method:"DELETE",headers:{...headers,"Mcp-Session-Id":replacementId,"MCP-Protocol-Version":"2025-03-26"}});assert.equal(idleDelete.status,200);await idleDelete.text();
+    const deleted=await list(replacementId);assert.equal(deleted.status,404);await deleted.text();
+    console.log("4096-ID ceiling, concurrent rejection, active DELETE, idle retirement, explicit workspace and durable retry recovery passed");
+  }
+  // A listener failure must surface as one bounded error line, not an unhandled
+  // error-event stack. A Windows excluded port range gives a deterministic bind
+  // refusal; SO_REUSEADDR otherwise lets a second loopback bind succeed.
+  const excludedPorts=spawnSync("netsh.exe",["interface","ipv4","show","excludedportrange","protocol=tcp"],{encoding:"utf8",windowsHide:true});
+  const excludedPort=(excludedPorts.stdout||"").split(/\r?\n/).map(line=>line.match(/^\s+(\d{4,5})\s+\d{4,5}\s/)).find(Boolean)?.[1];
+  assert(excludedPort,"no Windows excluded port range found for the listener failure check");
+  const conflict=spawn(process.execPath,[entry],{cwd:workspace,env:{...env,CODEXPRO_PORT:String(excludedPort)},stdio:["ignore","pipe","pipe"],windowsHide:true});
+  let conflictStderr="";conflict.stderr.on("data",c=>{conflictStderr=(conflictStderr+String(c)).slice(-4000);});
+  const conflictExit=await Promise.race([once(conflict,"exit"),delay(8000).then(()=>null)]);
+  if(conflictExit===null){conflict.kill("SIGKILL");await once(conflict,"exit").catch(()=>{});}
+  assert(conflictExit,"the unbindable listener did not exit");
+  assert.match(conflictStderr,/HTTP listener failed/,"a listener failure must surface as a clear bounded error");
   console.log("HTTP active-capacity, protocol rejection, diagnostics and reinitialization passed"+(process.argv.includes("--expiry")?", including idle expiry":""));
+} catch(error) {
+  console.error(error);
+  throw error;
 } finally {
+  await fs.writeFile(path.join(workspace,"release.marker"),"release").catch(()=>{});
+  if(process.argv.includes("--history")) await fs.writeFile(path.join(workspace,"history-release.marker"),"release").catch(()=>{});
+  for(let i=0;i<100;i++){
+    const marker=await fs.readFile(path.join(workspace,"disconnect.marker"),"utf8").catch(()=>null);
+    if(marker===null||marker==="started;finished;")break;
+    await delay(100);
+  }
+  await delay(500);
   await client?.close().catch(()=>{});
   if(child.exitCode===null)child.kill("SIGTERM");
   await Promise.race([exit,delay(8000)]);
   if(child.exitCode===null&&child.signalCode===null){child.kill("SIGKILL");await exit;}
-  const st=await fs.lstat(root);assert.equal(st.ino,identity.ino);assert.equal(st.dev,identity.dev);assert.equal(await fs.realpath(root),root);
-  async function validate(dir){for(const e of await fs.readdir(dir,{withFileTypes:true})){const p=path.join(dir,e.name);const st=await fs.lstat(p);assert(!st.isSymbolicLink());if(st.isDirectory()){assert.equal(await fs.realpath(p),p);await validate(p);}else assert(st.isFile());}}
-  await validate(root);await fs.rm(root,{recursive:true,maxRetries:10,retryDelay:100});
+  console.log("fixture cleanup",await removeScratch(scratch));
 }

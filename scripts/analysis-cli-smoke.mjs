@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(projectRoot, 'scripts', 'codexpro.mjs');
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-analysis-cli-'));
-const home = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-analysis-cli-home-'));
+const root = await fixtureDir('codexpro-analysis-cli-');
+const home = await fixtureDir('codexpro-analysis-cli-home-');
 
 function run(args) {
   return spawnSync(process.execPath, [cli, ...args], {
@@ -77,7 +77,7 @@ try {
   assert.notEqual(missing.status, 0);
   assert.match(missing.stderr, /does not exist/i);
 
-  const nonGitRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-analysis-cli-non-git-'));
+  const nonGitRoot = await fixtureDir('codexpro-analysis-cli-non-git-');
   try {
     await fs.writeFile(path.join(nonGitRoot, 'main.py'), 'print("non-git")\n', 'utf8');
     const nonGitInspect = run(['inspect', '--root', nonGitRoot, '--json']);

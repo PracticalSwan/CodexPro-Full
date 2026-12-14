@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { CodexProConfig } from "./config.js";
@@ -25,14 +24,6 @@ export interface InstructionResolution {
 
 function identity(p: string): string {
   return process.platform === "win32" ? p.toLowerCase() : p;
-}
-
-function codexHome(): string {
-  const configured = process.env.CODEX_HOME?.trim();
-  if (!configured) return path.join(os.homedir(), ".codex");
-  const expanded = configured === "~" ? os.homedir() : configured.startsWith("~/") || configured.startsWith("~\\") ? path.join(os.homedir(), configured.slice(2)) : configured;
-  if (!path.isAbsolute(expanded)) throw new Error("CODEX_HOME must be absolute.");
-  return path.resolve(expanded);
 }
 
 async function directoryChain(guard: PathGuard, workspace: Workspace, target: string): Promise<string[]> {
@@ -119,7 +110,7 @@ export async function instructionsForPath(config: CodexProConfig, guard: PathGua
     }
   };
   try {
-    await readScope(codexHome(), GLOBAL_NAMES, true, ".");
+    await readScope(config.codexDir, GLOBAL_NAMES, true, ".");
   } catch { warnings.push("Global instruction home: invalid configuration; resolve before edits."); }
   for (const dir of dirs) {
     const guarded = guard.resolve(workspace, dir);

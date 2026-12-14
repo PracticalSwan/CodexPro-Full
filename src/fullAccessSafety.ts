@@ -2,9 +2,41 @@ import { CodexProError } from "./guard.js";
 
 // Bounded static accident prevention, not an interpreter or OS sandbox.
 export const MAX_BASH_COMMAND_UTF16 = 100_000;
-type Dialect = "sh" | "ps" | "cmd";
+export type SafetyDialect = "sh" | "ps" | "cmd";
+type Dialect = SafetyDialect;
+export type SafetyWord = Readonly<{ text: string; dynamic: boolean; quoted: boolean }>;
 type Word = { text: string; dynamic: boolean; quoted: boolean };
 type HereDoc = { delimiter: string; quoted: boolean; stripTabs: boolean; shell: boolean };
+
+// Structured facts carried by remappable deny sites so the command classifier
+// (src/commandClassification.ts) can judge targets without a second parse.
+// Sites without a context deny unconditionally and are never remappable; events
+// observed inside nested payload/substitution inspection are likewise refused
+// continuation by denyOrRecord so opaque nesting always stays a hard denial.
+export type SafetyDenialContext =
+  | { readonly kind: "removal"; readonly exe: string; readonly dialect: SafetyDialect; readonly argv: readonly SafetyWord[]; readonly stdinFed: boolean }
+  | { readonly kind: "git"; readonly sub: string; readonly rest: readonly SafetyWord[] }
+  | { readonly kind: "sync"; readonly exe: string; readonly argv: readonly SafetyWord[] }
+  | { readonly kind: "recycle_bin" };
+export interface SafetyDenialEvent {
+  readonly reason: string;
+  readonly context?: SafetyDenialContext;
+}
+export interface SafetyCommandInvocation {
+  readonly exe: string;
+  readonly head: string;
+  readonly dialect: SafetyDialect;
+  readonly argv: readonly SafetyWord[];
+  readonly nested: boolean;
+  /** Wrapper executables consumed before the head (e.g. sudo, env, xargs). */
+  readonly wrappers: readonly string[];
+}
+export interface SafetyClassifiedInspection {
+  readonly advisories: SafetyAdvisory[];
+  readonly denials: readonly SafetyDenialEvent[];
+  readonly invocations: readonly SafetyCommandInvocation[];
+  readonly blockedReason: string | null;
+}
 
 const advisoryReasons = {
   compound_command: "Compound shell structure was inspected. Static checks cannot establish every subprocess effect.",
@@ -38,20 +70,37 @@ function inspectVariableMutation(argv: Word[]): void {
   if (!target || target.dynamic || !target.text || /[*?\[\]]/.test(target.text)) deny("unresolved PowerShell variable mutation target");
   if (target.text.split(",").some(name => reservedVariables.test(name.trim()))) deny("reserved PowerShell variable mutation");
 }
-function inspectDestructiveUtility(exe: string, args: string[]): void {
+function inspectDestructiveUtility(exe: string, argv: Word[]): void {
+  const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
   if (exe === "rsync" && options.some(arg => /^--(?:delete(?:-|=|$)|remove-source-files(?:=|$))/.test(arg))) {
-    deny("destructive synchronization");
+    denyOrRecord("destructive synchronization", { kind: "sync", exe, argv });
   }
-  if (exe === "robocopy" && args.some(arg => /^\/(?:mir|purge|mov|move)$/i.test(arg))) deny("destructive synchronization or move");
-  if (["format", "format-volume", "diskpart", "clear-disk", "remove-partition", "initialize-disk", "clear-recyclebin", "wipefs", "blkdiscard"].includes(exe) ||
+  if (exe === "robocopy" && args.some(arg => /^\/(?:mir|purge|mov|move)$/i.test(arg))) denyOrRecord("destructive synchronization or move", { kind: "sync", exe, argv });
+  if (exe === "clear-recyclebin") denyOrRecord("potentially destructive storage operation", { kind: "recycle_bin" });
+  if (["format", "format-volume", "diskpart", "clear-disk", "remove-partition", "initialize-disk", "wipefs", "blkdiscard"].includes(exe) ||
       /^mkfs(?:\.[\w-]+)?$/.test(exe) ||
       (["vssadmin", "wbadmin", "cipher"].includes(exe) && args.some(arg => /^(?:delete|clean|wipe)$|^\/w:/i.test(arg)))) {
     deny("potentially destructive storage operation");
   }
 }
 function deny(reason: string): never {
+  if (denyRecorder) blockedDenial ??= reason;
   throw new CodexProError("Full Access safety: " + reason + ". Use a guarded exact-file mutation or an ownership-validated cleanup/reviewed maintenance procedure.");
+}
+// Classification mode hooks. denyRecorder is installed only by
+// inspectFullAccessSafetyForClassification; while it is active, contextual
+// (remappable) deny sites at nesting depth zero record their event and let the
+// parser continue so every later deny site is still evaluated. Everything else
+// denies exactly as before, and the resulting throw names the first blocking
+// reason via blockedDenial.
+let denyRecorder: ((event: SafetyDenialEvent) => boolean) | null = null;
+let invocationRecorder: ((invocation: SafetyCommandInvocation) => void) | null = null;
+let blockedDenial: string | null = null;
+let nestedInspection = 0;
+function denyOrRecord(reason: string, context: SafetyDenialContext): void {
+  if (denyRecorder && nestedInspection === 0 && denyRecorder({ reason, context })) return;
+  deny(reason);
 }
 function executable(value: string): string {
   return value.split(/[\\/]/).at(-1)!.toLowerCase().replace(/\.(?:exe|cmd|bat)$/, "");
@@ -89,6 +138,8 @@ function inspectGit(words: Word[]): void {
   }
   if (words[i]?.dynamic) deny("dynamic Git subcommand");
   const sub = args[i], rest = args.slice(i + 1);
+  const restWords = words.slice(i + 1);
+  const gitContext = (): SafetyDenialContext => ({ kind: "git", sub: sub ?? "", rest: restWords });
   const optionEnd = rest.indexOf("--");
   const options: string[] = [];
   const operands = new Set(["-e", "--exclude", "--source", "-s", "--pathspec-from-file", "--expire", "--expire-unreachable"]);
@@ -100,24 +151,25 @@ function inspectGit(words: Word[]): void {
   const has = (...values: string[]) => options.some(v => values.includes(v));
   const short = (letter: string) => options.some(v => /^-[^-]+$/.test(v) && v.slice(1).includes(letter));
   const force = () => options.some(v => /^--force(?:-|=|$)/.test(v)) || short("f");
-  if (["reset", "rebase", "filter-branch", "filter-repo"].includes(sub ?? "")) deny("history or working-tree rewriting Git operation");
-  if (sub === "clean" && !has("--dry-run", "-n") && !short("n")) deny("destructive Git clean");
+  if (["reset", "rebase", "filter-branch", "filter-repo"].includes(sub ?? "")) denyOrRecord("history or working-tree rewriting Git operation", gitContext());
+  if (sub === "clean" && !has("--dry-run", "-n") && !short("n")) denyOrRecord("destructive Git clean", gitContext());
   if (sub === "push" && (force() || rest.some(v => /^[+:]/.test(v)) || has("--delete", "--mirror", "-d"))) deny("force or deletion Git push");
-  if (sub === "branch" && (short("D") || force())) deny("forced Git branch mutation");
-  if (sub === "commit" && has("--amend")) deny("Git commit history rewrite");
-  if ((sub === "checkout" || sub === "switch") && (force() || (optionEnd !== -1 || has("--discard-changes", "-B", "-C", ".")))) deny("destructive Git checkout or switch");
-  if (sub === "restore" && ((!has("--staged") && !short("S")) || has("--worktree") || short("W"))) deny("working-tree Git restore");
-  if (sub === "rm" && !has("--cached", "--dry-run", "-n") && !short("n")) deny("working-tree Git removal");
-  if (sub === "stash" && rest.some(v => ["clear", "drop", "pop"].includes(v))) deny("Git stash discard or pop");
-  if (sub === "worktree" && rest.some(v => ["remove", "prune"].includes(v)) && !has("--dry-run", "-n") && !short("n")) deny("Git worktree removal");
+  if (sub === "branch" && (short("D") || force())) denyOrRecord("forced Git branch mutation", gitContext());
+  if (sub === "commit" && has("--amend")) denyOrRecord("Git commit history rewrite", gitContext());
+  if ((sub === "checkout" || sub === "switch") && (force() || (optionEnd !== -1 || has("--discard-changes", "-B", "-C", ".")))) denyOrRecord("destructive Git checkout or switch", gitContext());
+  if (sub === "restore" && ((!has("--staged") && !short("S")) || has("--worktree") || short("W"))) denyOrRecord("working-tree Git restore", gitContext());
+  if (sub === "rm" && !has("--cached", "--dry-run", "-n") && !short("n")) denyOrRecord("working-tree Git removal", gitContext());
+  if (sub === "stash" && rest.some(v => ["clear", "drop", "pop"].includes(v))) denyOrRecord("Git stash discard or pop", gitContext());
+  if (sub === "worktree" && rest.some(v => ["remove", "prune"].includes(v)) && !has("--dry-run", "-n") && !short("n")) denyOrRecord("Git worktree removal", gitContext());
   if (sub === "reflog" && rest.some(v => ["expire", "delete", "drop"].includes(v)) && !has("--dry-run", "-n") && !short("n")) deny("Git reflog removal");
-  if (sub === "tag" && (force() || short("d") || has("--delete"))) deny("forced or deletion Git tag mutation");
+  if (sub === "tag" && (force() || short("d") || has("--delete"))) denyOrRecord("forced or deletion Git tag mutation", gitContext());
 }
 
 function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: number, dialect: Dialect, heredocs: HereDoc[], invoked = false): void {
   if (!words.length) return;
   if (depth > 12) deny("nested command limit exceeded");
   let i = 0;
+  const wrapperChain: string[] = [];
   const skipOptions = (operands: Set<string>) => {
     while (i < words.length && words[i].text.startsWith("-")) {
       const option = words[i++].text;
@@ -139,6 +191,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     if (["command", "exec", "builtin", "nohup", "time", "env", "sudo", "timeout", "nice", "xargs", "busybox"].includes(exe)) {
       findings.add("shell_wrapper");
       if (exe === "sudo") findings.add("system_utility");
+      wrapperChain.push(exe);
       i++;
       skipOptions(new Set(exe === "env" ? ["-u", "--unset", "-C", "--chdir"] :
         exe === "sudo" ? ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-r", "-t", "--user", "--group", "--chdir"] :
@@ -156,18 +209,22 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     if (assignment && reservedVariables.test(assignment[1])) deny("reserved PowerShell variable assignment");
     return; // PowerShell variable expressions do not invoke a command without a call operator.
   }
+  if (invocationRecorder) invocationRecorder({ exe, head: head.text, dialect, argv, nested: nestedInspection > 0, wrappers: [...wrapperChain] });
   if (head.dynamic) deny("dynamic command position");
   if (argv.some(word => word.dynamic)) findings.add("dynamic_arguments");
   if (/^(?:node|nodejs|python(?:[23](?:\.\d+)?)?|py|ruby|perl|deno|bun|tsx)$/.test(exe) ||
       (["npm", "pnpm", "yarn", "bun"].includes(exe) && ["run", "run-script", "test", "exec", "dlx"].includes(args[0]))) findings.add("custom_script");
   if (["systemctl", "service", "sc", "net", "reg", "get-service", "get-process", "tasklist", "taskkill", "wsl"].includes(exe)) findings.add("system_utility");
-  if (removal.has(exe)) deny("raw removal command");
+  // xargs appends unenumerable stdin items to the removal operands, so the
+  // target set is never statically bounded when xargs wraps a removal.
+  if (removal.has(exe)) denyOrRecord("raw removal command", { kind: "removal", exe, dialect, argv, stdinFed: wrapperChain.includes("xargs") });
   if (dialect === "ps" && !head.quoted && /^\[(?:system\.)?io\.(?:file|directory)\]::delete$/i.test(head.text)) deny("direct PowerShell filesystem deletion");
   if (exe === "wsl" && ["-e", "--exec"].includes(args[0])) {
     if (argv.length < 2) deny("missing WSL command payload");
-    inspectWords(findings, argv.slice(1), depth + 1, "sh", []);
+    nestedInspection++;
+    try { inspectWords(findings, argv.slice(1), depth + 1, "sh", []); } finally { nestedInspection--; }
   }
-  inspectDestructiveUtility(exe, args);
+  inspectDestructiveUtility(exe, argv);
   if (dialect === "ps" && variableMutators.has(exe)) inspectVariableMutation(argv);
   if (exe === "git") inspectGit(argv);
   if (exe === "find") {
@@ -176,14 +233,16 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
       if (["-exec", "-execdir", "-ok", "-okdir"].includes(args[j])) {
         let end = j + 1;
         while (end < args.length && ![";", "+"].includes(args[end])) end++;
-        inspectWords(findings, argv.slice(j + 1, end), depth + 1, dialect, []);
+        nestedInspection++;
+        try { inspectWords(findings, argv.slice(j + 1, end), depth + 1, dialect, []); } finally { nestedInspection--; }
         j = end;
       }
     }
   }
   if (exe === "eval" || (dialect === "ps" && ["invoke-expression", "iex"].includes(exe))) {
     if (argv.some(w => w.dynamic)) deny("dynamic shell evaluation");
-    inspect(findings, args.join(" "), depth + 1, dialect);
+    nestedInspection++;
+    try { inspect(findings, args.join(" "), depth + 1, dialect); } finally { nestedInspection--; }
   }
   if (shells.has(exe)) {
     findings.add("shell_wrapper");
@@ -197,7 +256,8 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
       if (payload + 1 >= args.length) deny("missing shell command payload");
       const selected = ps || cmd ? argv.slice(payload + 1) : argv.slice(payload + 1, payload + 2);
       if (selected.some(w => w.dynamic)) deny("dynamic shell payload");
-      inspect(findings, selected.map(w => w.text).join(" "), depth + 1, ps ? "ps" : cmd ? "cmd" : "sh");
+      nestedInspection++;
+      try { inspect(findings, selected.map(w => w.text).join(" "), depth + 1, ps ? "ps" : cmd ? "cmd" : "sh"); } finally { nestedInspection--; }
     } else if (!ps && !cmd) {
       findings.add("custom_script");
       for (const h of heredocs) h.shell = true;
@@ -270,14 +330,16 @@ function inspect(findings: Set<AdvisoryCategory>, input: string, depth = 0, dial
     }
     if ((dialect === "sh" || dialect === "ps") && c === "$" && next === "(") {
       const close = substitution(i + 2);
-      inspect(findings, input.slice(i + 2, close), depth + 1, dialect);
+      nestedInspection++;
+      try { inspect(findings, input.slice(i + 2, close), depth + 1, dialect); } finally { nestedInspection--; }
       dynamic = true; started = true; i = close; continue;
     }
     if (dialect === "sh" && c.charCodeAt(0) === 96) {
       let close = i + 1;
       for (; close < input.length && input[close].charCodeAt(0) !== 96; close++) if (input[close] === "\\") close++;
       if (close >= input.length) deny("unterminated command substitution");
-      inspect(findings, input.slice(i + 1, close), depth + 1, "sh");
+      nestedInspection++;
+      try { inspect(findings, input.slice(i + 1, close), depth + 1, "sh"); } finally { nestedInspection--; }
       dynamic = true; started = true; i = close; continue;
     }
     if ((c === "$" && dialect !== "cmd") || ((c === "%" || c === "!") && dialect === "cmd")) dynamic = true;
@@ -290,7 +352,8 @@ function inspect(findings: Set<AdvisoryCategory>, input: string, depth = 0, dial
     if ((c === "<" || c === ">") && dialect === "sh") {
       if (next === "(") {
         const close = substitution(i + 2);
-        inspect(findings, input.slice(i + 2, close), depth + 1, dialect);
+        nestedInspection++;
+        try { inspect(findings, input.slice(i + 2, close), depth + 1, dialect); } finally { nestedInspection--; }
         dynamic = true; started = true; i = close; continue;
       }
       if (started && /^\d+$/.test(text) && !quoted) { text = ""; started = false; } else flush();
@@ -317,7 +380,7 @@ function inspect(findings: Set<AdvisoryCategory>, input: string, depth = 0, dial
             const line = input.slice(cursor, last).replace(/\r$/, "");
             if ((doc.stripTabs ? line.replace(/^\t+/, "") : line) === doc.delimiter) {
               const body = input.slice(start, cursor);
-              if (doc.shell) inspect(findings, body, depth + 1, "sh");
+              if (doc.shell) { nestedInspection++; try { inspect(findings, body, depth + 1, "sh"); } finally { nestedInspection--; } }
               else if (!doc.quoted && /[$\x60]/.test(body)) inspect(findings, body, depth + 1, "sh", true);
               i = last; found = true; break;
             }
@@ -338,9 +401,43 @@ function inspect(findings: Set<AdvisoryCategory>, input: string, depth = 0, dial
   if (pendingDocs.length) deny("unterminated here-document");
 }
 
-export function assertFullAccessSafety(command: string): SafetyAdvisory[] {
+function advisoriesFrom(findings: Set<AdvisoryCategory>): SafetyAdvisory[] {
+  return [...findings].map(category => ({category, severity: "advisory", reason: advisoryReasons[category], requiresAdditionalAuthorization: false}));
+}
+
+export function assertFullAccessSafety(command: string, dialect: Dialect = "sh"): SafetyAdvisory[] {
   const findings = new Set<AdvisoryCategory>();
   // Any hard denial still throws before advisory results can be returned.
-  inspect(findings, command);
-  return [...findings].map(category => ({category, severity: "advisory", reason: advisoryReasons[category], requiresAdditionalAuthorization: false}));
+  inspect(findings, command, 0, dialect);
+  return advisoriesFrom(findings);
+}
+
+// Non-throwing inspection for the command classifier: remappable deny sites
+// record structured denial events and continue so the complete set of
+// approval candidates is enumerated; every other deny site throws exactly as
+// in assertFullAccessSafety and the reason is surfaced as blockedReason.
+// Module state is restored even when an unexpected error propagates.
+export function inspectFullAccessSafetyForClassification(command: string, dialect: Dialect = "sh"): SafetyClassifiedInspection {
+  const findings = new Set<AdvisoryCategory>();
+  const denials: SafetyDenialEvent[] = [];
+  const invocations: SafetyCommandInvocation[] = [];
+  const savedDenyRecorder = denyRecorder, savedInvocationRecorder = invocationRecorder;
+  const savedNestedInspection = nestedInspection, savedBlockedDenial = blockedDenial;
+  let blockedReason: string | null = null;
+  denyRecorder = (event) => { denials.push(event); return true; };
+  invocationRecorder = (invocation) => { invocations.push(invocation); };
+  nestedInspection = 0;
+  blockedDenial = null;
+  try {
+    inspect(findings, command, 0, dialect);
+  } catch (error) {
+    if (error instanceof CodexProError) blockedReason = blockedDenial ?? "uninspectable nested shell command";
+    else throw error;
+  } finally {
+    denyRecorder = savedDenyRecorder;
+    invocationRecorder = savedInvocationRecorder;
+    nestedInspection = savedNestedInspection;
+    blockedDenial = savedBlockedDenial;
+  }
+  return { advisories: advisoriesFrom(findings), denials, invocations, blockedReason };
 }

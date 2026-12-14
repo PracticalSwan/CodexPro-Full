@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/client';
 import { loadConfig } from '../dist/config.js';
 import { toolNamesForMode, serverInstructions } from '../dist/server.js';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
-const base = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-testing-labs-'));
+const base = await fixtureDir('codexpro-testing-labs-');
 const root = path.join(base, 'repo');
 const home = path.join(base, 'home');
 await fs.mkdir(root);

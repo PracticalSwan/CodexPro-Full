@@ -38,6 +38,14 @@ function safeRelative(value: string): string {
   if (!normalized || path.posix.isAbsolute(normalized) || path.win32.isAbsolute(value) || normalized.includes(":") || normalized.split("/").some(p => !p || p === "." || p === "..")) fail("use a normalized workspace-relative source path.");
   return normalized;
 }
+function containedPath(root: string, rel: string): string {
+  const normalized = safeRelative(rel);
+  const resolvedRoot = path.resolve(root);
+  const target = path.resolve(resolvedRoot, ...normalized.split("/"));
+  const relative = path.relative(resolvedRoot, target);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) fail("path escapes the disposable fixture root.");
+  return target;
+}
 function sourcePath(value: string): string {
   const rel = safeRelative(value);
   if (!/\.(?:[cm]?[jt]sx?|py|go|rs|java|cs|swift|rb|php|c|cpp|h|hpp)$/i.test(rel) ||
@@ -176,7 +184,7 @@ async function snapshot(config: CodexProConfig, guard: PathGuard, workspace: Wor
     }
     if (hasSecretValue(data.toString("utf8"))) { omitted++; continue; }
     if (dest) {
-      const target = path.join(dest, ...rel.split("/"));
+      const target = containedPath(dest, rel);
       await fsp.mkdir(path.dirname(target), { recursive: true });
       await fsp.writeFile(target, data, { flag: "wx", mode: stat.mode & 0o777 });
     }
@@ -255,7 +263,7 @@ export async function challengeTests(config: CodexProConfig, guard: PathGuard, w
       const runRoot = path.join(scratch!.root, label);
       await fsp.cp(base, runRoot, { recursive: true, errorOnExist: true, force: false });
       {
-        if (mutation) await fsp.writeFile(path.join(runRoot, ...mutation.path.split("/")), mutation.content, "utf8");
+        if (mutation) await fsp.writeFile(containedPath(runRoot, mutation.path), mutation.content, "utf8");
         const isolated = { id: workspace.id, root: runRoot, openedAt: workspace.openedAt };
         const isolatedConfig = { ...config, defaultRoot: runRoot, allowedRoots: [runRoot], inheritEnv: false };
         const isolatedGuard = new PathGuard(isolatedConfig);
@@ -271,7 +279,7 @@ export async function challengeTests(config: CodexProConfig, guard: PathGuard, w
     for (let i = 0; i < mutations.length; i++) {
       const mutation = mutations[i];
       if (!baselinePassed) { results.push({ path: mutation.path, status: "not_run", reason: "A passing, recognized baseline is required." }); continue; }
-      const bytes = await boundedRead(path.join(base, ...mutation.path.split("/")), MAX_FILE);
+      const bytes = await boundedRead(containedPath(base, mutation.path), MAX_FILE);
       if (!bytes) { results.push({ path: mutation.path, status: "invalid", reason: "Source exceeds the mutation limit." }); continue; }
       let text: string;
       try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }

@@ -19,6 +19,18 @@ function unsafeName(raw:string):boolean{
   const normalized=path.posix.normalize(name);
   return normalized===".."||normalized.startsWith("../")||path.posix.isAbsolute(normalized);
 }
+// Extraction bound: an entry target must resolve inside the scratch extraction
+// root. parseZipBuffer already rejects absolute/traversal entry names via
+// unsafeName; this asserts the same invariant at the write site so the bound
+// is explicit where the fs path is joined, independent of the parse gate.
+function entryTarget(root:string,entry:ArchiveEntry):string{
+  if(unsafeName(entry.name))throw new CodexProError(`Archive contains unsafe traversal/absolute path: ${entry.name}`);
+  const resolvedRoot=path.resolve(root);
+  const target=path.resolve(resolvedRoot,...entry.name.split("/").filter(Boolean));
+  const rel=path.relative(resolvedRoot,target);
+  if(!rel||rel===".."||rel.startsWith(`..${path.sep}`)||path.isAbsolute(rel))throw new CodexProError(`Archive entry escapes the extraction root: ${entry.name}`);
+  return target;
+}
 function findEocd(buffer:Buffer):number{
   const min=Math.max(0,buffer.length-(22+65535));
   for(let i=buffer.length-22;i>=min;i--) if(buffer.readUInt32LE(i)===0x06054b50)return i;
@@ -77,7 +89,7 @@ export async function extractArchive(config:CodexProConfig,guard:PathGuard,works
     let renamed=false;
     try{
       for(const entry of entries){
-        const target=path.join(scratch.root,...entry.name.split("/").filter(Boolean));
+        const target=entryTarget(scratch.root,entry);
         if(entry.directory){await fsp.mkdir(target,{recursive:true});continue;}
         await fsp.mkdir(path.dirname(target),{recursive:true});
         await fsp.writeFile(target,extractZipEntry(buffer,entry,config),{flag:"wx"});

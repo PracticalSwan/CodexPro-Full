@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { withWindowsExclusiveLock } from "./windows-exclusive-lock.mjs";
 import { createIsolatedExecution, removeIsolatedExecution, sourceGitState } from "../dist/goals/isolation.js";
 import { GoalStore } from "../dist/goals/store.js";
+import { fixtureDir } from "./smoke-fixtures.mjs";
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), "codexpro-goal-platform-"));
-const goalBase = await fs.mkdtemp(path.join(os.tmpdir(), "codexpro-goal-store-"));
+const root = await fixtureDir("codexpro-goal-platform-");
+const goalBase = await fixtureDir("codexpro-goal-store-");
 function git(args) { const r=spawnSync("git",args,{cwd:root,encoding:"utf8"}); if(r.status!==0) throw new Error(r.stderr||r.stdout); return r.stdout.trim(); }
 try {
   git(["init"]); await fs.writeFile(path.join(root,"tracked.txt"),"base\n"); git(["add","tracked.txt"]);

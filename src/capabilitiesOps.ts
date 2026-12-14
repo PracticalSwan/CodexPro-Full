@@ -31,6 +31,7 @@ export interface McpServerInventoryItem {
 }
 
 const MAX_MCP_SERVER_INVENTORY = 120;
+const MAX_MCP_SOURCE_BYTES = 200_000;
 
 function unique<T>(items: T[], key: (item: T) => string): T[] {
   const seen = new Set<string>();
@@ -225,7 +226,9 @@ async function findSkillFiles(
   out: Array<{ file: string; precedence: number; source: SkillInventoryItem["source"] }>,
   maxItems: number,
   precedence: number,
-  source: SkillInventoryItem["source"]
+  source: SkillInventoryItem["source"],
+  scope: string[],
+  stats: { excludedLinks: number }
 ): Promise<void> {
   if (out.length >= maxItems || maxDepth < 0) return;
   const entries = (await safeReaddir(root)).sort((a, b) => a.name.localeCompare(b.name));
@@ -238,14 +241,20 @@ async function findSkillFiles(
       continue;
     }
     if (entry.isDirectory()) {
-      await findSkillFiles(abs, maxDepth - 1, out, maxItems, precedence, source);
+      await findSkillFiles(abs, maxDepth - 1, out, maxItems, precedence, source, scope, stats);
       continue;
     }
     if (entry.isSymbolicLink()) {
       try {
         const target = realpathOrUndefined(abs);
         if (target && (await fsp.stat(target)).isDirectory()) {
-          await findSkillFiles(target, maxDepth - 1, out, maxItems, precedence, source);
+          // A followed link must stay inside its source scope; escapes are
+          // excluded and counted so the inventory can disclose the omission.
+          if (!scope.some((allowed) => isSubpath(target, allowed))) {
+            stats.excludedLinks += 1;
+            continue;
+          }
+          await findSkillFiles(target, maxDepth - 1, out, maxItems, precedence, source, scope, stats);
         }
       } catch {
         // Ignore broken or inaccessible skill directory links.
@@ -256,13 +265,17 @@ async function findSkillFiles(
 
 async function discoverSkillRecords(
   workspace: Workspace,
-  options: { includeGlobal?: boolean; maxSkills?: number; homeDir?: string } = {}
-): Promise<SkillInventoryRecord[]> {
+  options: { includeGlobal?: boolean; maxSkills?: number; homeDir?: string; codexDir?: string } = {}
+): Promise<{ records: SkillInventoryRecord[]; excludedLinks: number }> {
   const maxSkills = Math.max(1, Math.min(options.maxSkills ?? 120, 500));
   const workspaceRoot = realpathOrUndefined(workspace.root) ?? path.resolve(workspace.root);
   const requestedHomeDir = options.homeDir ?? os.homedir();
   const homeDir = realpathOrUndefined(requestedHomeDir) ?? path.resolve(requestedHomeDir);
   const homes = homePathCandidates(requestedHomeDir, homeDir);
+  const codexHome = options.codexDir?.trim() ? path.resolve(options.codexDir.trim()) : path.join(os.homedir(), ".codex");
+  const codexScope = realpathOrUndefined(codexHome) ?? codexHome;
+  const pluginCache = path.join(codexHome, "plugins", "cache");
+  const pluginScope = realpathOrUndefined(pluginCache) ?? pluginCache;
   const workspaceRoots = [
     path.join(workspaceRoot, ".codex", "skills"),
     path.join(workspaceRoot, ".agents", "skills"),
@@ -278,13 +291,19 @@ async function discoverSkillRecords(
     ...workspaceRoots.map((dir) => ({ dir, source: "workspace" as const })),
     ...(options.includeGlobal
       ? [
-          { dir: path.join(homeDir, ".codex", "skills"), source: "user" as const },
+          { dir: path.join(codexHome, "skills"), source: "user" as const },
           { dir: path.join(homeDir, ".agents", "skills"), source: "user" as const },
-          { dir: path.join(homeDir, ".codex", "plugins", "cache"), source: "plugin" as const }
+          { dir: pluginCache, source: "plugin" as const }
         ]
       : [])
   ].filter((root) => fs.existsSync(root.dir));
+  // Links are only followed inside their source scope: the real workspace root for
+  // workspace sources, the real user home or Codex home for user sources, and the
+  // real plugin cache root for plugin sources. Escapes are excluded and counted.
+  const scopeFor = (source: SkillInventoryItem["source"], dir: string): string[] =>
+    source === "workspace" ? [workspaceRoot] : source === "plugin" ? [realpathOrUndefined(dir) ?? dir] : [homeDir, codexScope];
 
+  const stats = { excludedLinks: 0 };
   const skillFiles: Array<{ file: string; precedence: number; source: SkillInventoryItem["source"] }> = [];
   for (const [precedence, root] of roots.entries()) {
     await findSkillFiles(
@@ -293,7 +312,9 @@ async function discoverSkillRecords(
       skillFiles,
       maxSkills,
       precedence,
-      root.source
+      root.source,
+      scopeFor(root.source, root.dir),
+      stats
     );
     if (skillFiles.length >= maxSkills) break;
   }
@@ -302,7 +323,10 @@ async function discoverSkillRecords(
   for (const discovered of skillFiles.slice(0, maxSkills)) {
     const file = discovered.file;
     const realFile = realpathOrUndefined(file) ?? file;
-    if (isSubpath(file, workspaceRoot) && !isSubpath(realFile, workspaceRoot)) continue;
+    if (!scopeFor(discovered.source, pluginCache).some((allowed) => isSubpath(realFile, allowed))) {
+      stats.excludedLinks += 1;
+      continue;
+    }
     let text = "";
     try {
       text = await safeReadText(realFile);
@@ -321,14 +345,18 @@ async function discoverSkillRecords(
     });
   }
 
-  return unique(items, (item) => `${item.source}:${item.name}:${item.path}`).sort(compareSkillPrecedence);
+  return {
+    records: unique(items, (item) => `${item.source}:${item.name}:${item.path}`).sort(compareSkillPrecedence),
+    excludedLinks: stats.excludedLinks
+  };
 }
 
 export async function discoverSkillInventory(
   workspace: Workspace,
-  options: { includeGlobal?: boolean; maxSkills?: number; homeDir?: string } = {}
+  options: { includeGlobal?: boolean; maxSkills?: number; homeDir?: string; codexDir?: string } = {}
 ): Promise<SkillInventoryItem[]> {
-  return activeSkillRecords(await discoverSkillRecords(workspace, options)).map(publicSkill);
+  const { records } = await discoverSkillRecords(workspace, options);
+  return activeSkillRecords(records).map(publicSkill);
 }
 
 export async function loadSkill(
@@ -341,16 +369,18 @@ export async function loadSkill(
     maxSkills?: number;
     maxBytes?: number;
     homeDir?: string;
+    codexDir?: string;
   }
 ): Promise<LoadedSkill> {
   const name = options.name.trim();
   if (!name) throw new Error("Skill name is required.");
   const requestedPath = options.path?.trim();
 
-  const records = await discoverSkillRecords(workspace, {
+  const { records } = await discoverSkillRecords(workspace, {
     includeGlobal: options.includeGlobal !== false,
     maxSkills: options.maxSkills,
-    homeDir: options.homeDir
+    homeDir: options.homeDir,
+    codexDir: options.codexDir
   });
   const activeRecords = activeSkillRecords(records);
   const candidateRecords = requestedPath
@@ -400,48 +430,69 @@ export async function loadSkill(
 
 function parseTomlMcpServers(text: string, source: string): McpServerInventoryItem[] {
   const out: McpServerInventoryItem[] = [];
-  const re = /^\s*\[(?:mcp_servers|mcpServers)\.("?)([^"\].]+)\1\]\s*$/gm;
+  // Bare or double-quoted table names; quoted names may contain dots. A trailing
+  // comment after the closing bracket is ignored.
+  const re = /^\s*\[(?:mcp_servers|mcpServers)\.(?:([A-Za-z0-9_-]+)|"([^"]+)")\]\s*(?:#.*)?$/gm;
   let match: RegExpExecArray | null;
   while ((match = re.exec(text))) {
-    out.push({ name: match[2], source });
+    const name = match[1] ?? match[2];
+    if (name) out.push({ name, source });
   }
   return out;
 }
 
-function parseJsonMcpServers(text: string, source: string): McpServerInventoryItem[] {
+function parseJsonMcpServers(text: string, source: string): { servers: McpServerInventoryItem[]; unparseable: boolean } {
   try {
     const parsed = JSON.parse(text);
     const servers = parsed?.mcpServers;
-    if (!servers || typeof servers !== "object" || Array.isArray(servers)) return [];
-    return Object.keys(servers).map((name) => ({ name, source }));
+    if (!servers || typeof servers !== "object" || Array.isArray(servers)) return { servers: [], unparseable: false };
+    return { servers: Object.keys(servers).map((name) => ({ name, source })), unparseable: false };
   } catch {
-    return [];
+    return { servers: [], unparseable: true };
   }
 }
 
-export async function discoverMcpServers(workspace: Workspace): Promise<McpServerInventoryItem[]> {
+export async function discoverMcpServersDetailed(workspace: Workspace, config?: Pick<CodexProConfig, "codexDir">): Promise<{ servers: McpServerInventoryItem[]; notes: string[] }> {
+  const codexHome = config?.codexDir?.trim() ? path.resolve(config.codexDir.trim()) : path.join(os.homedir(), ".codex");
   const candidates = [
-    { file: path.join(os.homedir(), ".codex", "config.toml"), kind: "toml", source: "user codex config" },
+    { file: path.join(codexHome, "config.toml"), kind: "toml", source: "user codex config" },
     { file: path.join(workspace.root, ".mcp.json"), kind: "json", source: "workspace config" },
     { file: path.join(workspace.root, ".cursor", "mcp.json"), kind: "json", source: "workspace cursor config" },
     { file: path.join(os.homedir(), ".cursor", "mcp.json"), kind: "json", source: "user cursor config" }
   ];
 
   const servers: McpServerInventoryItem[] = [];
+  const notes: string[] = [];
   for (const candidate of candidates) {
     if (!fs.existsSync(candidate.file)) continue;
+    let size = 0;
     let text = "";
     try {
-      text = await safeReadText(candidate.file, 200_000);
+      size = (await fsp.stat(candidate.file)).size;
+      text = await safeReadText(candidate.file, MAX_MCP_SOURCE_BYTES);
     } catch {
       continue;
     }
-    servers.push(...(candidate.kind === "toml" ? parseTomlMcpServers(text, candidate.source) : parseJsonMcpServers(text, candidate.source)));
+    if (size > MAX_MCP_SOURCE_BYTES) notes.push(`${candidate.source}: truncated at ${MAX_MCP_SOURCE_BYTES} bytes; server names beyond the cap are omitted.`);
+    if (candidate.kind === "toml") {
+      servers.push(...parseTomlMcpServers(text, candidate.source));
+    } else {
+      const parsed = parseJsonMcpServers(text, candidate.source);
+      servers.push(...parsed.servers);
+      if (parsed.unparseable) notes.push(`${candidate.source}: invalid JSON; its MCP server names are omitted.`);
+    }
   }
 
-  return unique(servers, (server) => `${server.source}:${server.name}`)
-    .sort((a, b) => a.name.localeCompare(b.name) || a.source.localeCompare(b.source))
-    .slice(0, MAX_MCP_SERVER_INVENTORY);
+  return {
+    servers: unique(servers, (server) => `${server.source}:${server.name}`)
+      .sort((a, b) => a.name.localeCompare(b.name) || a.source.localeCompare(b.source))
+      .slice(0, MAX_MCP_SERVER_INVENTORY),
+    notes
+  };
+}
+
+export async function discoverMcpServers(workspace: Workspace, config?: Pick<CodexProConfig, "codexDir">): Promise<McpServerInventoryItem[]> {
+  return (await discoverMcpServersDetailed(workspace, config)).servers;
 }
 
 export async function codexproInventory(
@@ -452,12 +503,19 @@ export async function codexproInventory(
   text: string;
   skills: SkillInventoryItem[];
   mcpServers: McpServerInventoryItem[];
+  notes: string[];
 }> {
-  const skills = await discoverSkillInventory(workspace, {
+  const discovered = await discoverSkillRecords(workspace, {
     includeGlobal: options.includeGlobalSkills !== false,
-    maxSkills: options.maxSkills
+    maxSkills: options.maxSkills,
+    codexDir: config.codexDir
   });
-  const mcpServers = options.includeMcpServers === false ? [] : await discoverMcpServers(workspace);
+  const skills = activeSkillRecords(discovered.records).map(publicSkill);
+  const mcp = options.includeMcpServers === false ? { servers: [] as McpServerInventoryItem[], notes: [] as string[] } : await discoverMcpServersDetailed(workspace, config);
+  const notes: string[] = [];
+  if (discovered.excludedLinks) notes.push(`skill discovery: ${discovered.excludedLinks} link${discovered.excludedLinks === 1 ? "" : "s"} outside their source scope were not followed.`);
+  notes.push(...mcp.notes);
+  const mcpServers = mcp.servers;
 
   const bySource = skills.reduce<Record<string, number>>((acc, skill) => {
     acc[skill.source] = (acc[skill.source] ?? 0) + 1;
@@ -470,8 +528,9 @@ export async function codexproInventory(
   const mcpLines = mcpServers.length
     ? mcpServers.map((server) => `- ${server.name} (${server.source})`).join("\n")
     : "- none discovered";
+  const noteLines = notes.length ? `\nNotes:\n${notes.map((note) => `- ${note}`).join("\n")}\n` : "";
 
-  const text = `# CodexPro Inventory
+  const text = `# CodexPro Full Inventory
 
 Workspace: ${workspace.root}
 Bash mode: ${config.bashMode}
@@ -491,7 +550,7 @@ ${skillLines}
 ## MCP servers
 
 ${mcpLines}
-`;
+${noteLines}`;
 
-  return { text, skills, mcpServers };
+  return { text, skills, mcpServers, notes };
 }

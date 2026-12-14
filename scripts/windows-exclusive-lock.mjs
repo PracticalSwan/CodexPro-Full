@@ -1,10 +1,13 @@
 import { spawn } from 'node:child_process';
 
 // Keep the Windows record locked until the parent starts its retry probe.
-export async function withWindowsExclusiveLock(filePath, holdMs, operation) {
+// "ReadWrite" still lets readers open the record, so a fixture can block only
+// replacement; "None" blocks reads as well.
+export async function withWindowsExclusiveLock(filePath, holdMs, operation, share = 'None') {
   if (process.platform !== 'win32') throw new Error('Windows-only lock fixture');
+  if (share !== 'None' && share !== 'ReadWrite') throw new Error('Unsupported lock fixture share mode.');
   const escaped = filePath.replaceAll("'", "''");
-  const script = `$ErrorActionPreference='Stop'; $f=[System.IO.File]::Open('${escaped}',[System.IO.FileMode]::Open,[System.IO.FileAccess]::ReadWrite,[System.IO.FileShare]::None); try { [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); if ([Console]::In.ReadLine() -ne 'RELEASE') { throw 'missing release signal' } } finally { $f.Dispose() }`;
+  const script = `$ErrorActionPreference='Stop'; $f=[System.IO.File]::Open('${escaped}',[System.IO.FileMode]::Open,[System.IO.FileAccess]::ReadWrite,[System.IO.FileShare]::${share}); try { [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); if ([Console]::In.ReadLine() -ne 'RELEASE') { throw 'missing release signal' } } finally { $f.Dispose() }`;
   const shell = process.env.GITHUB_ACTIONS === 'true' ? 'pwsh' : 'powershell.exe';
   const child = spawn(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
     stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true

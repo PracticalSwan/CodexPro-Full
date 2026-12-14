@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const REQUEST_TIMEOUT_MS = process.platform === 'win32' ? 45_000 : 20_000;
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -123,7 +124,7 @@ async function expectToolError(client, name, args, pattern) {
 }
 
 async function makeFixture() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-'));
+  const root = await fixtureDir('codexpro-stress-');
   await fs.writeFile(path.join(root, 'AGENTS.md'), '# Stress Agents\n\nKeep checks local.\n', 'utf8');
   await fs.writeFile(path.join(root, 'demo.txt'), 'alpha\n--flag root\narrow -> value\n', 'utf8');
   await fs.writeFile(path.join(root, '.hidden.txt'), 'needle hidden\n', 'utf8');
@@ -405,7 +406,7 @@ async function runFullModeStress(root) {
 
 async function runGlobalSkillStress(root) {
   void root;
-  const isolatedRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-global-root-'));
+  const isolatedRoot = await fixtureDir('codexpro-stress-global-root-');
   const name = `000-codexpro-global-stress-${Date.now()}`;
   const dir = path.join(os.homedir(), '.codex', 'skills', name);
   await fs.mkdir(dir, { recursive: true });
@@ -437,7 +438,7 @@ async function runGlobalSkillStress(root) {
 }
 
 async function runRedactionStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-redact-'));
+  const root = await fixtureDir('codexpro-stress-redact-');
   const ngrokToken = '2redactDEFghiJKLmnopQRSTuvWXyz_1234567890';
   const cloudflareToken = 'eyJhbGciOiJIUzI1NiJ9.eyJ0dW5uZWwiOiJzdHJlc3MifQ.signature1234567890';
   const tokenFile = '/Users/rebel/.codexpro/cloudflare-tunnel-token';
@@ -467,8 +468,8 @@ async function runRedactionStress() {
 }
 
 async function runMcpInventoryStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-mcp-root-'));
-  const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-mcp-home-'));
+  const root = await fixtureDir('codexpro-stress-mcp-root-');
+  const fakeHome = await fixtureDir('codexpro-stress-mcp-home-');
   await fs.mkdir(path.join(fakeHome, '.codex'), { recursive: true });
   await fs.mkdir(path.join(fakeHome, '.cursor'), { recursive: true });
   const toml = Array.from({ length: 80 }, (_, i) =>
@@ -565,7 +566,7 @@ async function runSupertoolModeStress(root) {
 }
 
 async function runMaxReadSearchStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-max-read-'));
+  const root = await fixtureDir('codexpro-stress-max-read-');
   await fs.writeFile(path.join(root, 'many-lines.txt'), `${Array.from({ length: 1200 }, (_, i) => `x${i % 10}`).join('\n')}\n`, 'utf8');
   await fs.writeFile(path.join(root, 'large.txt'), `intro\n${'x'.repeat(4500)}\nneedle in large file\n`, 'utf8');
   await fs.writeFile(path.join(root, 'huge.txt'), `needle in huge file\n${'x'.repeat(20000)}\n`, 'utf8');
@@ -600,7 +601,7 @@ async function runMaxReadSearchStress() {
 }
 
 async function runNodeFallbackSearchLimitStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-node-search-'));
+  const root = await fixtureDir('codexpro-stress-node-search-');
   await fs.writeFile(path.join(root, 'exact.txt'), 'needle one\nneedle two\n', 'utf8');
   await fs.writeFile(path.join(root, 'overflow.txt'), 'needle one\nneedle two\nneedle three\n', 'utf8');
   const client = await initClient(root, { PATH: '/usr/bin:/bin' });
@@ -641,7 +642,7 @@ async function runNodeFallbackSearchLimitStress() {
 }
 
 async function runAnalysisInventoryPriorityStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-analysis-priority-'));
+  const root = await fixtureDir('codexpro-stress-analysis-priority-');
   await fs.mkdir(path.join(root, 'generated'), { recursive: true });
   for (let index = 0; index < 120; index += 1) {
     await fs.writeFile(path.join(root, 'generated', `artifact-${String(index).padStart(3, '0')}.ts`), `export const artifact${index} = ${index};\n`, 'utf8');
@@ -670,7 +671,7 @@ async function runAnalysisInventoryPriorityStress() {
 }
 
 async function runBashOutputTerminationStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-bash-output-'));
+  const root = await fixtureDir('codexpro-stress-bash-output-');
   const client = await initClient(root, {
     CODEXPRO_BASH_MODE: 'full',
     CODEXPRO_MAX_OUTPUT_BYTES: '4000',
@@ -715,8 +716,8 @@ async function runBashOutputTerminationStress() {
 }
 
 async function runGuardEdgeStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-guard-'));
-  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-outside-'));
+  const root = await fixtureDir('codexpro-stress-guard-');
+  const outside = await fixtureDir('codexpro-stress-outside-');
   await fs.writeFile(path.join(root, 'visible.txt'), 'needle visible\n', 'utf8');
   await fs.writeFile(path.join(root, 'late-null.txt'), Buffer.concat([
     Buffer.from('needle before\n'),
@@ -779,7 +780,7 @@ async function runGuardEdgeStress() {
 }
 
 async function runShowChangesStatsStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-git-'));
+  const root = await fixtureDir('codexpro-stress-git-');
   await fs.writeFile(path.join(root, 'demo.txt'), 'alpha\n', 'utf8');
   await fs.writeFile(path.join(root, 'other.txt'), 'one\n', 'utf8');
   await fs.writeFile(path.join(root, 'staged file.txt'), 'one\n', 'utf8');
@@ -909,7 +910,7 @@ async function runCardStress(root) {
 }
 
 async function runAnalysisBudgetStress() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-analysis-'));
+  const root = await fixtureDir('codexpro-stress-analysis-');
   await fs.mkdir(path.join(root, 'src'), { recursive: true });
   for (let index = 0; index < 105; index += 1) {
     await fs.writeFile(path.join(root, 'src', `module-${String(index).padStart(3, '0')}.ts`), `export function module${index}() { return ${index}; }\n`, 'utf8');
@@ -943,8 +944,8 @@ async function runAnalysisBudgetStress() {
 async function runBashHomeEnvStress() {
   const { resolveUsableHomeDir, makeRestrictedBashEnv } = await import(pathToFileURL(path.join(repoRoot, 'dist', 'bashOps.js')).href);
   const { loadConfig } = await import(pathToFileURL(path.join(repoRoot, 'dist', 'config.js')).href);
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-bash-home-root-'));
-  const realHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-stress-bash-home-'));
+  const root = await fixtureDir('codexpro-stress-bash-home-root-');
+  const realHome = await fixtureDir('codexpro-stress-bash-home-');
   try {
     const resolved = resolveUsableHomeDir({ HOME: '=', USERPROFILE: realHome });
     assert(path.resolve(resolved) === path.resolve(realHome), `invalid HOME was not replaced: ${resolved}`);

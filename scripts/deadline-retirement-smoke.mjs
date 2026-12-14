@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { readWorkspaceProfile, saveWorkspaceProfile, profilePathForRoot } from '../dist/profileStore.js';
 import { loadConfig } from '../dist/config.js';
 import { toolNamesForMode, serverInstructions } from '../dist/server.js';
 import { toolSurfaceDiagnostics } from '../dist/diagnosticsOps.js';
+import { fixtureDir } from './smoke-fixtures.mjs';
 
 const root = process.cwd();
 const config = loadConfig(['--root', root, '--allow-root', root, '--tool-mode', 'full']);
@@ -32,7 +32,7 @@ assert(!('deadline_yields' in (diagnostics.resilience ?? {})), 'obsolete deadlin
 const page = readFileSync('src/http.ts','utf8');
 assert(!page.includes('syncCallDeadlineMinutes'), 'obsolete setup control remains');
 assert(!page.includes('syncCallDeadlineObserve'), 'obsolete observe control remains');
-const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'codexpro-retired-call-budget-'));
+const fixture = await fixtureDir('codexpro-retired-call-budget-');
 const previousHome = process.env.CODEXPRO_HOME;
 try {
   process.env.CODEXPRO_HOME = path.join(fixture, 'user');

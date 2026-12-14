@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { captureSourceIdentity, compareSourceIdentity, evaluateVerificationFreshness } from '../dist/sourceEvidence.js';
-const root=fs.mkdtempSync(path.join(os.tmpdir(),'codexpro-evidence-'));
+import { fixtureDir } from './smoke-fixtures.mjs';
+const root=await fixtureDir('codexpro-evidence-');
 const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'});
 try{
   git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid');
