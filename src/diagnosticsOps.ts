@@ -4,7 +4,16 @@ import { containsPrivateMetadataText } from "./redact.js";
 import { buildIdentity } from "./buildIdentity.js";
 import { explainCapabilities, type CapabilityExplanation, type CapabilityExplanationInput } from "./capabilityExplain.js";
 
-export interface ConnectionDiagnostics {
+export interface SessionOccupancy {
+  busy_sessions: number;
+  idle_sessions: number;
+  pending_initializations: number;
+  session_capacity_blocked: boolean;
+  session_initializations: number;
+  session_retirements: { expired: number; evicted: number; history_exhausted: number };
+}
+
+export interface ConnectionDiagnostics extends Partial<SessionOccupancy> {
   state: "no_requests" | "arrived_not_dispatched" | "dispatch_failed" | "response_failed" | "healthy" | "degraded";
   request_arrivals: number;
   dispatches: number;
@@ -46,7 +55,7 @@ function count(snapshot: TelemetrySnapshot, key: string): number {
   return snapshot.counters[key] ?? 0;
 }
 
-export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSessions = 0, sessionCapacity?: number): ConnectionDiagnostics {
+export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSessions = 0, sessionCapacity?: number, occupancy?: SessionOccupancy): ConnectionDiagnostics {
   const arrivals = count(snapshot, "stage:request_arrival");
   const dispatches = count(snapshot, "stage:dispatch");
   const completions = count(snapshot, "stage:completion");
@@ -70,7 +79,7 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
   const recentFailures = recentHttp.filter(event => failed(event.status));
   const sessionOrTransport = recentFailures.filter(event => ["missing_session", "missing_session_reinitialize", "unknown_session", "session_expired", "session_evicted", "session_history_exhausted", "capacity_rejected", "transport_interrupted", "internal_error"].includes(event.reason ?? ""));
   const capacityReached = sessionCapacity !== undefined && activeSessions >= sessionCapacity;
-  const recentDegradation = sessionOrTransport.length >= 3 || (capacityReached && sessionOrTransport.length > 0);
+  const recentDegradation = sessionOrTransport.length >= 3 || ((occupancy?.session_capacity_blocked ?? capacityReached) && sessionOrTransport.length > 0);
   let state: ConnectionDiagnostics["state"];
   if (!arrivals) state = "no_requests";
   else if (!dispatches) state = "arrived_not_dispatched";
@@ -95,6 +104,7 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
     active_sessions: Math.max(0, Math.floor(activeSessions)),
     ...(sessionCapacity !== undefined ? { session_capacity: sessionCapacity } : {}),
     session_capacity_reached: capacityReached,
+    ...occupancy,
     recent_http_responses: recentHttp.length,
     recent_http_failures: recentFailures.length,
     recent_session_or_transport_failures: sessionOrTransport.length,
@@ -177,6 +187,7 @@ export function diagnosticsSnapshot(
   activeSessions = 0,
   operator: {
     activeStructuredJobs?: number;
+    sessionOccupancy?: SessionOccupancy;
     runtimeGenerationId?: string; runtimeTransportState?: string;
     providerStatuses?: CapabilityExplanationInput["providerStatuses"];
     registrationObserved?: boolean;
@@ -184,7 +195,7 @@ export function diagnosticsSnapshot(
 ): Record<string, unknown> {
   return {
     build: buildIdentity(),
-    connection: connectionDiagnostics(telemetry, activeSessions, config.maxHttpSessions),
+    connection: connectionDiagnostics(telemetry, activeSessions, config.maxHttpSessions, operator.sessionOccupancy),
     operator: {
       active_structured_jobs: Math.max(0, Math.floor(operator.activeStructuredJobs ?? 0)),
       current_runtime: {

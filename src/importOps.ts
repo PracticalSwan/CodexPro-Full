@@ -296,7 +296,7 @@ function sameImportTarget(before: fs.BigIntStats | null, after: fs.BigIntStats |
     before.nlink===after.nlink && before.size===after.size && before.mtimeNs===after.mtimeNs && before.ctimeNs===after.ctimeNs;
 }
 
-async function finalizeImportFile(tempPath: string, destinationAbs: string, overwrite: boolean, verifyDestination:()=>Promise<void>): Promise<boolean> {
+async function finalizeImportFile(tempPath: string, destinationAbs: string, overwrite: boolean, verifyDestination:()=>Promise<void>, expectedBytes: number, expectedHash: string): Promise<boolean> {
   const parent = path.dirname(destinationAbs);
   await fsp.mkdir(parent, { recursive: true });
   await verifyDestination();
@@ -328,20 +328,38 @@ async function finalizeImportFile(tempPath: string, destinationAbs: string, over
   // os.tmpdir() fails with EXDEV across filesystems, while a same-directory rename
   // cannot cross a filesystem boundary.
   const source = await importTargetIdentity(tempPath);
-  if (!source || !source.isFile()) throw new CodexProError(`Import staging source vanished before publication: ${path.basename(destinationAbs)}`);
+  if (!source || !source.isFile() || source.ino === 0n || source.nlink !== 1n || source.size !== BigInt(expectedBytes)) throw new CodexProError(`Import staging source changed before publication: ${path.basename(destinationAbs)}`);
   const stagingPath = path.join(parent, "." + path.basename(destinationAbs) + ".codexpro-import-" + process.pid + "-" + randomBytes(8).toString("hex") + ".tmp");
   let claimed: fs.BigIntStats | undefined;
   try {
     const handle = await fsp.open(stagingPath, "wx", 0o666);
-    claimed = await handle.stat({ bigint: true });
-    await handle.close();
-    await fsp.copyFile(tempPath, stagingPath);
-    const staged = await importTargetIdentity(stagingPath);
-    if (!claimed || !staged || !staged.isFile() || staged.ino === 0n || staged.nlink !== 1n ||
+    let staged: fs.BigIntStats;
+    try {
+      claimed = await handle.stat({ bigint: true });
+      // Write into the exclusively opened object; copyFile can alter its
+      // metadata or identity on APFS.
+      const input = await fsp.open(tempPath, "r");
+      try {
+        if (!sameImportTarget(source, await input.stat({ bigint: true }))) throw new CodexProError("Import source changed during staging.");
+        const digest = createHash("sha256");
+        let bytes = 0;
+        for await (const chunk of input.createReadStream({ autoClose: false })) {
+          bytes += chunk.length;
+          if (bytes > expectedBytes) throw new CodexProError("Import source exceeded its verified size.");
+          digest.update(chunk);
+          await handle.writeFile(chunk);
+        }
+        if (bytes !== expectedBytes || digest.digest("hex") !== expectedHash ||
+            !sameImportTarget(source, await input.stat({ bigint: true }))) throw new CodexProError("Import source changed during staging.");
+        staged = await handle.stat({ bigint: true });
+      } finally { await input.close(); }
+    } finally { await handle.close(); }
+    if (!staged.isFile() || staged.ino === 0n || staged.nlink !== 1n ||
         staged.dev !== claimed.dev || staged.ino !== claimed.ino || staged.birthtimeNs !== claimed.birthtimeNs || staged.size !== source.size) {
       throw new CodexProError(`Import staging identity changed; refusing publication: ${path.basename(destinationAbs)}`);
     }
     await verifyDestination();
+    if (!sameImportTarget(staged, await importTargetIdentity(stagingPath))) throw new CodexProError("Import staging file changed before publication.");
     await fsp.rename(stagingPath, destinationAbs);
     const published = await importTargetIdentity(destinationAbs);
     if (!published || !published.isFile() || published.dev !== staged.dev || published.ino !== staged.ino || published.birthtimeNs !== staged.birthtimeNs) {
@@ -428,7 +446,7 @@ export async function importAttachmentFile(
     const existedBefore = Boolean(initialTarget);
     const replaced = await withFileWriteLocks([resolved.absPath], async () => {
       await verifyDestination();
-      return finalizeImportFile(tempPath, resolved.absPath, overwrite && existedBefore,verifyDestination);
+      return finalizeImportFile(tempPath, resolved.absPath, overwrite && existedBefore,verifyDestination, downloaded.bytes, hash);
     });
     tempPath = "";
 

@@ -190,6 +190,8 @@ try {
       env
     });
     if (!overwritten.overwritten) throw new Error('overwrite path did not report overwritten');
+    assert.deepEqual(await fs.readFile(path.join(root, 'docs/evidence/fixture.png')), png);
+    assert.equal(overwritten.sha256, pngSha);
 
     const full=loadConfig(['--root',root,'--access-profile','full','--bash','off','--write','workspace']);
     const fullGuard=new PathGuard(full), fullWorkspace=new WorkspaceManager(full).defaultWorkspace();

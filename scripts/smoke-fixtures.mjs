@@ -140,6 +140,29 @@ export async function fixtureDir(prefix = "codexpro-fixture-") {
   return dir;
 }
 
+/** Remove one intentional, task-owned test symlink without following its target. */
+export async function removeFixtureLink(root, relative, expectedTarget) {
+  const created = owned.get(root);
+  if (!created || !same(inspectSync(parent), parentIdentity) || !same(inspectSync(root), created)) throw new Error("fixture identity changed");
+  const parts = relative.split("/");
+  if (path.isAbsolute(relative) || relative.includes("\\") || parts.some(part => !part || part === "." || part === "..")) throw new Error("invalid fixture link path");
+  let directory = root;
+  for (const part of parts.slice(0, -1)) {
+    directory = path.join(directory, part);
+    inspectSync(directory);
+  }
+  const directoryIdentity = inspectSync(directory);
+  const link = path.join(directory, parts.at(-1));
+  const before = await fsp.lstat(link, { bigint: true });
+  if (!before.isSymbolicLink() || before.ino === 0n || await fsp.readlink(link) !== expectedTarget) throw new Error("unexpected fixture link");
+  if (!same(inspectSync(root), created) || !same(inspectSync(parent), parentIdentity) || !same(inspectSync(directory), directoryIdentity)) throw new Error("fixture identity changed before unlink");
+  const current = await fsp.lstat(link, { bigint: true });
+  if (!current.isSymbolicLink() || current.dev !== before.dev || current.ino !== before.ino || current.birthtimeNs !== before.birthtimeNs) throw new Error("fixture link identity changed");
+  await fsp.unlink(link);
+  const remaining = await fsp.lstat(link).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+  if (remaining) throw new Error("fixture link removal not verified");
+}
+
 /** Record that a fixture directory was already removed by the suite itself. */
 export function forgetFixture(dir) {
   owned.delete(dir);

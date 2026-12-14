@@ -1542,6 +1542,7 @@ export function createCodexProServer(
     telemetryRegistry?: TelemetryRegistry;
     activityRegistry?: ActivityRegistry;
     activeSessionCount?: () => number;
+    sessionOccupancy?: () => import("./diagnosticsOps.js").SessionOccupancy;
     beginToolExecution?: () => () => void;
     maxSerializedToolResultBytes?: number;
     runtimeState?: CodexProRuntimeState;
@@ -2551,7 +2552,7 @@ export function createCodexProServer(
     },
     async () => {
       const snapshot = telemetry.snapshot();
-      const result = connectionDiagnostics(snapshot, options.activeSessionCount?.() ?? 0, options.activeSessionCount ? config.maxHttpSessions : undefined);
+      const result = connectionDiagnostics(snapshot, options.activeSessionCount?.() ?? 0, options.activeSessionCount ? config.maxHttpSessions : undefined, options.sessionOccupancy?.());
       const resilience = toolSurfaceDiagnostics(config, registeredToolNames(server), toolNamesForMode(config), snapshot);
       const combined = { ...result, capabilities: resilience.capabilities, resilience: resilience.resilience };
       return textResult(`# Connection Diagnostics\n\n${JSON.stringify(combined, null, 2)}`, combined);

@@ -2392,7 +2392,7 @@ async function main(): Promise<void> {
         if (finished) return;
         finished = true;
         const sessionlessKind = expectedSessionlessArrivals.get(res);
-        if (sessionlessKind) {
+        if (sessionlessKind && !interrupted) {
           // The 400 session-error envelope is the protocol-correct answer for a
           // sessionless probe; record the arrival as handled, not failed, so
           // connection health is not degraded by expected client behavior.
@@ -2400,7 +2400,7 @@ async function main(): Promise<void> {
             event: "sessionless_arrival:" + sessionlessKind, sessionState: sessionlessKind });
           return;
         }
-        const reason = responseReasons.get(res) ?? (res.statusCode >= 500 ? "internal_error" : res.statusCode >= 400 ? "protocol_rejected" : interrupted ? "transport_interrupted" : undefined);
+        const reason = sessionlessKind && interrupted ? "transport_interrupted" : responseReasons.get(res) ?? (res.statusCode >= 500 ? "internal_error" : res.statusCode >= 400 ? "protocol_rejected" : interrupted ? "transport_interrupted" : undefined);
         telemetry.record({ stage: "response", status: reason ? "error" : "ok", backend: "http", entityId: requestId,
           ...(reason ? { event: "http_" + reason, reason } : req.method === "GET" && !res.writableFinished ? { sessionState: "stream_closed" } : {}) });
       };
@@ -2501,6 +2501,21 @@ async function main(): Promise<void> {
   // Keep only bounded recent removal reasons; never expose session IDs in diagnostics.
   const removedSessions = new Map<string, { reason: "session_expired" | "session_evicted" | "session_history_exhausted"; at: number }>();
   let pendingInitializations = 0;
+  let sessionInitializations = 0;
+  const sessionRetirements = { expired: 0, evicted: 0, history_exhausted: 0 };
+
+  function sessionOccupancy() {
+    const busy = [...transports.values()].filter(record => record.activeRequests > 0 || record.activeTools > 0 || record.closing).length;
+    const idle = transports.size - busy;
+    return {
+      busy_sessions: busy,
+      idle_sessions: idle,
+      pending_initializations: pendingInitializations,
+      session_capacity_blocked: transports.size + pendingInitializations >= config.maxHttpSessions && idle === 0,
+      session_initializations: sessionInitializations,
+      session_retirements: { ...sessionRetirements }
+    };
+  }
   const workspaceRegistry = new WorkspaceRegistry(config.allowedRoots);
   const runtimeState = new CodexProRuntimeState();
   const activityRegistry = new ActivityRegistry(new ActivityStore({
@@ -2568,6 +2583,9 @@ async function main(): Promise<void> {
 
   function removeIdle(sessionId: string, record: TransportRecord, reason: "session_expired" | "session_evicted" | "session_history_exhausted"): void {
     transports.delete(sessionId);
+    if (reason === "session_expired") sessionRetirements.expired++;
+    else if (reason === "session_evicted") sessionRetirements.evicted++;
+    else sessionRetirements.history_exhausted++;
     removedSessions.set(sessionId, { reason, at: Date.now() });
     while (removedSessions.size > config.maxHttpSessions * 2) removedSessions.delete(removedSessions.keys().next().value!);
     closeTransport(record);
@@ -2755,6 +2773,7 @@ async function main(): Promise<void> {
         runtimeGenerationId: ownsRuntimeRecord(currentRuntime) ? runningGeneration : undefined,
         runtimeTransportState: ownsRuntimeRecord(currentRuntime) ? String(currentRuntime.transportState ?? "unknown") : "unknown",
         activeStructuredJobs,
+        sessionOccupancy: sessionOccupancy(),
         registrationObserved: status.registeredTools.length > 0,
         providerStatuses: status.providerStatuses
       }
@@ -2838,6 +2857,7 @@ async function main(): Promise<void> {
             initialized = true;
             if (reserved) { pendingInitializations--; reserved = false; }
             transports.set(newSessionId, newRecord!);
+            sessionInitializations++;
             policyRegistry = sessionPolicyRegistry;
             latestRegisteredTools = registeredToolNames(server);
           }
@@ -2858,6 +2878,7 @@ async function main(): Promise<void> {
           telemetryRegistry: telemetry,
           activityRegistry,
           activeSessionCount: () => transports.size,
+          sessionOccupancy,
           beginToolExecution: () => protectTool(newRecord!),
           // OpenAI Secure MCP Tunnel caps the whole serialized envelope at
           // 10 MiB. Reserve 1 MiB for protocol/transport metadata; not a delivery guarantee.

@@ -85,6 +85,12 @@ try{
     await response.text();
     assert.equal(response.status,503,"capacity must reject rather than evict an active request");
   }
+  const busyCapacity=await diagnostics();
+  assert.equal(busyCapacity.active_sessions,1);
+  assert.equal(busyCapacity.busy_sessions,1);
+  assert.equal(busyCapacity.idle_sessions,0);
+  assert.equal(busyCapacity.session_capacity_blocked,true);
+  assert.equal(busyCapacity.pending_initializations,0);
   const done=await active;assert.equal(done.isError,undefined);assert.match(JSON.stringify(done.structuredContent),/finished/);
   // Abrupt response loss must be recorded without silently retrying the mutation.
   const controller = new AbortController();
@@ -142,6 +148,9 @@ try{
   assert.equal(pressure.state,"degraded");
   assert.equal(pressure.session_capacity,1);
   assert.equal(pressure.session_capacity_reached,true);
+  assert.equal(pressure.busy_sessions+pressure.idle_sessions,pressure.active_sessions);
+  assert.equal(pressure.session_initializations,2);
+  assert.equal(pressure.session_retirements.evicted,1);
   assert(pressure.recent_session_or_transport_failures>=3);
   assert.equal(pressure.response_evidence,"local_http_only_not_client_delivery");
   for(let i=0;i<32;i++){const response=await list(nextId);assert.equal(response.status,200);await response.text();}
@@ -156,6 +165,9 @@ try{
   }
   assert.equal(recoveredHealth.state, "healthy", JSON.stringify(recoveredHealth));
   assert.equal(recoveredHealth.recent_session_or_transport_failures, 0);
+  assert.equal(recoveredHealth.busy_sessions,0);
+  assert.equal(recoveredHealth.idle_sessions,1);
+  assert.equal(recoveredHealth.session_capacity_blocked,false);
   // A transport-level rejection happens before dispatch; its admitted request
   // IDs must be released instead of burning the session history.
   const batchIds=Array.from({length:101},(_,i)=>5000+i);
@@ -170,7 +182,9 @@ try{
   if(process.argv.includes("--expiry")){
     await delay(61_100);
     const expired=await list(nextId);assert.equal(expired.status,404);await expired.text();
-    assert((await diagnostics()).http_failure_reasons?.session_expired>=1);
+    const expiredEvidence=await diagnostics();
+    assert(expiredEvidence.http_failure_reasons?.session_expired>=1);
+    assert(expiredEvidence.session_retirements.expired>=1);
     const reconnect=await init();assert.equal(reconnect.status,200);await reconnect.text();
   }
   if(process.argv.includes("--history")){

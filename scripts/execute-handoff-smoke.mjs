@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fixtureDir } from './smoke-fixtures.mjs';
+import { fixtureDir, removeFixtureLink } from './smoke-fixtures.mjs';
 
 function run(args, options = {}) {
   const result = spawnSync(process.execPath, ['scripts/codexpro.mjs', ...args], {
@@ -97,7 +97,7 @@ if (process.platform !== 'win32') {
   }
   // The run-owned fixture cleanup fails closed on top-level links: remove the
   // intentional test link once the refusal assertions hold.
-  await fs.rm(path.join(symlinkRoot, '.ai-bridge'), { force: true, maxRetries: 5, retryDelay: 50 });
+  await removeFixtureLink(symlinkRoot, '.ai-bridge', outsideContext);
 
   const leafRoot = await fixtureDir('codexpro-execute-leaf-root-');
   const leafOutside = await fixtureDir('codexpro-execute-leaf-outside-');
@@ -118,7 +118,7 @@ if (process.platform !== 'win32') {
     throw new Error(`execute-handoff followed a symlinked plan leaf\nstdout:\n${planLeafRun.stdout}\nstderr:\n${planLeafRun.stderr}`);
   }
 
-  await fs.rm(path.join(leafRoot, '.ai-bridge', 'current-plan.md'));
+  await removeFixtureLink(leafRoot, '.ai-bridge/current-plan.md', path.join(leafOutside, 'plan.md'));
   await fs.writeFile(path.join(leafRoot, '.ai-bridge', 'current-plan.md'), '# Safe plan\n', 'utf8');
   await fs.writeFile(path.join(leafOutside, 'status.md'), 'outside unchanged\n', 'utf8');
   await fs.symlink(path.join(leafOutside, 'status.md'), path.join(leafRoot, '.ai-bridge', 'agent-status.md'));
@@ -138,6 +138,7 @@ if (process.platform !== 'win32') {
   if (await fs.readFile(path.join(leafOutside, 'status.md'), 'utf8') !== 'outside unchanged\n') {
     throw new Error('execute-handoff overwrote an outside file through a leaf symlink');
   }
+  await removeFixtureLink(leafRoot, '.ai-bridge/agent-status.md', path.join(leafOutside, 'status.md'));
 }
 
 await fs.writeFile(path.join(root, 'empty-arg-agent.mjs'), `
@@ -805,6 +806,7 @@ const boundedUntrackedRun = run([
   '--yes'
 ]);
 requireSuccess(boundedUntrackedRun, 'loop-handoff bounded untracked fingerprints');
+if (process.platform !== 'win32') await removeFixtureLink(boundedUntrackedRoot, 'app-link.txt', 'app.txt');
 
 const dirtyBaselineRoot = await fixtureDir('codexpro-loop-dirty-baseline-');
 await fs.mkdir(path.join(dirtyBaselineRoot, '.ai-bridge'), { recursive: true });

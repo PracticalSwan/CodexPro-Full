@@ -30,6 +30,17 @@ assert(connection.state === 'healthy', `expected recovered healthy state after a
 assert(connection.response_failures === 1, `historical response failure counter should remain visible, got ${connection.response_failures}`);
 assert(telemetry.snapshot().events.length === 3, 'telemetry detail records were not bounded');
 
+// A full table with an evictable idle session is not blocked capacity.
+const pressureTelemetry = new TelemetryRegistry();
+pressureTelemetry.record({ stage: 'request_arrival', status: 'ok', backend: 'http' });
+pressureTelemetry.record({ stage: 'dispatch', status: 'ok', backend: 'http' });
+pressureTelemetry.record({ stage: 'response', status: 'error', backend: 'http', reason: 'transport_interrupted', event: 'http_transport_interrupted' });
+pressureTelemetry.record({ stage: 'response', status: 'ok', backend: 'http' });
+const idleCapacity = { busy_sessions: 0, idle_sessions: 1, pending_initializations: 0, session_capacity_blocked: false, session_initializations: 1, session_retirements: { expired: 0, evicted: 0, history_exhausted: 0 } };
+const idleHealth = connectionDiagnostics(pressureTelemetry.snapshot(), 1, 1, idleCapacity);
+assert(idleHealth.state === 'healthy' && idleHealth.response_failures === 1, 'idle capacity must not obscure recovery or erase prior failure evidence');
+assert(connectionDiagnostics(pressureTelemetry.snapshot(), 1, 1, { ...idleCapacity, busy_sessions: 1, idle_sessions: 0, session_capacity_blocked: true }).state === 'degraded', 'actual blocked capacity with recent interruption must be degraded');
+
 const secret = 'sk-diagnostics-secret-marker-123456789';
 telemetry.record({ stage: 'completion', status: 'error', tool: 'bash', errorBoundary: `Authorization: Bearer ${secret}` });
 const serialized = JSON.stringify(telemetry.snapshot());

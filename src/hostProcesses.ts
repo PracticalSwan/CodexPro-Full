@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import path from "node:path";
 import type { CodexProConfig } from "./config.js";
 import { redactSensitiveText } from "./redact.js";
 
@@ -83,9 +84,12 @@ function hostToolEnv(platform: NodeJS.Platform): NodeJS.ProcessEnv {
 
 /** The single OS capture used in production: one fixed command, no fallback. */
 export function readHostProcessesViaOsTool(platform: NodeJS.Platform, maxBuffer: number): HostProcessCapture {
+  const env = hostToolEnv(platform);
+  const systemRoot = env.SystemRoot ?? env.WINDIR;
+  if (platform === "win32" && (!systemRoot || !path.win32.isAbsolute(systemRoot))) return { ok: false, text: "", unavailable: "Windows system directory is unavailable" };
   const result = platform === "win32"
-    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, windowsHide: true, maxBuffer, env: hostToolEnv(platform) })
-    : spawnSync("ps", ["-eo", psColumns(platform)], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, maxBuffer, env: hostToolEnv(platform) });
+    ? spawnSync(path.win32.join(systemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, windowsHide: true, maxBuffer, env, stdio: ["ignore", "pipe", "pipe"] })
+    : spawnSync("ps", ["-eo", psColumns(platform)], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, maxBuffer, env });
   if (result.error) return { ok: false, text: "", unavailable: String(result.error.message) };
   if (result.status !== 0) return { ok: false, text: "", unavailable: `${platform === "win32" ? "powershell.exe" : "ps"} exited with status ${String(result.status)}` };
   const text = String(result.stdout ?? "").trim();
