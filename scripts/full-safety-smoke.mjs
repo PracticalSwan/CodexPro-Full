@@ -254,7 +254,7 @@ const guardCases = [
     false
   ]
 ];
-// Parity with the installed native and ZCode direct-command accident guards.
+// Parity with the independent desktop direct-command accident guards.
 guardCases.push(
   ['destructive synchronization', 'rsync --delete source/ destination/', true],
   ['destructive Windows synchronization', 'robocopy source destination /MIR', true],

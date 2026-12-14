@@ -220,18 +220,35 @@ try{
     const deleted=await list(replacementId);assert.equal(deleted.status,404);await deleted.text();
     console.log("4096-ID ceiling, concurrent rejection, active DELETE, idle retirement, explicit workspace and durable retry recovery passed");
   }
-  // A listener failure must surface as one bounded error line, not an unhandled
-  // error-event stack. A Windows excluded port range gives a deterministic bind
-  // refusal; SO_REUSEADDR otherwise lets a second loopback bind succeed.
-  const excludedPorts=spawnSync("netsh.exe",["interface","ipv4","show","excludedportrange","protocol=tcp"],{encoding:"utf8",windowsHide:true});
-  const excludedPort=(excludedPorts.stdout||"").split(/\r?\n/).map(line=>line.match(/^\s+(\d{4,5})\s+\d{4,5}\s/)).find(Boolean)?.[1];
-  assert(excludedPort,"no Windows excluded port range found for the listener failure check");
-  const conflict=spawn(process.execPath,[entry],{cwd:workspace,env:{...env,CODEXPRO_PORT:String(excludedPort)},stdio:["ignore","pipe","pipe"],windowsHide:true});
-  let conflictStderr="";conflict.stderr.on("data",c=>{conflictStderr=(conflictStderr+String(c)).slice(-4000);});
-  const conflictExit=await Promise.race([once(conflict,"exit"),delay(8000).then(()=>null)]);
-  if(conflictExit===null){conflict.kill("SIGKILL");await once(conflict,"exit").catch(()=>{});}
-  assert(conflictExit,"the unbindable listener did not exit");
-  assert.match(conflictStderr,/HTTP listener failed/,"a listener failure must surface as a clear bounded error");
+  // Exercise a real bind refusal on every supported OS. On Windows an
+  // excluded port is preferred when available; otherwise the live fixture
+  // listener supplies the occupied port, as it does on POSIX.
+  let conflictPort = port;
+  if (process.platform === "win32") {
+    const excluded = spawnSync("netsh.exe", ["interface", "ipv4", "show", "excludedportrange", "protocol=tcp"], { encoding: "utf8", windowsHide: true, timeout: 3000 });
+    const ranges = (excluded.stdout || "").split(/\r?\n/).map(line => line.match(/^\s+(\d{4,5})\s+\d{4,5}\s/)).filter(Boolean);
+    // Do not assume that a listed reservation actually refuses our bind.
+    for (const range of ranges) {
+      const candidate = Number(range[1]);
+      const refused = await new Promise(resolve => {
+        const probe = net.createServer();
+        probe.once("error", error => resolve(["EACCES", "EADDRINUSE"].includes(error.code)));
+        probe.listen(candidate, "127.0.0.1", () => probe.close(() => resolve(false)));
+      });
+      if (refused) { conflictPort = candidate; break; }
+    }
+  }
+  const conflict = spawn(process.execPath, [entry], { cwd: workspace, env: { ...env, CODEXPRO_PORT: String(conflictPort) }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  let conflictStderr = "";
+  conflict.stderr.on("data", c => { conflictStderr = (conflictStderr + String(c)).slice(-4000); });
+  conflict.stdout.resume();
+  const conflictClosed = once(conflict, "close");
+  const conflictExit = await Promise.race([conflictClosed, delay(8000).then(() => null)]);
+  if (conflictExit === null) { conflict.kill("SIGKILL"); await conflictClosed; }
+  assert(conflictExit, "the unbindable listener did not exit");
+  assert.deepEqual(conflictExit, [1, null], "listener refusal must exit nonzero without a signal");
+  assert.equal(conflictStderr.split(/\r?\n/).filter(line => line.includes("HTTP listener failed")).length, 1);
+  assert.doesNotMatch(conflictStderr, /Unhandled 'error' event/);
   console.log("HTTP active-capacity, protocol rejection, diagnostics and reinitialization passed"+(process.argv.includes("--expiry")?", including idle expiry":""));
 } catch(error) {
   console.error(error);

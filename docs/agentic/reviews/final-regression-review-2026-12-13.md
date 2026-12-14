@@ -1,6 +1,6 @@
 # Final regression review — v0.37.2 candidate (2026-12-13 ICT)
 
-Reviewer: independent read-only regression review (ZCode session). Scope: the full uncommitted candidate diff (`git diff` for tracked files; untracked `src/entryOps.ts`, `src/hostProcesses.ts`, `src/processIdentity.ts`, `src/stateRecord.ts`, new smoke suites) against released v0.36.1 semantics (git HEAD) and Maintenance XIV of `docs/superpowers/plans/2026-12-10-access-modes-v0370.md`. Method: source read + HEAD comparison; no builds, suites, or runtime mutations were run (coordinator owns the serialized lock). Static evidence only; no suite was executed by this review.
+Reviewer: independent read-only regression review. Scope: the full uncommitted candidate diff (`git diff` for tracked files; untracked `src/entryOps.ts`, `src/hostProcesses.ts`, `src/processIdentity.ts`, `src/stateRecord.ts`, new smoke suites) against released v0.36.1 semantics (git HEAD) and Maintenance XIV of `docs/superpowers/plans/2026-12-10-access-modes-v0370.md`. Method: source read + HEAD comparison; no builds, suites, or runtime mutations were run (coordinator owns the serialized lock). Static evidence only; no suite was executed by this review.
 
 ## Task
 

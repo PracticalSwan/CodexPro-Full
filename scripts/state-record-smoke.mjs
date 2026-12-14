@@ -154,46 +154,32 @@ try {
   const hammerLock = path.join(scratch.root, "hammer.lock");
   const hammerFiller = (revision) => "h".repeat(384 + (revision % 16) * 24);
   const hammerRecord = (revision) => ({ schemaVersion: 1, id: "hammer", revision, filler: hammerFiller(revision) });
-  const TRANSIENT_READ_FAILURES =
-    /^(File changed during opening\.|File changed during bounded reading\.|File disappeared during bounded reading\.)$/;
   const hammerWrites = 24;
   const hammerReaders = 6;
-  const hammer = { done: false, reads: 0, transient: 0 };
+  let reads = 0;
   const hammerReader = async () => {
-    while (!hammer.done) {
-      try {
-        const parsed = await readStateJson(hammerTarget, 4096);
-        assert.equal(parsed.id, "hammer", "a torn or foreign version was delivered");
-        assert(Number.isInteger(parsed.revision) && parsed.revision >= 0 && parsed.revision <= hammerWrites,
-          `an impossible revision was delivered: ${String(parsed.revision)}`);
-        assert.equal(parsed.filler.length, hammerFiller(parsed.revision).length, "content does not match its own revision");
-        hammer.reads += 1;
-      } catch (error) {
-        if (error instanceof assert.AssertionError) throw error;
-        assert.match(String(error?.message ?? ""), TRANSIENT_READ_FAILURES,
-          `an undocumented read failure escaped: ${String(error?.stack ?? error)}`);
-        hammer.transient += 1;
-      }
-      // Real callers leave gaps between reads; on Windows an open reader handle
-      // makes the writer's publication retry with EPERM, so a yielding reader
-      // models production instead of starving the atomic writer forever.
-      await delay(1);
-    }
+    const parsed = await readStateJson(hammerTarget, 4096);
+    assert.equal(parsed.id, "hammer", "a torn or foreign version was delivered");
+    assert(Number.isInteger(parsed.revision) && parsed.revision >= 0 && parsed.revision <= hammerWrites,
+      "an impossible revision was delivered");
+    assert.equal(parsed.filler.length, hammerFiller(parsed.revision).length, "content does not match its own revision");
+    reads += 1;
   };
   await withStateRecordLock(hammerLock, async (assertOwned) => {
     await writeStateJsonAtomic(hammerTarget, hammerRecord(0), 4096, assertOwned);
-    const readers = Array.from({ length: hammerReaders }, () => hammerReader());
-    const writer = (async () => {
-      for (let revision = 1; revision <= hammerWrites; revision += 1) {
-        await writeStateJsonAtomic(hammerTarget, hammerRecord(revision), 4096, assertOwned);
-        await delay(2);
-      }
-      hammer.done = true;
-    })();
-    await Promise.all([...readers, writer]);
+    for (let revision = 1; revision <= hammerWrites; revision += 1) {
+      // Six overlapping readers per publication; drain each finite burst
+      // before starting the next. Continuous reopening on Windows can starve
+      // rename indefinitely even with the legitimate bounded retry policy.
+      const outcomes = await Promise.allSettled([
+        ...Array.from({ length: hammerReaders }, () => hammerReader()),
+        writeStateJsonAtomic(hammerTarget, hammerRecord(revision), 4096, assertOwned)
+      ]);
+      for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+    }
   });
-  assert.equal(hammer.transient, 0, `${hammer.transient} reads exhausted their retry budget during atomic replacement`);
-  assert(hammer.reads > 50, "the regression did not actually exercise concurrent reads");
+  assert.equal(reads, hammerReaders * hammerWrites, "every concurrent read must complete consistently");
+  assert.equal((await readStateJson(hammerTarget, 4096)).revision, hammerWrites, "final publication missing");
 
   assert.deepEqual((await fs.readdir(scratch.root)).sort(),
     ["final-lstat-race.json", "gone-race.json", "hammer.json", "lost.lock", "open-race.json", "record.json", "replaced.json"],

@@ -58,8 +58,9 @@ try {
   assert(self.name.length > 0, "the current process must have a non-empty name");
   for (const row of snapshot.processes) assert.deepEqual(Object.keys(row).sort(), ROW_KEYS, "rows must carry exactly the allowed keys");
   const snapshotJson = JSON.stringify(snapshot);
+  // Match JSON property names, not legitimate process names such as usernoted.
   for (const banned of ["commandLine", "CommandLine", "args", "argv", "env", "executablePath", "ExecutablePath", "owner", "user"]) {
-    assert(!snapshotJson.includes(banned), `the snapshot must not contain ${banned}`);
+    assert(!snapshotJson.includes(JSON.stringify(banned) + ":"), `the snapshot must not contain ${banned}`);
   }
 
   console.log("[host processes] a secret passed as child argv never reaches the listing");
