@@ -56,6 +56,13 @@ try {
   assert(self, "the current process must be listed");
   assert.equal(Number.isInteger(self.pid), true);
   assert(self.name.length > 0, "the current process must have a non-empty name");
+  if (process.platform === "win32") {
+    assert.equal(self.parentPid, null, "unavailable parent PID must not be invented");
+    assert(selfSnapshot.incomplete, "unavailable parent PID must mark the result incomplete");
+    assert.equal(typeof self.cpuSeconds, "number");
+    assert(self.memoryBytes > 0, "working set must be observable for the owned process");
+    assert.equal(typeof self.startedAt, "string");
+  }
   for (const row of snapshot.processes) assert.deepEqual(Object.keys(row).sort(), ROW_KEYS, "rows must carry exactly the allowed keys");
   const snapshotJson = JSON.stringify(snapshot);
   // Match JSON property names, not legitimate process names such as usernoted.

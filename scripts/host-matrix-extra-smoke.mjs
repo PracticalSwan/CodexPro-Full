@@ -414,6 +414,11 @@ try {
   await powershell.init();
   await row("row6: PowerShell runtime through the bash tool with advisory-only Get-Process", async () => {
     const version = await powershell.call("bash", { command: "$PSVersionTable.PSVersion.Major" });
+    if (process.platform !== "win32") {
+      assert.equal(version.isError, true, "Windows-only runtime was accepted on POSIX");
+      assert.match(errorText(version), /supported only on Windows/i);
+      return;
+    }
     assert(!version.isError, `PowerShell run failed: ${JSON.stringify(structured(version))}`);
     assert.equal(version.structuredContent.exitCode, 0, `PowerShell exit: ${JSON.stringify(version.structuredContent)}`);
     assert.match(version.structuredContent.stdout.trim(), /^\d+$/, `unexpected PowerShell output: ${JSON.stringify(version.structuredContent.stdout)}`);

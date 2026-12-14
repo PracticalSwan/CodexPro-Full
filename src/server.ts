@@ -3690,7 +3690,7 @@ export function createCodexProServer(
     "list_host_processes",
     {
       title: "List Host Processes",
-      description: "Read-only OS process listing for the Unrestricted host-maintenance profile: pid, parent pid, name, start time, cumulative CPU seconds and memory per process. Command lines, arguments, environments, executable paths and account names are never collected. This tool never signals or stops anything.",
+      description: "Read-only OS process listing for the Unrestricted host-maintenance profile: pid, parent pid when available (null on Windows), name, start time, cumulative CPU seconds and memory per process. Command lines, arguments, environments, executable paths and account names are never collected. This tool never signals or stops anything.",
       inputSchema: {
         filter: z.string().max(200).optional().describe("Optional case-insensitive substring filter on the process name."),
         limit: z.number().int().min(1).max(500).optional().describe("Maximum rows. Default: 100."),

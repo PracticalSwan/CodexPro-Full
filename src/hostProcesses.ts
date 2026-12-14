@@ -47,11 +47,20 @@ const CPU_100NS_PER_SECOND = 10_000_000;
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 500;
 const OS_TOOL_TIMEOUT_MS = 10_000;
-const WINDOWS_TOOL_TIMEOUT_MS = 15_000;
 const MIN_CAPTURE_BUFFER_BYTES = 4_000_000;
-// One fixed read-only query per platform. Only the five metadata properties plus the derived
-// CPU value are selected; CommandLine, ExecutablePath, Owner and environment data are never requested.
-const WINDOWS_SCRIPT = "$ErrorActionPreference='Stop'; $env:PSModulePath=Join-Path $PSHOME 'Modules'; ConvertTo-Json -Compress -InputObject @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 8 -Property ProcessId,ParentProcessId,Name,CreationDate,KernelModeTime,UserModeTime,WorkingSetSize | Select-Object ProcessId,ParentProcessId,Name,CreationDate,@{n='Cpu100Ns';e={if ($null -eq $_.KernelModeTime -or $null -eq $_.UserModeTime) { $null } else { [double]$_.KernelModeTime + [double]$_.UserModeTime }}},WorkingSetSize)";
+// Use the native process cmdlet rather than relying on a responsive WMI service.
+// Windows PowerShell 5.1 does not expose parent PID in its process objects;
+// keep that field null rather than guessing or issuing a second OS query.
+const WINDOWS_SCRIPT = [
+  "$ErrorActionPreference='Stop'",
+  "$env:PSModulePath=Join-Path $PSHOME 'Modules'",
+  "ConvertTo-Json -Compress -InputObject @(Get-Process | Select-Object " +
+  "@{n='ProcessId';e={$_.Id}},@{n='ParentProcessId';e={$null}}," +
+  "@{n='Name';e={try {$_.ProcessName} catch {$null}}}," +
+  "@{n='CreationDate';e={try {$_.StartTime.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)} catch {$null}}}," +
+  "@{n='Cpu100Ns';e={try {$_.TotalProcessorTime.Ticks} catch {$null}}}," +
+  "@{n='WorkingSetSize';e={try {$_.WorkingSet64} catch {$null}}})"
+].join("; ");
 
 function psColumns(platform: NodeJS.Platform): string {
   // Only the executable name is requested: `comm` on Linux, `ucomm` on macOS (where `comm`
@@ -75,7 +84,7 @@ function hostToolEnv(platform: NodeJS.Platform): NodeJS.ProcessEnv {
 /** The single OS capture used in production: one fixed command, no fallback. */
 export function readHostProcessesViaOsTool(platform: NodeJS.Platform, maxBuffer: number): HostProcessCapture {
   const result = platform === "win32"
-    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], { encoding: "utf8", timeout: WINDOWS_TOOL_TIMEOUT_MS, windowsHide: true, maxBuffer, env: hostToolEnv(platform) })
+    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, windowsHide: true, maxBuffer, env: hostToolEnv(platform) })
     : spawnSync("ps", ["-eo", psColumns(platform)], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, maxBuffer, env: hostToolEnv(platform) });
   if (result.error) return { ok: false, text: "", unavailable: String(result.error.message) };
   if (result.status !== 0) return { ok: false, text: "", unavailable: `${platform === "win32" ? "powershell.exe" : "ps"} exited with status ${String(result.status)}` };
@@ -245,7 +254,11 @@ export function listHostProcesses(config: CodexProConfig, options: HostProcessLi
   try { parsed = platform === "win32" ? parseWindowsProcessJson(result.text) : parsePsOutput(result.text, platform); }
   catch (error) { return unavailableSnapshot(platform, capturedAt, errorReason(error)); }
   const filterText = typeof options.filter === "string" ? options.filter.trim().slice(0, FILTER_CAP).toLowerCase() : "";
-  const filtered = filterText ? parsed.rows.filter((row) => row.name.toLowerCase().includes(filterText)) : parsed.rows;
+  const filtered = filterText ? parsed.rows.filter((row) => {
+    const name = row.name.toLowerCase();
+    // Native Windows ProcessName omits .exe; preserve existing executable-name filters.
+    return name.includes(filterText) || (platform === "win32" && !name.endsWith(".exe") && (name + ".exe").includes(filterText));
+  }) : parsed.rows;
   const limit = clampLimit(options.limit);
   // Defence in depth: the serialized name fields are redacted again on the way out.
   const processes = sortRows(filtered, options.sort ?? "cpu").slice(0, limit)
