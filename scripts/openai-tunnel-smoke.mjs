@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import net from 'node:net';
@@ -503,9 +503,10 @@ try {
   if (!healthRelative || path.isAbsolute(healthRelative) || healthRelative === '..' || healthRelative.startsWith('..' + path.sep)) {
     throw new Error('Launcher health scratch is outside its owned fixture');
   }
-  const stopResult = spawnSync(process.execPath, ['scripts/codexpro.mjs', 'stop', '--root', duplicateRoot], {
+  // Keep the parent event loop free to reap its owned launcher on POSIX.
+  const stopResult = await new Promise(resolve => execFile(process.execPath, ['scripts/codexpro.mjs', 'stop', '--root', duplicateRoot], {
     cwd: path.resolve('.'), env: { ...env, CONTROL_PLANE_API_KEY: '', OPENAI_API_KEY: '' }, encoding: 'utf8', timeout: 60000, windowsHide: true
-  });
+  }, (error, stdout, stderr) => resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr: stderr || error?.message })));
   if (stopResult.status !== 0) throw new Error(`cross-process OpenAI stop failed: ${stopResult.stderr || stopResult.stdout}`);
   await fs.access(stopRuntimePath).then(() => { throw new Error('cross-process stop retained the runtime record'); }, (error) => { if (error.code !== 'ENOENT') throw error; });
   await fs.access(leasePath).then(() => { throw new Error('cross-process stop retained the tunnel lease'); }, (error) => { if (error.code !== 'ENOENT') throw error; });

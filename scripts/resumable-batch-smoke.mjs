@@ -1,6 +1,6 @@
+import { fixtureDir } from './smoke-fixtures.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { loadConfig } from '../dist/config.js';
@@ -10,10 +10,11 @@ import { inspectWorkspace, inspectWorkspaceResumable, invalidateWorkspaceAnalysi
 import { gatherContextV2 } from '../dist/contextOps.js';
 import { gatherContextResumable } from '../dist/contextBatch.js';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-batch-workspace-'));
+const root = await fixtureDir('codexpro-batch-workspace-');
+const originalCodexHome = process.env.CODEX_HOME;
 process.env.CODEX_HOME = path.join(root, "isolated-codex-home");
-const batchDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-batch-state-'));
-const tinyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-batch-tiny-'));
+const batchDir = await fixtureDir('codexpro-batch-state-');
+const tinyDir = await fixtureDir('codexpro-batch-tiny-');
 
 async function write(rel, text) {
   const file = path.join(root, rel); await fs.mkdir(path.dirname(file), { recursive: true }); await fs.writeFile(file, text);
@@ -64,7 +65,6 @@ try {
 
   console.log('resumable batch smoke passed');
 } finally {
-  await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  await fs.rm(batchDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  await fs.rm(tinyDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+  else process.env.CODEX_HOME = originalCodexHome;
 }

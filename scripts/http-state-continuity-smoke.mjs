@@ -1,8 +1,8 @@
+import { fixtureDir } from './smoke-fixtures.mjs';
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/client";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -53,8 +53,8 @@ async function callTool(client, name, args = {}) {
   return result.structuredContent;
 }
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), "codexpro-http-state-"));
-const home = await fs.mkdtemp(path.join(os.tmpdir(), "codexpro-http-state-home-"));
+const root = await fixtureDir("codexpro-http-state-");
+const home = await fixtureDir("codexpro-http-state-home-");
 const port = await freePort();
 const token = "codexpro-http-state-token-1234567890";
 const jobDir = path.join(home, "jobs");
@@ -253,7 +253,5 @@ try {
 } finally {
   child.kill("SIGTERM");
   await new Promise((resolve) => child.once("exit", resolve));
-  // Windows can briefly retain directory handles while child teardown settles; fs.rm retries EBUSY/EPERM/ENOTEMPTY only when maxRetries is non-zero.
-  await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  await fs.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  // Shared fixture cleanup validates the owned workspace and state directories.
 }

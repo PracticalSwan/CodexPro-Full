@@ -1,8 +1,8 @@
+import { fixtureDir } from './smoke-fixtures.mjs';
 import { profileIdForRoot } from '../dist/profileStore.js';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -84,7 +84,7 @@ async function waitForHealthJson(url, timeoutMs = 15000) {
 
 async function expectHttpTokenRequired(name, overrides = {}, options = {}) {
   console.log(`[http smoke] token gate: ${name}`);
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), `codexpro-http-no-token-${name}-`));
+  const root = await fixtureDir(`codexpro-http-no-token-${name}-`);
   const port = await getFreePort();
   const env = {
     ...process.env,
@@ -115,7 +115,7 @@ async function expectHttpTokenRequired(name, overrides = {}, options = {}) {
 }
 
 async function expectWeakHttpTokenRejected() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-http-weak-token-'));
+  const root = await fixtureDir('codexpro-http-weak-token-');
   const port = await getFreePort();
   const child = spawn('node', ['dist/http.js'], {
     cwd: path.resolve('.'),
@@ -215,12 +215,12 @@ function postToolsListWithSession(baseUrl, token, sessionId) {
   });
 }
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-http-smoke-'));
-const alternateParent = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-http-alternate-parent-'));
+const root = await fixtureDir('codexpro-http-smoke-');
+const alternateParent = await fixtureDir('codexpro-http-alternate-parent-');
 const alternateRoot = path.join(alternateParent, 'descendant-workspace');
 await fs.mkdir(alternateRoot);
 await fs.writeFile(path.join(alternateRoot, 'selected.txt'), 'http alternate workspace\n', 'utf8');
-const profileHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-http-profile-home-'));
+const profileHome = await fixtureDir('codexpro-http-profile-home-');
 await fs.mkdir(path.join(root, '.codex', 'skills', 'http-smoke-skill'), { recursive: true });
 await fs.writeFile(path.join(root, '.codex', 'skills', 'http-smoke-skill', 'SKILL.md'), [
   '---',
@@ -1188,7 +1188,7 @@ try {
   await removeScratch(headerScratch);
 }
 
-const disabledRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-http-disabled-tools-'));
+const disabledRoot = await fixtureDir('codexpro-http-disabled-tools-');
 const disabledPort = await getFreePort();
 const disabledToken = 'codexpro-http-disabled-token';
 const disabledChild = spawn('node', ['dist/http.js'], {
@@ -1226,7 +1226,7 @@ try {
   await waitForExit(disabledChild).catch(() => {});
 }
 
-const cliRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-cli-http-smoke-'));
+const cliRoot = await fixtureDir('codexpro-cli-http-smoke-');
 await fs.mkdir(path.join(cliRoot, '.codex'), { recursive: true });
 const cliPort = await getFreePort();
 const badNoAuth = spawn(process.execPath, [
@@ -1245,7 +1245,7 @@ const badNoAuth = spawn(process.execPath, [
   cwd: path.resolve('.'),
   env: {
     ...process.env,
-    CODEXPRO_HOME: await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-cli-http-bad-home-'))
+    CODEXPRO_HOME: await fixtureDir('codexpro-cli-http-bad-home-')
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -1279,7 +1279,7 @@ const cliChild = spawn(process.execPath, [
   cwd: path.resolve('.'),
   env: {
     ...process.env,
-    CODEXPRO_HOME: await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-cli-http-home-'))
+    CODEXPRO_HOME: await fixtureDir('codexpro-cli-http-home-')
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -1345,7 +1345,7 @@ try {
 }
 
 const connectionTestPort = await getFreePort();
-const connectionTestHome = await fs.mkdtemp(path.join(os.tmpdir(), 'codexpro-connection-test-home-'));
+const connectionTestHome = await fixtureDir('codexpro-connection-test-home-');
 const connectionTestBatchDir = path.join(connectionTestHome, 'batches');
 let connectionTestStderr = '';
 const connectionTestChild = spawn(process.execPath, [

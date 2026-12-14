@@ -47,10 +47,11 @@ const CPU_100NS_PER_SECOND = 10_000_000;
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 500;
 const OS_TOOL_TIMEOUT_MS = 10_000;
+const WINDOWS_TOOL_TIMEOUT_MS = 15_000;
 const MIN_CAPTURE_BUFFER_BYTES = 4_000_000;
 // One fixed read-only query per platform. Only the five metadata properties plus the derived
 // CPU value are selected; CommandLine, ExecutablePath, Owner and environment data are never requested.
-const WINDOWS_SCRIPT = "ConvertTo-Json -Compress -InputObject @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate,KernelModeTime,UserModeTime,WorkingSetSize | Select-Object ProcessId,ParentProcessId,Name,CreationDate,@{n='Cpu100Ns';e={if ($null -eq $_.KernelModeTime -or $null -eq $_.UserModeTime) { $null } else { [double]$_.KernelModeTime + [double]$_.UserModeTime }}},WorkingSetSize | Sort-Object ProcessId)";
+const WINDOWS_SCRIPT = "$ErrorActionPreference='Stop'; $env:PSModulePath=Join-Path $PSHOME 'Modules'; ConvertTo-Json -Compress -InputObject @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 8 -Property ProcessId,ParentProcessId,Name,CreationDate,KernelModeTime,UserModeTime,WorkingSetSize | Select-Object ProcessId,ParentProcessId,Name,CreationDate,@{n='Cpu100Ns';e={if ($null -eq $_.KernelModeTime -or $null -eq $_.UserModeTime) { $null } else { [double]$_.KernelModeTime + [double]$_.UserModeTime }}},WorkingSetSize)";
 
 function psColumns(platform: NodeJS.Platform): string {
   // Only the executable name is requested: `comm` on Linux, `ucomm` on macOS (where `comm`
@@ -61,7 +62,7 @@ function psColumns(platform: NodeJS.Platform): string {
 function hostToolEnv(platform: NodeJS.Platform): NodeJS.ProcessEnv {
   if (platform === "win32") {
     const env: NodeJS.ProcessEnv = { NO_COLOR: "1" };
-    for (const name of ["PATH", "Path", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT"]) {
+    for (const name of ["PATH", "Path", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]) {
       const value = process.env[name];
       if (value !== undefined) env[name] = value;
     }
@@ -74,7 +75,7 @@ function hostToolEnv(platform: NodeJS.Platform): NodeJS.ProcessEnv {
 /** The single OS capture used in production: one fixed command, no fallback. */
 export function readHostProcessesViaOsTool(platform: NodeJS.Platform, maxBuffer: number): HostProcessCapture {
   const result = platform === "win32"
-    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, windowsHide: true, maxBuffer, env: hostToolEnv(platform) })
+    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], { encoding: "utf8", timeout: WINDOWS_TOOL_TIMEOUT_MS, windowsHide: true, maxBuffer, env: hostToolEnv(platform) })
     : spawnSync("ps", ["-eo", psColumns(platform)], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, maxBuffer, env: hostToolEnv(platform) });
   if (result.error) return { ok: false, text: "", unavailable: String(result.error.message) };
   if (result.status !== 0) return { ok: false, text: "", unavailable: `${platform === "win32" ? "powershell.exe" : "ps"} exited with status ${String(result.status)}` };
