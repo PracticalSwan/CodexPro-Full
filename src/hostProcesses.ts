@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { existsSync } from "node:fs";
 import type { CodexProConfig } from "./config.js";
 import { redactSensitiveText } from "./redact.js";
 
@@ -87,11 +88,19 @@ export function readHostProcessesViaOsTool(platform: NodeJS.Platform, maxBuffer:
   const env = hostToolEnv(platform);
   const systemRoot = env.SystemRoot ?? env.WINDIR;
   if (platform === "win32" && (!systemRoot || !path.win32.isAbsolute(systemRoot))) return { ok: false, text: "", unavailable: "Windows system directory is unavailable" };
+  // Prefer the system-installed modern PowerShell, matching native-shell
+  // discovery. Never search the current workspace or retry with a wider query.
+  const programFiles = env.ProgramW6432 ?? env.ProgramFiles;
+  const modern = programFiles && path.win32.isAbsolute(programFiles)
+    ? path.win32.join(programFiles, "PowerShell", "7", "pwsh.exe") : undefined;
+  const executable = platform === "win32"
+    ? modern && existsSync(modern) ? modern : path.win32.join(systemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    : "ps";
   const result = platform === "win32"
-    ? spawnSync(path.win32.join(systemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, windowsHide: true, maxBuffer, env, stdio: ["ignore", "pipe", "pipe"] })
-    : spawnSync("ps", ["-eo", psColumns(platform)], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, maxBuffer, env });
+    ? spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, windowsHide: true, maxBuffer, env, stdio: ["ignore", "pipe", "pipe"] })
+    : spawnSync(executable, ["-eo", psColumns(platform)], { encoding: "utf8", timeout: OS_TOOL_TIMEOUT_MS, maxBuffer, env });
   if (result.error) return { ok: false, text: "", unavailable: String(result.error.message) };
-  if (result.status !== 0) return { ok: false, text: "", unavailable: `${platform === "win32" ? "powershell.exe" : "ps"} exited with status ${String(result.status)}` };
+  if (result.status !== 0) return { ok: false, text: "", unavailable: `${path.basename(executable)} exited with status ${String(result.status)}` };
   const text = String(result.stdout ?? "").trim();
   return text ? { ok: true, text } : { ok: false, text: "", unavailable: "the process listing produced no output" };
 }
