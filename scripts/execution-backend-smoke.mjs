@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
+import { once } from 'node:events';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fixtureDir } from './smoke-fixtures.mjs';
@@ -103,16 +103,15 @@ try {
     try { process.kill(victim.pid, 0); } catch (error) { victimAlive = error.code === 'EPERM'; }
     assert(victimAlive, 'a refused stop must not signal the unrelated process now holding the PID');
   } finally {
-    for (const child of fixtureChildren) {
-      try { child.kill('SIGKILL'); } catch {}
-    }
-    await Promise.all(fixtureChildren.map((child) => new Promise((resolve) => {
-      if (child.exitCode !== null || child.signalCode !== null) resolve();
-      else child.once('close', () => resolve());
-    })));
+    await Promise.all(fixtureChildren.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const exited = once(child, 'exit', { signal: AbortSignal.timeout(10000) });
+      child.kill('SIGTERM');
+      await exited;
+    }));
   }
 } finally {
   for (const key of keys) saved[key] === undefined ? delete process.env[key] : process.env[key] = saved[key];
-  await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+  // fixtureDir owns and validates cleanup; do not hide an unverified removal.
 }
 console.log('execution backend smoke passed');

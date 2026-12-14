@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { join, resolve } from "node:path";
 import { CODEXPRO_PACKAGE, assertCodexProReleaseEnvironment, assertReleasePackFiles } from "./release-guard.mjs";
 import { fixtureDir } from "./smoke-fixtures.mjs";
+import { assertReceipt, createScratch, removeScratch } from "../dist/scratchSafety.js";
 
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const npmCli = process.env.npm_execpath;
@@ -83,6 +84,24 @@ try {
   assert.match(labs.stdout, /challenge/);
   assert.match(labs.stdout, /contract/);
   console.log(`✓ installed package smoke test passed for ${CODEXPRO_PACKAGE}@${release.version}`);
+  if (process.env.CODEXPRO_RETAIN_RELEASE_PACKAGE === "1") {
+    assert.notEqual(process.env.GITHUB_ACTIONS, "true", "retention is for local qualification only");
+    const receipt = await createScratch();
+    const retainedPath = join(receipt.root, tarball.filename);
+    try {
+      await assertReceipt(receipt);
+      writeFileSync(retainedPath, archive, { flag: "wx", mode: 0o600 });
+      assert(readFileSync(retainedPath).equals(archive), "retained archive differs from installed test artifact");
+      await assertReceipt(receipt);
+      console.log("Retained release artifact: " + JSON.stringify({
+        path: retainedPath, bytes: archive.byteLength,
+        sha256: createHash("sha256").update(archive).digest("hex"), receipt
+      }, (_key, value) => typeof value === "bigint" ? value.toString() : value));
+    } catch (error) {
+      try { await removeScratch(receipt, [tarball.filename]); } catch (cleanup) { console.error("Retained artifact cleanup refused:", cleanup); }
+      throw error;
+    }
+  }
 } finally {
   rmSync(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 }

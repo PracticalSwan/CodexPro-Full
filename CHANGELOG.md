@@ -2,6 +2,9 @@
 
 ## 0.37.2 (unreleased candidate)
 
+- Bind detached worker progress, output, checkpoints, owner cleanup and terminal publication to the current execution generation; preserve an already durable terminal across cleanup errors. Gate crash fixtures on executor readiness and verify process exit.
+- Collect independent hosted smoke failures across the canonical suite list without suppressing nonzero exits or changing the local release gate. Correct HTTP and execution fixture teardown; optionally retain the exact isolated-install-tested archive for local release qualification.
+
 - Restore Safe Bash predicate blocking and reviewed Git argument handling; reject malformed revisions with regression coverage.
 - Update repository, release discovery and website links to the renamed canonical repository. Older installed releases may require a verified manual update.
 - Correct cross-platform release smoke fixtures for listener refusal, process metadata checks and bounded state-record contention. Wait for observed job ownership and detached Goal review; reserve distinct ports, report competing launcher failures and verify runtime generation and teardown. Preserve production safety controls and require artifact attestations for annotated release tags.

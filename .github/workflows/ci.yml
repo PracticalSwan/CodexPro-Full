@@ -58,7 +58,7 @@ jobs:
         run: npm run build
 
       - name: Smoke tests
-        run: npm run smoke
+        run: npm run smoke:ci
 
       - name: Package and isolated installation
         run: npm run package:smoke

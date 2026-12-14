@@ -49,10 +49,11 @@ function waitForListening(child) {
 }
 
 function waitForExit(child, timeoutMs = 5000) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve({ code: child.exitCode, signal: child.signalCode, stderr: '' });
   return new Promise((resolve, reject) => {
     let stderr = '';
     const timer = setTimeout(() => {
-      child.kill('SIGTERM');
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
       reject(new Error(`timeout waiting for process exit\n${stderr}`));
     }, timeoutMs);
     timer.unref();
@@ -64,6 +65,13 @@ function waitForExit(child, timeoutMs = 5000) {
       resolve({ code, signal, stderr });
     });
   });
+}
+
+async function stopHttpFixture(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = waitForExit(child, 10000);
+  child.kill('SIGTERM');
+  await exited;
 }
 
 async function waitForHealthJson(url, timeoutMs = 15000) {
@@ -1133,8 +1141,7 @@ try {
   });
   await fs.stat(path.join(root, '.ai-bridge', 'pro-context.md'));
 } finally {
-  child.kill('SIGTERM');
-  await waitForExit(child).catch(() => {});
+  await stopHttpFixture(child);
 }
 
 // A separate, owned fixture exercises explicit browser Origins and header-only MCP.
@@ -1180,11 +1187,7 @@ try {
   const statusResponse = await fetch(`${headerBase}/healthz?${statusQuery}`);
   if (!statusResponse.ok) throw new Error('local status query authentication regressed');
 } finally {
-  if (headerChild && headerChild.exitCode === null && headerChild.signalCode === null) {
-    const exited = waitForExit(headerChild);
-    headerChild.kill('SIGTERM');
-    await exited;
-  }
+  await stopHttpFixture(headerChild);
   await removeScratch(headerScratch);
 }
 
@@ -1222,8 +1225,7 @@ try {
     }
   });
 } finally {
-  disabledChild.kill('SIGTERM');
-  await waitForExit(disabledChild).catch(() => {});
+  await stopHttpFixture(disabledChild);
 }
 
 const cliRoot = await fixtureDir('codexpro-cli-http-smoke-');
@@ -1340,8 +1342,7 @@ try {
     }
   });
 } finally {
-  cliChild.kill('SIGTERM');
-  await waitForExit(cliChild).catch(() => {});
+  await stopHttpFixture(cliChild);
 }
 
 const connectionTestPort = await getFreePort();
@@ -1404,8 +1405,7 @@ try {
     throw new Error(`connection-test did not print request-arrival logs\n${connectionTestStderr}`);
   }
 } finally {
-  connectionTestChild.kill('SIGTERM');
-  await waitForExit(connectionTestChild).catch(() => {});
+  await stopHttpFixture(connectionTestChild);
 }
 
 console.log('✓ http smoke test passed');

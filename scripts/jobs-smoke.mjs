@@ -37,22 +37,51 @@ const config = loadConfig([]);
 const store = new JobStore({ baseDir: stateDir, maxJobs: 4, maxOutputBytes: 4_096, maxReadBytes: 1_024 });const helperUrl = pathToFileURL(path.resolve('dist/jobs/worker.js')).href;
 const fixtureWorker = path.join(root, 'job-fixture-worker.mjs');
 await fs.writeFile(fixtureWorker, `
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { runStructuredJobWorker } from ${JSON.stringify(helperUrl)};
 await runStructuredJobWorker(async (ctx) => {
   const mode = String(ctx.payload.mode || 'complete');
   if (mode === 'hold') {
     await ctx.setProgress({ phase: 'holding', completed: Number(ctx.payload.completed || 0), total: 2 });
-    await new Promise((resolve) => setTimeout(resolve, 5000));
-    return { ok: true, resumed: true };
+    // Publish readiness only after the progress transaction has released its lock.
+    const gate = path.join(ctx.store.baseDir, ctx.id + '.holding');
+    await fs.writeFile(gate, 'ready', { flag: 'wx' });
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline) {
+      if (await fs.access(gate + '.release').then(() => true, () => false)) {
+        if (ctx.payload.probeLate) {
+          await assert.rejects(() => ctx.setProgress({ phase: 'late-progress' }), /generation|state|ownership/i);
+          await assert.rejects(() => ctx.appendOutput('late-output'), /generation|state|ownership/i);
+          await assert.rejects(() => ctx.updateRecord(record => { record.result = { late: true }; return record; }), /generation|state|ownership/i);
+          await fs.writeFile(gate + '.refused', 'ready', { flag: 'wx' });
+        }
+        return { ok: true, resumed: true };
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('hold fixture was not released');
   }
   if (mode === 'polled') {
+    await fs.writeFile(path.join(ctx.store.baseDir, ctx.id + '.holding'), 'ready', { flag: 'wx' });
     let sawCancel = false;
-    for (let i = 0; i < 200; i += 1) {
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline) {
       if (await ctx.cancelRequested()) { sawCancel = true; break; }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     if (sawCancel) await ctx.appendOutput('cancel-observed\\n');
     return { ok: true, sawCancel };
+  }
+  if (mode === 'terminal-cleanup-error') {
+    const clear = ctx.store.clearOwner.bind(ctx.store);
+    let injected = false;
+    ctx.store.clearOwner = async (...args) => {
+      if (!injected) { injected = true; throw new Error('fixture cleanup failure'); }
+      return clear(...args);
+    };
+    return { ok: true, terminalRecovered: true };
   }
   await ctx.setProgress({ phase: 'verifying', completed: Number(ctx.payload.completed || 0), total: 2 });
   await ctx.appendOutput('TOKEN=ghp_abcdefghijklmnopqrstuvwxyz123456 fixture output\\n');
@@ -114,17 +143,29 @@ function syntheticDeps(extra = {}) {
     ...extra
   };
 }
-async function waitForOwner(id, attempts = 100) {
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (await store.readOwner(id)) return true;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+async function waitForOwner(id, holding = true) {
+  const deadline = Date.now() + STRUCTURED_JOB_ATTESTATION_GRACE_MS;
+  while (Date.now() < deadline) {
+    const owner = await store.readOwner(id);
+    const record = await store.require(id);
+    if (owner && record.state === 'running' && owner.pid === record.worker?.pid && owner.nonceHash === record.generation && owner.startKey === record.worker.startKey && (!holding || await fs.access(path.join(stateDir, id + '.holding')).then(() => true, () => false))) return true;
+    if (['completed', 'failed', 'canceled', 'interrupted'].includes(record.state)) throw new Error('worker became terminal before readiness: ' + record.state);
+    await new Promise(resolve => setTimeout(resolve, 50));
   }
-  return Boolean(await store.readOwner(id));
+  return false;
+}
+async function stopOwnedFixture(record) {
+  assert.equal(processStartIdentity(record.worker.pid), record.worker.startKey, 'fixture PID identity changed before signal');
+  assert(signalJobProcessTree(record.worker.pid), 'fixture signal failed');
+  assert(await waitForExit(record.worker.pid), 'fixture worker did not exit');
 }
 async function waitForExit(pid, attempts = 240) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try { process.kill(pid, 0); }
-    catch { return true; }
+    catch (error) {
+      if (error.code === 'ESRCH') return true;
+      if (error.code !== 'EPERM') throw error;
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return false;
@@ -247,6 +288,15 @@ async function waitForExit(pid, attempts = 240) {
   const completedTerminal = await store.readTerminal(completeJob.id);
   assert.equal(completedTerminal?.generation, completed.generation, 'worker terminal result is not bound to its execution generation');
 
+  const cleanupJob = await store.create({ workspace, kind: 'verification' });
+  await store.savePayload(cleanupJob.id, { mode: 'terminal-cleanup-error' });
+  const cleanupLaunched = await launchStructuredJob(config, store, workspace, cleanupJob.id);
+  assert(await waitForExit(cleanupLaunched.worker.pid), 'cleanup fixture worker did not exit');
+  const cleanupTerminal = await store.readTerminal(cleanupJob.id);
+  assert.equal(cleanupTerminal?.state, 'completed', 'cleanup error overwrote durable completion');
+  assert.equal(cleanupTerminal.result?.terminalRecovered, true);
+  assert.equal((await reconcileJob(store, cleanupJob.id)).state, 'completed');
+
   // A generation-bound terminal is adopted when the worker died before committing
   // it; a generation-less terminal is not authority over a bound generation.
   const adoptedJob = await store.create({ workspace, kind: 'verification' });
@@ -310,8 +360,7 @@ async function waitForExit(pid, attempts = 240) {
   await store.savePayload(crashJob.id, { mode: 'hold', completed: 1 });
   const crashLaunched = await boundedStep('crash job launch', () => launchStructuredJob(config, store, workspace, crashJob.id), 60_000);
   assert(await waitForOwner(crashJob.id), 'worker did not attest ownership');
-  assert(signalJobProcessTree(crashLaunched.worker.pid));
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await stopOwnedFixture(crashLaunched);
   const interrupted = await boundedStep('crash job reconcile', () => reconcileJob(store, crashJob.id), 60_000);
   assert.equal(interrupted.state, 'interrupted');
   await store.savePayload(crashJob.id, { mode: 'complete', completed: 1 });
@@ -331,7 +380,7 @@ async function waitForExit(pid, attempts = 240) {
     /refus/i
   );
   assert.equal(signaled, false, 'PID reuse defense attempted to signal an unverified process');
-  signalJobProcessTree(mismatchLaunched.worker.pid);
+  await stopOwnedFixture(mismatchLaunched);
 
   const cancelTarget = await store.create({ workspace, kind: 'verification' });
   await store.savePayload(cancelTarget.id, { mode: 'hold', completed: 0 });
@@ -376,14 +425,19 @@ async function waitForExit(pid, attempts = 240) {
   // A worker that outlives its settled generation must not resurrect the job or
   // replace the terminal result that reconciliation or cancellation already fixed.
   const lateJob = await store.create({ workspace, kind: 'verification' });
-  await store.savePayload(lateJob.id, { mode: 'hold', completed: 0 });
+  await store.savePayload(lateJob.id, { mode: 'hold', completed: 0, probeLate: true });
   const lateLaunched = await boundedStep('late worker launch', () => launchStructuredJob(config, store, workspace, lateJob.id), 60_000);
   assert(await waitForOwner(lateJob.id), 'late worker did not attest ownership');
   const lateAt = new Date().toISOString();
   await store.saveTerminal(lateJob.id, { schemaVersion: 1, generation: lateLaunched.generation, state: 'canceled', at: lateAt });
   await store.update(lateJob.id, (record) => { record.state = 'canceled'; record.worker = undefined; record.progress = { ...record.progress, phase: 'canceled', lastProgressAt: lateAt }; return record; });
+  await fs.writeFile(path.join(stateDir, lateJob.id + '.holding.release'), 'release', { flag: 'wx' });
   assert(await waitForExit(lateLaunched.worker.pid), 'late worker did not exit');
+  assert.equal(await fs.readFile(path.join(stateDir, lateJob.id + '.holding.refused'), 'utf8'), 'ready', 'late worker did not prove stale writes refused');
   assert.equal((await store.require(lateJob.id)).state, 'canceled', 'late worker overwrote a settled job state');
+  assert.equal((await store.require(lateJob.id)).progress.phase, 'canceled', 'late progress overwrote settled state');
+  assert.notEqual((await store.require(lateJob.id)).result?.late, true, 'late checkpoint overwrote settled state');
+  assert(!((await store.readOutput(lateJob.id, 0, 1024)).text.includes('late-output')), 'late worker wrote output into a settled generation');
   assert.equal((await store.readTerminal(lateJob.id))?.state, 'canceled', 'late worker replaced a settled terminal result');
 
   // Concurrent resumes admit exactly one launch and spawn exactly one worker.

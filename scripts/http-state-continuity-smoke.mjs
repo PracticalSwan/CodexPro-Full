@@ -1,6 +1,7 @@
 import { fixtureDir } from './smoke-fixtures.mjs';
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -251,7 +252,10 @@ try {
   });
   console.log("http state continuity smoke passed");
 } finally {
-  child.kill("SIGTERM");
-  await new Promise((resolve) => child.once("exit", resolve));
+  if (child.exitCode === null && child.signalCode === null) {
+    const exited = once(child, "exit", { signal: AbortSignal.timeout(10000) });
+    child.kill("SIGTERM");
+    await exited;
+  }
   // Shared fixture cleanup validates the owned workspace and state directories.
 }

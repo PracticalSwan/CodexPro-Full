@@ -18,6 +18,7 @@ export interface StructuredJobWorkerContext {
   record: JobRecord;
   config: CodexProConfig;
   payload: Record<string, unknown>;
+  updateRecord(mutate: (record: JobRecord, verify: () => Promise<void>) => JobRecord | Promise<JobRecord>): Promise<JobRecord>;
   appendOutput(value: unknown): Promise<void>;
   setProgress(progress: { phase?: string; completed?: number; total?: number; message?: string }): Promise<void>;
   cancelRequested(): Promise<boolean>;
@@ -48,11 +49,16 @@ async function waitForWorkerClaim(store: JobStore, id: string, nonceHash: string
   const startKey = record.worker?.startKey;
   if (!startKey || record.worker?.pid !== process.pid || record.worker.nonceHash !== nonceHash) throw new Error("Structured job worker launch metadata does not match this worker.");
   const attestedAt = new Date().toISOString();
-  await store.saveOwner(id, { pid: process.pid, startedAt: record.worker.startedAt, nonceHash, startKey, attestedAt });
+  const startedAt = record.worker.startedAt;
+  const ownsRunning = (current: JobRecord): boolean => current.state === "running" && current.generation === nonceHash && current.worker?.pid === process.pid && current.worker.nonceHash === nonceHash && current.worker.startKey === startKey && current.worker.startedAt === startedAt;
+  const updateRecord: StructuredJobWorkerContext["updateRecord"] = mutate => store.update(id, (current, verify) => {
+    if (!ownsRunning(current)) throw new Error("Worker no longer owns the running job generation.");
+    return mutate(current, verify);
+  });
   const config = await store.readRuntime(id);
   const payload = await store.readPayload(id);
-  record = await store.update(id, (current) => {
-    if (current.state !== "running") throw new Error(`Worker cannot start from job state ${current.state}.`);
+  record = await updateRecord(async (current, verify) => {
+    await store.saveOwner(id, { pid: process.pid, startedAt, nonceHash, startKey, attestedAt }, verify);
     current.progress = { ...current.progress, phase: current.progress.phase === "starting" ? "running" : current.progress.phase, lastProgressAt: attestedAt };
     return current;
   });
@@ -63,12 +69,16 @@ async function waitForWorkerClaim(store: JobStore, id: string, nonceHash: string
     record,
     config,
     payload,
+    updateRecord,
     appendOutput: async (value) => {
-      const appended = await store.appendOutput(id, value);
-      if (appended.appendedBytes > 0) await store.update(id, (current) => { current.progress.lastProgressAt = new Date().toISOString(); return current; });
+      await updateRecord(async (current, verify) => {
+        const appended = await store.appendOutput(id, value, verify);
+        if (appended.appendedBytes > 0) current.progress.lastProgressAt = new Date().toISOString();
+        return current;
+      });
     },
     setProgress: async (progress) => {
-      await store.update(id, (current) => {
+      await updateRecord((current) => {
         current.progress = normalizeJobProgress({ ...current.progress, ...progress }, new Date().toISOString());
         return current;
       });
@@ -82,10 +92,18 @@ async function waitForWorkerClaim(store: JobStore, id: string, nonceHash: string
   // resume replaced, is never overwritten by this worker.
   const settle = async (outcome: { state: "canceled" | "completed" | "failed"; at: string; result?: Record<string, unknown>; error?: string }): Promise<void> => {
     const observed = await store.require(id);
-    if (observed.state !== "running" || observed.generation !== nonceHash) return;
+    if (!ownsRunning(observed)) return;
     await store.update(id, async (current, verify) => {
-      if (current.state !== "running" || current.generation !== nonceHash) return current;
-      await store.saveTerminal(id, { schemaVersion: 1, generation: nonceHash, state: outcome.state, at: outcome.at, ...(outcome.result ? { result: outcome.result } : {}), ...(outcome.error ? { error: outcome.error } : {}) }, verify);
+      if (!ownsRunning(current)) return current;
+      // A durable terminal for this generation remains authoritative if cleanup fails.
+      const terminal = await store.readTerminal(id);
+      if (terminal?.generation === nonceHash) outcome = terminal;
+      else {
+        if (outcome.state === "completed" && await store.cancelRequested(id, nonceHash)) outcome = { state: "canceled", at: new Date().toISOString() };
+        await store.saveTerminal(id, { schemaVersion: 1, generation: nonceHash, state: outcome.state, at: outcome.at, ...(outcome.result ? { result: outcome.result } : {}), ...(outcome.error ? { error: outcome.error } : {}) }, verify);
+      }
+      await store.clearOwner(id, verify);
+      await store.clearCancel(id, verify);
       current.state = outcome.state;
       current.worker = undefined;
       if (outcome.result) current.result = outcome.result;
@@ -103,20 +121,10 @@ async function waitForWorkerClaim(store: JobStore, id: string, nonceHash: string
     }
     const result = sanitizeJobResult(await executor(context));
     assertWorkspaceRootIdentity({ root: record.workspaceRoot }, record.workspaceRootIdentity);
-    await settle(await store.cancelRequested(id, nonceHash)
-      ? { state: "canceled", at: new Date().toISOString() }
-      : { state: "completed", at: new Date().toISOString(), result });
+    await settle({ state: "completed", at: new Date().toISOString(), result });
   } catch (error) {
     const message = boundedJobText(error instanceof Error ? error.message : String(error), "Job error", 480) ?? "Job failed";
     await settle({ state: "failed", at: new Date().toISOString(), error: message }).catch(() => undefined);
     throw error;
-  } finally {
-    // Only an execution this worker still owns may clear its attestation and
-    // cancel request; a newer generation owns those files.
-    const current = await store.require(id).catch(() => undefined);
-    if (current?.generation === nonceHash) {
-      await store.clearOwner(id);
-      await store.clearCancel(id);
-    }
   }
 }

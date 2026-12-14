@@ -49,7 +49,7 @@ function workspaceFor(context: StructuredJobWorkerContext): Workspace {
 }
 
 async function persistPartial(context: StructuredJobWorkerContext, payload: VerificationJobPayload, results: CheckExecutionResult[]): Promise<void> {
-  await context.store.update(context.id, (record) => {
+  await context.updateRecord((record) => {
     record.result = { mode: payload.mode, selectedChecks: payload.selectedChecks, results, ok: null, status: "incomplete", complete: false, remainingCheckIds: payload.selectedChecks.filter(check => !results.some(result => result.check.id === check.id)).map(check => check.id) };
     record.progress = { ...record.progress, completed: results.length, total: payload.selectedChecks.length, lastProgressAt: new Date().toISOString() };
     return record;
