@@ -40,7 +40,7 @@
 
 ### 能否记住工作区的 Full 或 Unrestricted 配置？
 
-在本地执行 `settings set --access-profile full` 或 `settings set --access-profile unrestricted`，确认后直接执行 `codexpro start` 即可恢复配置。启动参数仅覆盖当次启动。运行时按 `o`，选择 **Settings → Manage projects and access**，可跨驱动器浏览、导入、添加、移除及确认独立项目根目录。Unrestricted 无需单独的主机范围列表，原有项目列表保留给 Safe 和 Full 使用。旧版 Unrestricted 范围不会在本地再次确认前自动扩大。本地编辑器也支持 Bash/Git 运行时及全局偏好。共享 HTTP 设置不能直接授予更大的访问权限。参见[工作区配置与使用流程](docs/usage-workflows.md)；v0.37.1 已撤回；v0.37.2 的标签发布验证失败，v0.37.3 为下一修复候选版本。GitHub Latest 仍指向已验证的稳定版本。
+在本地执行 `settings set --access-profile full` 或 `settings set --access-profile unrestricted`，确认后直接执行 `codexpro start` 即可恢复配置。启动参数仅覆盖当次启动。运行时按 `o`，选择 **Settings → Manage projects and access**，可跨驱动器浏览、导入、添加、移除及确认独立项目根目录。Unrestricted 无需单独的主机范围列表，原有项目列表保留给 Safe 和 Full 使用。旧版 Unrestricted 范围不会在本地再次确认前自动扩大。本地编辑器也支持 Bash/Git 运行时及全局偏好。共享 HTTP 设置不能直接授予更大的访问权限。参见[工作区配置与使用流程](docs/usage-workflows.md)。请从 [GitHub Latest](https://github.com/PracticalSwan/CodexPro-Full/releases/latest) 安装已验证的稳定版本。历史发布验证失败记录见[版本历史](CHANGELOG.md)。
 
 ### 隧道断开时会怎样？
 

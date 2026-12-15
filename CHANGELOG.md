@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.37.3 (2026-12-15; candidate)
+## 0.37.3 (2026-12-15)
 
 - Correct Linux Node 24 process-name handling in updater busy detection and native inventory smoke tests. Retain fail-closed deferral for unreadable candidate command lines. Qualify Ubuntu with both minimum Node 22 and the tag workflow's Node 24 before the next release.
 

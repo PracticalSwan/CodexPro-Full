@@ -2,9 +2,13 @@
 
 **Maintainer reference.** Use this checklist to qualify releases and connectors, not for everyday installation or routine documentation changes. For user setup, see [Getting started](GETTING_STARTED.md). Preserve dated evidence and reconcile fresh evidence for each release.
 
-## v0.37.3 — corrective candidate (qualification pending)
+## v0.37.3 — stable release (qualification passed)
 
-The operator authorized the new patch version on 2026-12-15. The v0.37.2 tag is immutable; its [Release run](https://github.com/PracticalSwan/CodexPro-Full/actions/runs/49444087021) failed before packaging on Ubuntu Node 24. The new candidate corrects process-name detection in the native inventory smoke and updater, and adds Ubuntu Node 24 to pre-tag CI alongside Ubuntu Node 22. Focused Windows regression checks passed; the five hosted matrix jobs, Pages, exact retained local artifact, operator-authorized installation and manual startup, independent tagged artifact attestation, and live acceptance remain required. GitHub Latest remains v0.36.1.
+[v0.37.3](https://github.com/PracticalSwan/CodexPro-Full/releases/tag/v0.37.3) was promoted to GitHub Latest on 2026-12-15 following operator-authorized installation and manual startup of the exact attested release. The v0.37.2 tag remains immutable; its [Release run](https://github.com/PracticalSwan/CodexPro-Full/actions/runs/49444087021) failed before packaging on Ubuntu Node 24. The corrective release passed the Windows local gate, [five hosted CI jobs](https://github.com/PracticalSwan/CodexPro-Full/actions/runs/49446912449), [Pages](https://github.com/PracticalSwan/CodexPro-Full/actions/runs/49446910268) and [independent Release](https://github.com/PracticalSwan/CodexPro-Full/actions/runs/49501499625) at revision `721a1ab8b6dee7daddbd993121049aa88846659f`.
+
+- Public archive: 3,253,424 bytes; SHA-256 `0b103f65a115628ba9402b12b1f62da1baaa946e77e720094bc886f006842200`. Exact signer workflow, source ref/revision, provenance, checksum sidecar and asset digest verified.
+- Isolated public-URL installation and three entrypoints passed. All 375 released files matched the installed package; obsolete local generated files were absent. Protected-state comparison and all 12 saved profiles passed. Live Windows Full Tunnel: 101/101 tools, 15 self-test passes, zero failures, protected-path and out-of-root refusals.
+- Optional Playwright CSS coverage and MCP input-required wiring remain deferred; live write/edit probe skipped. Missing-session responses remain visible in connection diagnostics; no dispatch/auth/capacity/internal failures observed during acceptance. Independent onboarding and broader live platform trials remain deferred. No npm registry publication.
 
 ## v0.37.2 — failed qualification tag (no release artifact)
 
