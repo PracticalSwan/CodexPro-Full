@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { selectRelease, selectNewestRelease, verifyReleaseBytes, autoUpdateEnabled, runAutoUpdate } from './auto-update.mjs';
+import { selectRelease, selectNewestRelease, verifyReleaseBytes, autoUpdateEnabled, runAutoUpdate, inventoryBusyFromCapture } from './auto-update.mjs';
 import { assertNoPackageUpdate } from '../dist/updateGuard.js';
 import { fixtureDir } from './smoke-fixtures.mjs';
 const base=await fixtureDir('codexpro-auto-update-');
@@ -19,6 +19,21 @@ const bytes=Buffer.from('fixture package');
 const sha=createHash('sha256').update(bytes).digest('hex');
 const sidecar=Buffer.from(sha+'  '+file+'\n');
 try {
+  // Node 24 Linux names its main thread rather than the executable in comm.
+  // The updater must still observe itself and defer for another active runtime.
+  const currentPid=100;
+  const own='100 MainThread node /opt/node_modules/codexpro-full/scripts/codexpro.mjs start';
+  const other='101 MainThread node /opt/node_modules/codexpro-full/dist/http.js';
+  const renamed='102 node-MainThread node /opt/node_modules/codexpro-full/dist/stdio.js';
+  const unrelated='103 MainThread node /opt/other/index.js';
+  assert.equal(inventoryBusyFromCapture(own+'\n'+unrelated,'linux',currentPid),false);
+  assert.equal(inventoryBusyFromCapture(own+'\n'+other,'linux',currentPid),true);
+  assert.equal(inventoryBusyFromCapture(own+'\n'+renamed,'linux',currentPid),true);
+  assert.equal(inventoryBusyFromCapture(own+'\n104 MainThread [MainThread]','linux',currentPid),true);
+  assert.equal(inventoryBusyFromCapture(own+'\n104 MainThread','linux',currentPid),true);
+  assert.equal(inventoryBusyFromCapture('100 node node script.mjs\n'+other,'linux',currentPid),true);
+  assert.throws(()=>inventoryBusyFromCapture(other,'linux',currentPid),/Incomplete process inventory/);
+  assert.equal(inventoryBusyFromCapture(JSON.stringify([{ProcessId:100,CommandLine:'node codexpro'},{ProcessId:101,CommandLine:null}]),'win32',currentPid),true);
   assert.equal(autoUpdateEnabled(userHome),true);
   assert.equal(selectRelease(release,'0.35.0').version,'0.36.0');
   assert.equal(selectNewestRelease([{...release,tag_name:'v0.99.0',prerelease:true},release],'0.35.3').version,'0.36.0');

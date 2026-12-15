@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import path from "node:path";
 import { loadConfig } from "../dist/config.js";
 import { listHostProcesses, parseWindowsProcessJson, parsePsOutput } from "../dist/hostProcesses.js";
@@ -10,6 +10,17 @@ const config = loadConfig(["--root", root, "--allow-root", root]);
 const ROW_KEYS = ["cpuSeconds", "memoryBytes", "name", "parentPid", "pid", "startedAt", "status"];
 const MARKER = "SK-CODEXPROSYNTHETICFAKE0000TOKEN";
 const pids = (snapshot) => snapshot.processes.map((row) => row.pid);
+// POSIX process names are OS metadata, not necessarily the executable basename.
+// Node 24 Linux can expose MainThread. Sample only the test-owned PID's name.
+function observedProcessName(pid) {
+  if (process.platform === "win32") return path.basename(process.execPath);
+  const column = process.platform === "linux" ? "comm=" : "ucomm=";
+  const name = execFileSync("ps", ["-p", String(pid), "-o", column], {
+    encoding: "utf8", timeout: 5000, maxBuffer: 4096, env: { ...process.env, LC_ALL: "C" }
+  }).trim();
+  assert(name, `OS process name missing for owned PID ${pid}`);
+  return name.replace(/\s+/g, " ");
+}
 
 // Deterministic rows for the filter/limit/sort snapshot. cpu order: 11,10,13,12,14(nulls last);
 // memory order: 13,11,10,12,14; pid order: 10,11,12,13,14. Row 14 cannot be read.
@@ -50,7 +61,7 @@ try {
   assert.equal(snapshot.truncated, snapshot.total > snapshot.returned);
   // The default limit keeps the highest-CPU rows, and this fresh process has almost none, so the
   // self-check uses a filtered listing with the raised limit instead of the truncated top rows.
-  const selfSnapshot = listHostProcesses(config, { filter: path.basename(process.execPath), limit: 500 });
+  const selfSnapshot = listHostProcesses(config, { filter: observedProcessName(process.pid), limit: 500 });
   assert.equal(selfSnapshot.available, true);
   const self = selfSnapshot.processes.find((row) => row.pid === process.pid);
   assert(self, "the current process must be listed");
@@ -75,15 +86,17 @@ try {
   await new Promise((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
   childStarted = true;
   assert.equal(Number.isInteger(child.pid), true);
-  const exeName = path.basename(process.execPath);
+  let observedName;
   let filtered = null;
   for (let attempt = 0; attempt < 12 && !filtered; attempt += 1) {
-    const attemptSnapshot = listHostProcesses(config, { filter: exeName, limit: 500 });
+    assert.equal(child.exitCode, null, "owned child exited before inventory observation");
+    observedName = observedProcessName(child.pid);
+    const attemptSnapshot = listHostProcesses(config, { filter: observedName, limit: 500 });
     assert.equal(attemptSnapshot.available, true);
     if (attemptSnapshot.processes.some((row) => row.pid === child.pid)) filtered = attemptSnapshot;
     else await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  assert(filtered, `the owned child (pid ${child.pid}) must appear in the listing filtered to ${exeName}`);
+  assert(filtered, `the owned child (pid ${child.pid}) must appear in the listing filtered to ${observedName}`);
   assert.equal(filtered.truncated, filtered.total > filtered.returned);
   const filteredJson = JSON.stringify(filtered);
   assert(!filteredJson.includes(MARKER), "child argv must never leak into the snapshot");

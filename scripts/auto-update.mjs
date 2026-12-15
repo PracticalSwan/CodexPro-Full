@@ -137,11 +137,26 @@ export function processInventoryBusy() {
   const command="[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -ErrorAction Stop -Filter \"Name = 'node.exe' OR Name = 'nodejs.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress";
   const result=spawnSync(win?'powershell.exe':'ps',win?['-NoProfile','-NonInteractive','-Command',command]:['-eo','pid=,comm=,args='],{encoding:'utf8',timeout:5000,maxBuffer:8*1024*1024,windowsHide:true});
   if(result.error || result.status!==0)throw Error('Process inventory unavailable.');
+  return inventoryBusyFromCapture(result.stdout, process.platform, process.pid);
+}
+
+// The OS capture is kept separate from the decision so each supported
+// platform's process-name and unavailable-command-line cases can be tested.
+export function inventoryBusyFromCapture(text, platform, currentPid) {
   let entries;
-  if(win) {const parsed=JSON.parse(result.stdout.trim()||'[]');entries=Array.isArray(parsed)?parsed:[parsed];}
-  else entries=result.stdout.split(/\r?\n/).map(line=>line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/)).filter(m=>m&&/^(?:node|nodejs|codexpro(?:-mcp(?:-http)?)?)$/.test(path.basename(m[2]))).map(m=>({ProcessId:Number(m[1]),CommandLine:m[3]}));
-  if(!entries.some(entry=>Number(entry.ProcessId)===process.pid))throw Error('Incomplete process inventory.');
-  return entries.some(entry=>Number(entry.ProcessId)!==process.pid && (!entry.CommandLine || /(?:codexpro[-_ ]?full|codexpro)[\\/](?:scripts[\\/]codexpro\.mjs|dist[\\/](?:http|stdio)\.js)|(?:^|[\s\\/])codexpro(?:-mcp(?:-http)?|\.mjs)?(?:[\s"'$]|$)/i.test(entry.CommandLine) || /[\\/]scripts[\\/]codexpro\.mjs(?:[\s"']|$)/i.test(entry.CommandLine)));
+  if(platform==='win32') {const parsed=JSON.parse(text.trim()||'[]');entries=Array.isArray(parsed)?parsed:[parsed];}
+  else entries=text.split(/\r?\n/)
+    .map(line=>line.match(/^\s*(\d+)\s+(\S+)(?:\s+(.*))?$/))
+    // Linux comm can report the runtime's main-thread name instead of node.
+    // An unreadable candidate command line (including ps's bracket fallback)
+    // must defer the update, not silently erase a possible live runtime.
+    .filter(m=>m&&/^(?:node|nodejs|MainThread|node-MainThread|codexpro(?:-mcp(?:-http)?)?)$/i.test(path.basename(m[2])))
+    .map(m=>{
+      const commandLine=m[3]?.trim();
+      return {ProcessId:Number(m[1]),CommandLine:!commandLine||/^\[[^\]]+\](?:\s+<defunct>)?$/.test(commandLine)?null:commandLine};
+    });
+  if(!entries.some(entry=>Number(entry.ProcessId)===currentPid))throw Error('Incomplete process inventory.');
+  return entries.some(entry=>Number(entry.ProcessId)!==currentPid && (!entry.CommandLine || /(?:codexpro[-_ ]?full|codexpro)[\\/](?:scripts[\\/]codexpro\.mjs|dist[\\/](?:http|stdio)\.js)|(?:^|[\s\\/])codexpro(?:-mcp(?:-http)?|\.mjs)?(?:[\s"'$]|$)/i.test(entry.CommandLine) || /[\\/]scripts[\\/]codexpro\.mjs(?:[\s"']|$)/i.test(entry.CommandLine)));
 }
 
 function installedIdentity(packageRoot) {

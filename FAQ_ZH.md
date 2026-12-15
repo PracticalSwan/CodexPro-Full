@@ -36,11 +36,11 @@
 
 ### 访问配置与 Bash 或工具模式有什么区别？
 
-`--access-profile` 用于手动启动时选择原生访问范围。Safe 限制在已配置的工作区，Full 扩大已授权的独立项目根目录内的普通文件访问。v0.37.2 修复候选版本中，经本地确认的 Unrestricted 通过其授权范围根目录管理显式绝对路径，普通主机操作无需登记目录或切换所选工作区；带独立工作区策略的目录必须先打开以使该策略生效。旧版已保存的范围在再次确认前不会扩大。数值型工作区上限在所有模式下都强制执行；仓库工具规则、模式限制和屏蔽通配符在 Safe 与 Full 下强制执行，而在 Unrestricted 下不适用——操作员开关、受保护路径和受保护操作检查仍然生效。拒绝会标明来源。参见[访问模式](FEATURES.md#access-modes)。
+`--access-profile` 用于手动启动时选择原生访问范围。Safe 限制在已配置的工作区，Full 扩大已授权的独立项目根目录内的普通文件访问。修复候选版本中，经本地确认的 Unrestricted 通过其授权范围根目录管理显式绝对路径，普通主机操作无需登记目录或切换所选工作区；带独立工作区策略的目录必须先打开以使该策略生效。旧版已保存的范围在再次确认前不会扩大。数值型工作区上限在所有模式下都强制执行；仓库工具规则、模式限制和屏蔽通配符在 Safe 与 Full 下强制执行，而在 Unrestricted 下不适用——操作员开关、受保护路径和受保护操作检查仍然生效。拒绝会标明来源。参见[访问模式](FEATURES.md#access-modes)。
 
 ### 能否记住工作区的 Full 或 Unrestricted 配置？
 
-在本地执行 `settings set --access-profile full` 或 `settings set --access-profile unrestricted`，确认后直接执行 `codexpro start` 即可恢复配置。启动参数仅覆盖当次启动。运行时按 `o`，选择 **Settings → Manage projects and access**，可跨驱动器浏览、导入、添加、移除及确认独立项目根目录。Unrestricted 无需单独的主机范围列表，原有项目列表保留给 Safe 和 Full 使用。旧版 Unrestricted 范围不会在本地再次确认前自动扩大。本地编辑器也支持 Bash/Git 运行时及全局偏好。共享 HTTP 设置不能直接授予更大的访问权限。参见[工作区配置与使用流程](docs/usage-workflows.md)；v0.37.1 已撤回，v0.37.2 仍为未发布的修复候选版本。
+在本地执行 `settings set --access-profile full` 或 `settings set --access-profile unrestricted`，确认后直接执行 `codexpro start` 即可恢复配置。启动参数仅覆盖当次启动。运行时按 `o`，选择 **Settings → Manage projects and access**，可跨驱动器浏览、导入、添加、移除及确认独立项目根目录。Unrestricted 无需单独的主机范围列表，原有项目列表保留给 Safe 和 Full 使用。旧版 Unrestricted 范围不会在本地再次确认前自动扩大。本地编辑器也支持 Bash/Git 运行时及全局偏好。共享 HTTP 设置不能直接授予更大的访问权限。参见[工作区配置与使用流程](docs/usage-workflows.md)；v0.37.1 已撤回；v0.37.2 的标签发布验证失败，v0.37.3 为下一修复候选版本。GitHub Latest 仍指向已验证的稳定版本。
 
 ### 隧道断开时会怎样？
 

@@ -40,7 +40,7 @@ codexpro settings show
 
 Changes apply on the next manual start. Use `--project` on start for a one-off extra root, or `settings set --clear-projects` to remove saved extras. Ask each conversation to call `open_workspace` for its intended project and retain its returned `workspace_id`. ChatGPT conversations do not necessarily map one-to-one to MCP sessions.
 
-In the v0.37.2 corrective candidate, explicitly select native filesystem access for one manual launch:
+In the corrective candidate, explicitly select native filesystem access for one manual launch:
 
 ```bash
 codexpro start --access-profile unrestricted --root /path/to/project
