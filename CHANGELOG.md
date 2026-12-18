@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased (0.38.0)
+
+Safety modernization, Batches 01–13:
+
+- Correct Git classification compatibility (standalone `git <command> -h` help, index-only restore advisories, ambiguous restore-location edge cases) and PowerShell operational compatibility (the bounded output-discard form, reviewed native previews) while retaining every hard denial and approval gate.
+- Harden receipt-owned scratch cleanup: retry identity retention, cumulative bounds, retained failed-removal previews, durable receipt diagnostics, and a bounded read-only recovery inspection helper.
+- Deepen approval integrity: resolved records omit confirmation credentials; consumption is single-use with an in-lock expiry recheck; normal and headless launchers gain the private local approval inbox and the `codexpro approvals` approval-only opener; denials identify their origin and category and name safe alternatives.
+- Report direct shell and managed processes truthfully: admission before approval, timeout receipt and replay evidence, shared concurrent stop attempts, interactive input confirmation, and explicit unverified-exit and cleanup-uncertainty reporting.
+- Protect verification jobs and Goals: saved result and descriptor validation, proposal fingerprint re-assertion, cooperative cancellation guards, claim-bound scheduler ownership, and generation-bound worker mutations.
+- Preserve structured mutation and hook integrity: immutable session policy snapshots, receipt and replay evidence for failed or interrupted mutations, partial-effect reporting, and hook interruption quarantine.
+- Strengthen credential protection: hard denials refuse before receipt allocation; raw, long and launcher-split JWT-shaped credentials are redacted (launcher output is redacted per whole logical line with a truncated-fragment flush redaction); key replacement preserves the previous value on a refused rename; a synthetic credential-protection qualification suite covers chunk boundaries, ACLs, concurrent rotation, interrupted persistence, linked-path refusal and exposure surfaces.
+- Improve performance with measured baselines: single-pass activity append (−45% on full ledgers) and a receipt-prune inventory pre-check (−94% under the cap), with a retained benchmark harness.
+- Align execution routes: hook spawn-identity capture retries transient probe failures; the LSP process stop verifies start identity before signaling and bounds the taskkill call; shared verified-exit and worker-environment seams replace identical route copies; a dead alias was removed.
+
 ## 0.37.3 (2026-12-15)
 
 - Correct Linux Node 24 process-name handling in updater busy detection and native inventory smoke tests. Retain fail-closed deferral for unreadable candidate command lines. Qualify Ubuntu with both minimum Node 22 and the tag workflow's Node 24 before the next release.
