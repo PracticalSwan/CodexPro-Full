@@ -5,11 +5,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { loadConfig } from '../dist/config.js';
 import { PathGuard, WorkspaceManager } from '../dist/guard.js';
-import { discoverTrustedChecks, verifyChanges } from '../dist/checksOps.js';
+import { discoverTrustedChecks, verifyChanges, runChecks } from '../dist/checksOps.js';
 import { JobStore } from '../dist/jobs/store.js';
 import { reconcileJob, resumeJob, signalJobProcessTree, processStartIdentity } from '../dist/jobs/runner.js';
-import { registerVerificationJobProducer, startChecksJob, startVerificationJob } from '../dist/jobs/verification.js';
+import { registerVerificationJobProducer, startChecksJob, startVerificationJob, executeVerificationJob } from '../dist/jobs/verification.js';
 import { Client } from '@modelcontextprotocol/client';
+import { HostExecutionBackend } from '../dist/execution/hostBackend.js';
+import { once } from 'node:events';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 const receipt = await createScratch();
@@ -192,6 +194,77 @@ try {
   const sync = await verifyChanges({ config, guard, workspace, changedPaths: ['src.ts'], run: true });
   assert.equal(sync.complete, true);
   assert(sync.selectedChecks.some(check => check.command === 'npm test'), 'fixture gate check must be selected');
+  // Use only a finite native fixture, with a stop refusal injected for its
+  // exact owned child. No unrelated process is signaled or left running.
+  const uncertainRoot=path.join(root,'uncertain-checks');
+  await fs.mkdir(uncertainRoot);
+  await fs.writeFile(path.join(uncertainRoot,'package.json'),JSON.stringify({scripts:{test:'node hold.cjs',build:'node later.cjs'}}));
+  await fs.writeFile(path.join(uncertainRoot,'hold.cjs'),"setTimeout(()=>{},6500);");
+  await fs.writeFile(path.join(uncertainRoot,'later.cjs'),"require('node:fs').writeFileSync('later-ran','1');");
+  const uncertainConfig={...config,defaultRoot:uncertainRoot,allowedRoots:[uncertainRoot]};
+  const uncertainWorkspace={id:'ws_uncertain_verification_fixture',root:uncertainRoot,openedAt:new Date().toISOString()};
+  const uncertainGuard=new PathGuard(uncertainConfig);
+  const uncertainChecks=await discoverTrustedChecks(uncertainConfig,uncertainGuard,uncertainWorkspace);
+  const first=uncertainChecks.find(c=>c.command==='npm test');
+  const later=uncertainChecks.find(c=>c.command==='npm run build');
+  assert(first&&later);
+  const originalStart=HostExecutionBackend.prototype.start, originalStop=HostExecutionBackend.prototype.stop;
+  let child,childExit,uncertainRun,uncertainAsync,uncertainRecord;
+  try {
+    HostExecutionBackend.prototype.start=function(request){
+      const handle=originalStart.call(this,request);
+      if(request.cwdAbs===uncertainRoot&&request.command===first.command){child=handle.child;childExit=once(child,'close');}
+      return handle;
+    };
+    HostExecutionBackend.prototype.stop=function(handle,signal){
+      if(handle.child!==child)return originalStop.call(this,handle,signal);
+      handle.cleanupError='fixture termination refused';
+    };
+    uncertainRun=await runChecks({config:uncertainConfig,guard:uncertainGuard,workspace:uncertainWorkspace,checkIds:[first.id,later.id],timeoutMs:1000});
+    await childExit;
+    const {captureWorkspaceRootIdentity:identity}=await import('../dist/guard.js');
+    uncertainRecord={id:'job_uncertain_async_fixture',workspaceId:uncertainWorkspace.id,workspaceRoot:uncertainRoot,
+      workspaceRootIdentity:identity(uncertainWorkspace),createdAt:new Date().toISOString(),progress:{phase:'discover',completed:0,total:2}};
+    const context={record:uncertainRecord,config:uncertainConfig,payload:{mode:'checks',selectedChecks:[first,later],timeoutMs:1000},
+      setProgress:async progress=>{uncertainRecord.progress={...uncertainRecord.progress,...progress};},
+      cancelRequested:async()=>false,updateRecord:async mutate=>{Object.assign(uncertainRecord,await mutate(structuredClone(uncertainRecord)));return uncertainRecord;},appendOutput:async()=>{}};
+    uncertainAsync=await Promise.allSettled([executeVerificationJob(context)]);
+  } finally {
+    HostExecutionBackend.prototype.start=originalStart;
+    HostExecutionBackend.prototype.stop=originalStop;
+    if(childExit)await childExit;
+  }
+  const laterRan=await fs.access(path.join(uncertainRoot,'later-ran')).then(()=>true,()=>false);
+  assert.deepEqual(uncertainRun.remainingCheckIds,[first.id,later.id],'unverified check must remain unresolved');
+  assert.equal(uncertainAsync[0].status,'fulfilled','async producer must return explicit incomplete execution evidence');
+  const asyncOutcome=uncertainAsync[0].value;
+  assert.equal(asyncOutcome.complete,false);
+  assert.equal(asyncOutcome.ok,false);
+  assert.equal(asyncOutcome.results.length,1);
+  assert.equal(asyncOutcome.results[0].exitObserved,false);
+  assert.equal(uncertainRecord.result?.results[0]?.cleanupUnverified,true,'partial receipt lost uncertain check evidence');
+  assert.deepEqual(asyncOutcome.remainingCheckIds,[first.id,later.id]);
+  assert.equal(uncertainRecord.progress.completed,0,'unobserved exit is not a completed check');
+
+  // Malformed saved completion evidence must never turn a skipped check into
+  // a successful verification. Invoke the actual producer on isolated records.
+  const check=sync.selectedChecks[0], good=sync.results[0];
+  assert(check&&good);
+  const {captureWorkspaceRootIdentity}=await import('../dist/guard.js');
+  const fixtureRecord={id:'job_saved_result_fixture',workspaceId:workspace.id,workspaceRoot:workspace.root,workspaceRootIdentity:captureWorkspaceRootIdentity(workspace),createdAt:new Date().toISOString(),progress:{phase:'discover',completed:0,total:1}};
+  const contextFor=results=>({record:{...fixtureRecord,result:{results},progress:{...fixtureRecord.progress,completed:results.length,total:1}},
+    config,payload:{mode:'checks',selectedChecks:[check]},setProgress:async()=>{},cancelRequested:async()=>false,
+    updateRecord:async()=>{throw new Error('unexpected reexecution');},appendOutput:async()=>{}});
+  const malformed=await Promise.allSettled([
+    executeVerificationJob(contextFor([good,good])),
+    executeVerificationJob(contextFor([{...good,check:{...good.check,command:'printf substituted'}}])),
+    executeVerificationJob(contextFor([{...good,ok:'true'}]))
+  ]);
+  assert.deepEqual({complete:uncertainRun.complete,attempts:uncertainRun.results.length,laterRan,
+    observed:uncertainRun.results[0]?.exitObserved,cleanup:uncertainRun.results[0]?.cleanupUnverified,
+    refused:malformed.map(x=>x.status==='rejected')},
+    {complete:false,attempts:1,laterRan:false,observed:false,cleanup:true,refused:[true,true,true]});
+  console.log('[async verification] uncertain exit stops subsequent checks; inconsistent saved results refused');
   const started = await gatedStart('direct', () => startVerificationJob({ config, guard, workspace, store, changedPaths: ['src.ts'] }));
   const terminal = await settle(started.id);
   await waitPidGone(started.worker?.pid);
@@ -299,6 +372,23 @@ try {
     assert.deepEqual(asyncResult.selectedChecks, syncResult.selectedChecks);
     assert.equal(asyncResult.ok, syncResult.ok);
     assert.deepEqual(asyncResult.repair, syncResult.repair);
+
+    // A substituted saved descriptor must fail before a new generation is admitted.
+    const sourceJob=await store.require(mcpJobId);
+    const selected=asyncResult.selectedChecks[0];
+    assert(selected && sourceJob.policyFingerprint);
+    const invalid=await store.create({workspace:{id:sourceJob.workspaceId,root:sourceJob.workspaceRoot},kind:'verification',progress:{phase:'interrupted',completed:0,total:1}});
+    await store.savePayload(invalid.id,{mode:'checks',selectedChecks:[{...selected,command:selected.command==='npm run build'?'npm test':'npm run build'}]});
+    await store.update(invalid.id,record=>({...record,state:'interrupted',policyFingerprint:sourceJob.policyFingerprint}));
+    const denied=await withinMcpDeadline(secondClient.callTool({name:'resume_job',arguments:{job_id:invalid.id}}),'resume_job');
+    const after=await store.require(invalid.id);
+    if(after.worker?.pid)observedWorkers.add(after.worker.pid);
+    if(after.state==='running')await settle(invalid.id);
+    assert.equal(denied.isError,true,'changed saved descriptor admitted a worker');
+    assert.match(denied.content?.find(part=>part.type==='text')?.text??'',/saved verification selection changed/i);
+    assert.equal(after.state,'interrupted');
+    assert.equal(after.generation,undefined);
+    console.log('[async verification] resume refused substituted descriptor before admission');
   } finally { await closeSecondClient(); }
 
   const minimalTransport = new StdioClientTransport({ command: process.execPath, args: ['dist/stdio.js', '--root', root, '--allow-root', root, '--bash', 'safe', '--tool-mode', 'minimal'], env: { ...process.env, CODEXPRO_ALLOW_NO_HTTP_TOKEN: '1', CODEXPRO_JOB_DIR: stateDir } });

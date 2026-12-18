@@ -17,6 +17,8 @@ export interface HookRunResult {
   event: HookEvent;
   status: "allowed" | "blocked" | "warning" | "skipped";
   exitCode: number | null;
+  exitObserved?: boolean;
+  cleanupUnverified?: boolean;
   message?: string;
 }
 

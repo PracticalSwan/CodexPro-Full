@@ -1,6 +1,8 @@
 import path from "node:path";
 import { hasExpandedNativeAccess, type CodexProConfig } from "./config.js";
+import { restricted, unsafeWindowsPathComponent } from "./guard.js";
 import {
+  MAX_BASH_COMMAND_UTF16,
   inspectFullAccessSafetyForClassification,
   type SafetyAdvisory,
   type SafetyCommandInvocation,
@@ -60,6 +62,15 @@ export class CommandApprovalRequiredError extends Error {
     this.name = "CommandApprovalRequiredError";
     this.classification = classification;
   }
+}
+// Keep one denial contract for direct and managed execution, including callers
+// that validate outside MCP. A hard denial is not an approval request.
+export function commandHardDenial(classification: CommandClassification): Error {
+  const unresolved = classification.category === "unresolved_target";
+  const next = unresolved
+    ? "Inspect the intended targets read-only; correct the unresolved or malformed request only if the operation is independently authorized."
+    : "Preserve the protected state. Continue independent authorized work or seek the applicable operator-reviewed procedure; do not reroute a denial through another tool.";
+  return restricted(`Full Access safety: ${classification.reason} (category: ${classification.category}). Command not started; not approvable as submitted. ${next}`, unresolved ? "invalid_request" : "protected_operation");
 }
 
 interface Outcome {
@@ -496,13 +507,31 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
  */
 export function classifyCommand(command: string, dialect: SafetyDialect, workspacePath: string, config: CodexProConfig): CommandClassification {
   void config; // Reserved for the pinned interface; mode gating happens in the callers.
-  const inspection = inspectFullAccessSafetyForClassification(command, dialect);
+  // Plain output discard is not a reserved-variable mutation. Recognize only
+  // the ordinary, standalone directory-creation form; the original command
+  // is executed unchanged and its RHS still passes the complete inspector.
+  // Do not generalize to scoped variables, arbitrary expressions or previews.
+  const discard = dialect === "ps" && command.length <= MAX_BASH_COMMAND_UTF16
+    ? /^[ \t]*\$null[ \t]+=[ \t]+(New-Item[ \t]+-ItemType[ \t]+Directory[ \t]+-Path[ \t]+(?:([A-Za-z0-9][A-Za-z0-9_-]*)|"([A-Za-z0-9][A-Za-z0-9_-]*)"|'([A-Za-z0-9][A-Za-z0-9_-]*)'))[ \t]*$/i.exec(command)
+    : null;
+  const discardTarget = discard?.[2] ?? discard?.[3] ?? discard?.[4];
+  const inspectedCommand = discard && discardTarget && !unsafeWindowsPathComponent(discardTarget) && !protectedTarget(workspacePath, discardTarget)
+    ? discard[1] : command;
+  const inspection = inspectFullAccessSafetyForClassification(inspectedCommand, dialect);
   if (inspection.blockedReason !== null) {
     // Unremappable denial (opaque nesting, parse failure, kept deny site).
     return { verdict: "hard_deny", category: blockedCategory(inspection.blockedReason), reason: inspection.blockedReason, affected: [], advisories: [] };
   }
   const outcomes: Outcome[] = [];
-  for (const denial of inspection.denials) outcomes.push(analyzeDenial(denial, workspacePath));
+  // Git documents the exact standalone built-in -h form as usage-only.
+  // Keep the full inspection and every other denial; do not generalize
+  // help to mixed flags, wrappers, global options or compound commands.
+  const standaloneGitHelp = inspection.invocations.length === 1 &&
+    /^git[ \t]+(?:clean|reset|restore|rebase|rm|mv|prune)[ \t]+-h$/.test(command.trim());
+  for (const denial of inspection.denials) {
+    if (standaloneGitHelp && denial.context?.kind === "git") continue;
+    outcomes.push(analyzeDenial(denial, workspacePath));
+  }
   for (const invocation of inspection.invocations) {
     const detected = detectInvocation(invocation, workspacePath);
     if (!detected) continue;
@@ -526,7 +555,9 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
     const seen = new Set<string>();
     for (const outcome of outcomes) {
       for (const entry of outcome.affected ?? pathWords(".")) {
-        const key = `${entry.binding}:${entry.word.toLowerCase()}`;
+        // Preserve case-distinct operands: actual filesystem case semantics
+        // can differ even between directories on the same operating system.
+        const key = `${entry.binding}:${entry.word}`;
         if (seen.has(key)) continue;
         seen.add(key);
         aggregated.push(entry);

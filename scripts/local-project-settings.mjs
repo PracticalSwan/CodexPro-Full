@@ -10,6 +10,98 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readWorkspaceProfile, saveWorkspaceProfile, codexProHome } from '../dist/profileStore.js';
 import { resolveBashRuntime } from '../dist/bashOps.js';
 import { readSettingsJson, updateSettingsJson, SettingsConflictError } from './settings-storage.mjs';
+import { MAX_ACTIVE_APPROVAL_CONFIRMATIONS } from '../dist/approvalOps.js';
+
+// Only the launcher's owned HTTP child can populate this process-local inbox.
+// It is a presentation channel, not a grant store or an execution authority.
+export function createLocalApprovalInbox() {
+  const pending = new Map();
+  const idPattern = /^appr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  function prune() {
+    const now = Date.now();
+    for (const [id, entry] of pending) if (Date.parse(entry.expiresAt) <= now) pending.delete(id);
+  }
+  function accept(message) {
+    if (!message || typeof message !== 'object' || typeof message.approvalId !== 'string' || !idPattern.test(message.approvalId)) return false;
+    prune();
+    const id = message.approvalId;
+    if (message.type === 'codexpro:approval:closed') { pending.delete(id); return true; }
+    if (message.type !== 'codexpro:approval:pending') return false;
+    if (typeof message.url !== 'string' || typeof message.expiresAt !== 'string') return false;
+    const url = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/approvals\/(appr_[0-9a-f-]{36})\/confirm\/[0-9a-f]{32}$/.exec(message.url);
+    const expires = Date.parse(message.expiresAt);
+    if (!url || url[2] !== id || Number(url[1]) < 1 || Number(url[1]) > 65535 ||
+        !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + 3_600_000 ||
+        typeof message.category !== 'string' || message.category.length > 120 ||
+        typeof message.workspace !== 'string' || !isFullyQualifiedNativePath(message.workspace) || message.workspace.length > 4096 ||
+        !['bash','start_workspace_process'].includes(message.toolName) ||
+        pending.has(id) || pending.size >= MAX_ACTIVE_APPROVAL_CONFIRMATIONS) return false;
+    pending.set(id, { approvalId:id, expiresAt:message.expiresAt, url:message.url,
+      category:message.category, workspace:message.workspace, toolName:message.toolName });
+    return true;
+  }
+  return { accept, list() { prune(); return [...pending.values()].map(entry => ({...entry})); }, clear() { pending.clear(); } };
+}
+
+// The launcher owns this private loopback opener for its lifetime. Its separate
+// local credential can only obtain a short-lived approval-only editor session;
+// it cannot decide a request, change settings, or return confirmation records
+// through the shared MCP listener. The caller is the local operator CLI.
+export async function startLocalApprovalOpener(root, runningAccess, listApprovals) {
+  const key = randomBytes(32).toString('hex');
+  const expected = Buffer.from('Bearer '+key);
+  let editor, opening=false, closed=false, lastOpened=0, base;
+  const server=http.createServer({requestTimeout:10000,headersTimeout:5000,maxHeaderSize:8192},async(req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('Referrer-Policy','no-referrer');
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.setHeader('Content-Type','application/json; charset=utf-8');
+    const send=(status,value)=>{res.statusCode=status;res.end(JSON.stringify(value));};
+    if(closed||req.socket.remoteAddress!=='127.0.0.1'||req.headers.host!==new URL(base).host||
+       req.method!=='POST'||req.url!=='/open'||req.headers.origin!==undefined||
+       req.headers['transfer-encoding']!==undefined||
+       (req.headers['content-length']!==undefined&&req.headers['content-length']!=='0')){
+      send(403,{error:'Local operator opener only.'});return;
+    }
+    const supplied=Buffer.from(req.headers.authorization??'');
+    if(supplied.length!==expected.length||!timingSafeEqual(supplied,expected)){
+      send(401,{error:'Local operator opener authentication required.'});return;
+    }
+    if(opening||Date.now()-lastOpened<1000){send(409,{error:'Another local editor opening is in progress.'});return;}
+    opening=true;
+    try{
+      const next=await startLocalProjectSettings(root,runningAccess,listApprovals,{approvalOnly:true});
+      if(closed){next.close();send(410,{error:'Launcher closed.'});return;}
+      editor?.close();editor=next;lastOpened=Date.now();
+      send(200,{url:editor.url});
+    }catch{send(503,{error:'Local approval editor unavailable.'});}
+    finally{opening=false;}
+  });
+  server.maxConnections=4;
+  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+  const port=server.address().port;
+  base='http://127.0.0.1:'+port;
+  server.unref();
+  return {port,key,close(){if(closed)return;closed=true;editor?.close();server.close();server.closeAllConnections();}};
+}
+
+// Never print this private editor invitation or include it in a thrown error.
+export async function requestLocalApprovalEditor(port,key) {
+  if(!Number.isInteger(port)||port<1||port>65535||typeof key!=='string'||!/^[a-f0-9]{64}$/.test(key))
+    throw new Error('Invalid local approval opener record.');
+  try {
+    const response=await fetch('http://127.0.0.1:'+port+'/open',{
+      method:'POST',headers:{Authorization:'Bearer '+key},redirect:'error',signal:AbortSignal.timeout(15000)
+    });
+    if(!response.ok)throw new Error('refused');
+    const length=Number(response.headers.get('content-length'));
+    if(length>1024)throw new Error('invalid');
+    const value=await response.json();
+    const match=typeof value?.url==='string'&&/^http:\/\/127\.0\.0\.1:(\d{1,5})\/#[a-f0-9]{64}$/.exec(value.url);
+    if(!match||Number(match[1])<1||Number(match[1])>65535)throw new Error('invalid');
+    return value.url;
+  }catch{throw new Error('Local approval editor could not be opened. Check the selected launcher and try again locally.');}
+}
 
 const profiles = ['safe', 'full', 'unrestricted'];
 const LIMIT = 32;
@@ -172,6 +264,7 @@ const page = String.raw`<!doctype html><html lang="en"><head><meta charset="utf-
 @media(prefers-color-scheme:dark){:root{--bg:#11161e;--card:#1c2531;--ink:#eef3fa;--muted:#acbacb;--line:#374353;--accent:#83adff;--button:#111b2d;--hover:#263850}}
 .hook-note{color:var(--muted);font-size:13px;margin:6px 0}.hook-trustline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}.chip{font-size:11px;border:1px solid var(--line);border-radius:12px;padding:2px 8px;color:var(--muted);white-space:nowrap}.chip-trusted,.chip-on{border-color:var(--accent);color:var(--accent)}.chip-warn{border-color:#c34f36;color:#c34f36}.chip-off{border-style:dashed}.hook-event{margin:12px 0 2px;min-width:0}.hook-event h3{font-size:12px;letter-spacing:.4px;text-transform:uppercase;color:var(--muted);margin:0 0 2px}.hook-rows{list-style:none;padding:0;margin:0}.hook-row{display:flex;gap:12px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding:9px 0;min-width:0;flex-wrap:wrap}.hook-row.hook-off .hook-info{opacity:.62}.hook-info{min-width:0;flex:1 1 240px;display:grid;gap:4px}.hook-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.switch{position:relative;display:inline-flex;align-items:center;gap:8px;cursor:pointer;flex-shrink:0;font-weight:400;margin:0}.switch input{appearance:none;-webkit-appearance:none;width:40px;height:22px;min-height:22px;min-width:40px;padding:0;margin:0;border-radius:20px;border:1px solid var(--line);background:var(--hover);position:relative;cursor:pointer;transition:background .15s,border-color .15s;flex-shrink:0}.switch input::before{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform .15s,background .15s}.switch input:checked{background:var(--accent);border-color:var(--accent)}.switch input:checked::before{transform:translateX(18px);background:var(--button)}.switch input:disabled{opacity:.5;cursor:not-allowed}.hook-commands{display:grid;gap:10px;margin-top:10px}.hook-command-item{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}.hook-command-item>div{min-width:0;flex:1 1 240px}.hook-command-item strong{font-size:13px}.hook-command-item p{margin:2px 0;color:var(--muted);font-size:12px}.hook-command-item code{font-size:12px}.copy-mini{min-height:34px;padding:5px 10px;flex-shrink:0}
 </style></head><body><main><header><div><h1>Workspace settings</h1><p>Choose what this launcher can access on its next start.</p></div><span class="tag">Local operator</span></header>
+<section id="approvals-section" hidden><h2>Pending approvals</h2><p>Select a request to review its exact command and targets. Selecting a request does not approve it or execute the command.</p><ul class="paths" id="approval-requests"></ul><button id="approvals-refresh" type="button">Refresh approvals</button><p id="approvals-message" role="status" aria-live="polite"></p></section>
 <section><h2>Primary workspace</h2><code id="root">Loading…</code><p id="current"></p></section>
 <section id="running-section" hidden><h2>Running connector — additional roots</h2><p id="running-profile"></p><p id="running-help">These folders are available now. Launch-only arguments are not automatically saved. Import them into the next-launch draft, then review and save.</p><ul class="paths" id="running-projects"></ul><button id="import-running" type="button">Include running project roots in draft</button></section>
 <div id="editor" hidden>
@@ -197,6 +290,17 @@ const $=id=>document.getElementById(id);
 let saved, draft, reviewId, folderTarget, folderPath, busy=false, globalSaved, globalBusy=false, folderRevision=0, folderSession=0;
 const tell=(msg,error=false)=>{$('message').textContent=msg;$('message').classList.toggle('error',error)};
 async function api(route,body){const options={headers:{Authorization:'Bearer '+key}};if(body!==undefined){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body)}const res=await fetch('/api/'+route,options);const value=await res.json();if(res.status===401){key='';try{sessionStorage.removeItem(sessionKey)}catch{}}if(!res.ok)throw Error(value.error||'Request failed');return value}
+async function loadApprovals(){try{
+  const {requests}=await api('approvals');
+  const list=$('approval-requests');list.replaceChildren();
+  for(const request of requests){const li=document.createElement('li'),details=document.createElement('div'),id=document.createElement('code'),description=document.createElement('p'),link=document.createElement('a');
+    id.textContent=request.approvalId;description.textContent=request.toolName+' · '+request.category+' · '+request.workspace+' · expires '+new Date(request.expiresAt).toLocaleString();
+    link.href=request.url;link.textContent='Review request';link.target='_blank';link.rel='noopener noreferrer';details.append(id,description);li.append(details,link);list.append(li);}
+  if(!requests.length){const li=document.createElement('li');li.textContent='No current approval requests.';list.append(li);}
+  $('approvals-section').hidden=false;$('approvals-message').textContent='';
+}catch(e){$('approvals-section').hidden=false;$('approval-requests').replaceChildren();$('approvals-message').textContent='Approval list unavailable. '+e.message;}}
+$('approvals-refresh').onclick=loadApprovals;
+window.addEventListener('focus',loadApprovals);
 const copy=x=>JSON.parse(JSON.stringify(x));
 function render(){const list=$('projects');list.replaceChildren();for(const [index,value] of draft.projects.entries()){const li=document.createElement('li'), code=document.createElement('code'),button=document.createElement('button');code.textContent=value;button.textContent='Remove';button.setAttribute('aria-label','Remove '+value);button.onclick=()=>{draft.projects.splice(index,1);render()};li.append(code,button);list.append(li)}if(!draft.projects.length){const li=document.createElement('li');li.className='empty';li.textContent='No additional directories';list.append(li)}
 $('profile').value=draft.profile;$('profile').querySelector('[value=""]').disabled=Boolean(saved.selection.profile);
@@ -355,10 +459,16 @@ async function copyText(text,button){
 document.addEventListener('click',event=>{const button=event.target instanceof Element?event.target.closest('[data-copy]'):null;if(button)copyText(button.dataset.copy,button)});
 $('hooks-refresh').onclick=()=>{if(!hooksLoadBusy)loadHooks()};
 $('reload').onclick=load;window.addEventListener('beforeunload',e=>{if((saved&&draft&&JSON.stringify(draft)!==JSON.stringify(saved.selection))||globalDirty()){e.preventDefault();e.returnValue=''}});
-load();loadGlobals();loadHooks();
+const approvalOnly=APPROVALS_ONLY;
+if(approvalOnly){
+  document.querySelector('header h1').textContent='Pending approvals';
+  document.querySelector('header p').textContent='Review each exact request independently.';
+  for(const section of document.querySelectorAll('main > section:not(#approvals-section),main > #editor,main > #message,main > #reload'))section.hidden=true;
+  loadApprovals();
+}else{loadApprovals();load();loadGlobals();loadHooks();}
 </script></body></html>`;
 
-export async function startLocalProjectSettings(rootInput, runningAccess) {
+export async function startLocalProjectSettings(rootInput, runningAccess, listApprovals = () => [], {approvalOnly=false} = {}) {
   const root=canonical(rootInput);
   const rootIdentity=directoryIdentity(root);
   // Runtime roots are display/import candidates only, never implicit saved grants.
@@ -395,11 +505,13 @@ export async function startLocalProjectSettings(rootInput, runningAccess) {
       if(req.headers.host!==new URL(base).host || req.socket.remoteAddress!=='127.0.0.1')fail('Local listener only.',403);
       if(Date.now()>expires)fail('Local operator session expired.',401);
       const url=new URL(req.url,base);
-      if(req.method==='GET'&&url.pathname==='/'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(page.replaceAll('NONCE',nonce));return;}
+      if(req.method==='GET'&&url.pathname==='/'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(page.replaceAll('NONCE',nonce).replace('APPROVALS_ONLY',String(approvalOnly)));return;}
       const supplied=Buffer.from(req.headers.authorization??'');
       const expected=Buffer.from('Bearer '+key);
       if(supplied.length!==expected.length || !timingSafeEqual(supplied,expected))fail('Local operator authentication required.',401);
       if(req.headers.origin&&req.headers.origin!==base)fail('Untrusted browser origin.',403);
+      if(req.method==='GET'&&url.pathname==='/api/approvals'){assertPrimaryIdentity();send(res,200,{requests:listApprovals()});return;}
+      if(approvalOnly)fail('Not found.',404);
       if(req.method==='GET'&&url.pathname==='/api/state'){send(res,200,state());return;}
       if(req.method==='GET'&&url.pathname==='/api/global'){const {revision,selection}=globalPreferences();send(res,200,{revision,selection});return;}
       if(req.method==='GET'&&url.pathname==='/api/locations'){

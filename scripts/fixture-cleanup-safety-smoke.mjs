@@ -12,9 +12,8 @@
 //      intact and identity unchanged; and the maintenance script refuses a
 //      non-temporary path, a symlinked directory and a non-codexpro name while
 //      touching nothing;
-//  (d) the maintenance script removes an exact identity-verified fixture
-//      directory of its own, unlinks a contained link and leaves the outside
-//      target intact;
+//  (d) the maintenance script only inspects an exact ordinary candidate,
+//      refuses legacy removal and linked inventory, and preserves witnesses;
 //  (e) a deep plain tree (500 nested/flat files) is still removed normally,
 //      far below the whole-tree validation bounds;
 //  (f) a tree past the whole-tree validation entry bound is retained with the
@@ -26,7 +25,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { fixtureDir, forgetFixture } from "./smoke-fixtures.mjs";
+import { fixtureDir, removeFixtureLink } from "./smoke-fixtures.mjs";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const helperPath = path.join(scriptsDir, "smoke-fixtures.mjs");
@@ -90,9 +89,7 @@ const CHILD_SOURCE = [
 
 const workspace = await fixtureDir("codexpro-cleanup-safety-");
 const workspaceIdentity = captureIdentity(workspace);
-let retainedFixture = null;
 let retainedIdentity = null;
-const cleanupFailures = [];
 let succeeded = false;
 const PROBE = "outside probe payload\n";
 
@@ -113,12 +110,14 @@ try {
     spawnSync(
       process.execPath,
       extra === undefined ? [childPath, helperPath, mode, manifestPath, outside] : [childPath, helperPath, mode, manifestPath, outside, extra],
-      { encoding: "utf8" }
+      { encoding: "utf8", env: { ...process.env, TMPDIR: workspace, TEMP: workspace, TMP: workspace }, timeout: 30000 }
     );
   const runMaintenance = (...inputs) =>
-    spawnSync(process.execPath, [maintenancePath, ...inputs], { encoding: "utf8" });
+    spawnSync(process.execPath, [maintenancePath, ...inputs], { encoding: "utf8", timeout: 30000 });
   const readManifest = (manifestPath) => {
     const info = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    assert.equal(path.dirname(info.fixture), workspace, "child fixture must stay inside the run-owned enclosing fixture");
+    assert.match(path.basename(info.fixture), /^codexpro-safety-child-/);
     return { fixture: info.fixture, mode: info.mode, dev: BigInt(info.dev), ino: BigInt(info.ino), birth: BigInt(info.birth) };
   };
 
@@ -139,7 +138,6 @@ try {
     const manifestPath = path.join(workspace, "manifest-nested.json");
     const run = runChild("nested-link", manifestPath);
     const info = readManifest(manifestPath);
-    retainedFixture = info.fixture;
     retainedIdentity = { dev: info.dev, ino: info.ino, birth: info.birth };
     assert.equal(run.status, 1, `nested junction must fail an otherwise green run: status=${run.status} stderr=${run.stderr}`);
     assert.match(run.stderr, /\[fixtures\] removed=0 retained=1/, `nested retention reported: ${run.stderr}`);
@@ -148,12 +146,11 @@ try {
     assert.ok(sameIdentity(statNow, retainedIdentity), "nested-link retained fixture keeps its recorded identity");
     assert.ok(fs.lstatSync(path.join(info.fixture, "project", "nested", "escape")).isSymbolicLink(), "nested junction retained in place");
     assert.equal(fs.readFileSync(probePath, "utf8"), PROBE, "outside target survived nested-link retention");
-    // The suite releases its own retained scratch afterwards: exact path,
-    // recorded identity, junction unlinked without following.
-    fs.rmSync(info.fixture, { recursive: true, force: true });
-    assert.ok(!fs.existsSync(info.fixture), "retained nested-link fixture released by the suite");
+    // The enclosing fixture owns the child tree. Remove only its intentional
+    // junction via validated link cleanup; ordinary contents stay for exit cleanup.
+    await removeFixtureLink(workspace, path.relative(workspace, path.join(info.fixture, "project", "nested", "escape")).split(path.sep).join("/"), outside);
+    assert.ok(!fs.existsSync(path.join(info.fixture, "project", "nested", "escape")), "intentional nested junction removed");
     assert.equal(fs.readFileSync(probePath, "utf8"), PROBE, "outside target intact after release");
-    retainedFixture = null;
     retainedIdentity = null;
   }
 
@@ -163,7 +160,6 @@ try {
     const manifestPath = path.join(workspace, "manifest-toplevel.json");
     const run = runChild("toplevel-link", manifestPath);
     const info = readManifest(manifestPath);
-    retainedFixture = info.fixture;
     retainedIdentity = { dev: info.dev, ino: info.ino, birth: info.birth };
     assert.equal(run.status, 1, `top-level link must fail an otherwise green run: status=${run.status} stderr=${run.stderr}`);
     assert.match(run.stderr, /\[fixtures\] removed=0 retained=1/, `retention reported: ${run.stderr}`);
@@ -177,10 +173,9 @@ try {
     // recorded identity, links unlinked without following.
     const statBeforeRelease = fs.lstatSync(info.fixture, { bigint: true });
     assert.ok(sameIdentity(statBeforeRelease, retainedIdentity), "identity unchanged before release");
-    fs.rmSync(info.fixture, { recursive: true, force: true });
-    assert.ok(!fs.existsSync(info.fixture), "retained fixture released by the suite");
+    await removeFixtureLink(workspace, path.relative(workspace, path.join(info.fixture, "outside")).split(path.sep).join("/"), outside);
+    assert.ok(!fs.existsSync(path.join(info.fixture, "outside")), "intentional top-level junction removed");
     assert.equal(fs.readFileSync(probePath, "utf8"), PROBE, "outside target intact after release");
-    retainedFixture = null;
     retainedIdentity = null;
   }
 
@@ -204,7 +199,6 @@ try {
     const manifestPath = path.join(workspace, "manifest-cap.json");
     const run = runChild("cap-tree", manifestPath, String(cap));
     const info = readManifest(manifestPath);
-    retainedFixture = info.fixture;
     retainedIdentity = { dev: info.dev, ino: info.ino, birth: info.birth };
     assert.equal(run.status, 1, `over-bound tree must fail an otherwise green run: status=${run.status} stderr=${run.stderr}`);
     assert.match(run.stderr, /\[fixtures\] removed=0 retained=1/, `over-bound retention reported: ${run.stderr}`);
@@ -213,34 +207,46 @@ try {
     assert.ok(sameIdentity(statNow, retainedIdentity), "over-bound retained fixture keeps its recorded identity");
     assert.ok(fs.existsSync(path.join(info.fixture, "many", "file-000.txt")), "over-bound tree retained unremoved");
     assert.equal(fs.readFileSync(probePath, "utf8"), PROBE, "outside target survived over-bound retention");
-    // The suite releases its own retained scratch afterwards: exact path,
-    // recorded identity, plain files only.
-    fs.rmSync(info.fixture, { recursive: true, force: true });
-    assert.ok(!fs.existsSync(info.fixture), "over-bound retained fixture released by the suite");
+    // Plain retained child is still inside the enclosing run-owned fixture.
+    // The parent exit hook validates and removes it after the test.
     assert.equal(fs.readFileSync(probePath, "utf8"), PROBE, "outside target intact after release");
-    retainedFixture = null;
     retainedIdentity = null;
   }
 
-  // (d) the maintenance script removes an exact identity-verified fixture
-  // directory of its own, unlinks a contained link, target intact.
+  // (d) explicit inspection is read-only; even a matching prefix does not
+  // authorize removal. The enclosing fixture owns the witnesses.
   {
     const dir = fs.mkdtempSync(path.join(workspace, "codexpro-maintenance-self-"));
-    fs.writeFileSync(path.join(dir, "payload.txt"), "maintenance payload\n");
+    const payload = path.join(dir, "payload.txt");
+    fs.writeFileSync(payload, "maintenance payload\n", { flag: "wx" });
+    const initial = captureIdentity(payload);
+    const run = runMaintenance("--inspect", dir);
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    const inventory = JSON.parse(run.stdout);
+    assert.equal(inventory.ownership, "unverified");
+    assert.equal(inventory.mutation_authority, false);
+    assert.equal(inventory.native_inventory_complete, false);
+    assert.equal(inventory.entries, 2);
+    assert.equal(inventory.files, 1);
+    const legacy = runMaintenance(dir);
+    assert.notEqual(legacy.status, 0);
+    assert.match(legacy.stderr, /refused=/);
     fs.symlinkSync(outside, path.join(dir, "escape"), linkType);
-    const run = runMaintenance(dir);
-    assert.equal(run.status, 0, `maintenance must remove its own fixture: ${run.stdout} ${run.stderr}`);
-    assert.match(run.stdout, /\[fixture-maintenance\] removed=/, `maintenance reports removal: ${run.stdout}`);
-    assert.match(run.stdout, /done removed=1 refused=0 failed=0/, `maintenance summary is clean: ${run.stdout}`);
-    assert.ok(!fs.existsSync(dir), "maintenance-removed fixture is gone");
-    assert.equal(fs.readFileSync(probePath, "utf8"), PROBE, "outside target intact after maintenance removal");
+    const linked = runMaintenance("--inspect", dir);
+    assert.notEqual(linked.status, 0);
+    assert.match(linked.stderr, /refused=/);
+    assert.ok(fs.lstatSync(path.join(dir, "escape")).isSymbolicLink());
+    assert.ok(sameIdentity(fs.lstatSync(payload, { bigint: true }), initial));
+    assert.equal(fs.readFileSync(payload, "utf8"), "maintenance payload\n");
+    assert.equal(fs.readFileSync(probePath, "utf8"), PROBE);
+    await removeFixtureLink(workspace, path.relative(workspace, path.join(dir, "escape")).split(path.sep).join("/"), outside);
   }
 
   // (c2) the maintenance script refuses a non-temporary path, a symlinked
   // directory and a non-codexpro name, touching nothing.
   {
     const outsideTempPath = path.join(repoRoot, "fixture-cleanup-safety-absent-refusal-target");
-    const run1 = runMaintenance(outsideTempPath);
+    const run1 = runMaintenance("--inspect", outsideTempPath);
     assert.notEqual(run1.status, 0, `non-temp path must be refused: ${run1.stdout} ${run1.stderr}`);
     assert.match(run1.stdout + run1.stderr, /refused=/, `non-temp refusal reported: ${run1.stdout} ${run1.stderr}`);
     assert.ok(!fs.existsSync(outsideTempPath), "refused non-temp path was not created");
@@ -250,16 +256,17 @@ try {
     fs.writeFileSync(path.join(realDir, "payload.txt"), "linked payload\n");
     const linkedDir = path.join(workspace, "codexpro-linked-fixture");
     fs.symlinkSync(realDir, linkedDir, linkType);
-    const run2 = runMaintenance(linkedDir);
+    const run2 = runMaintenance("--inspect", linkedDir);
     assert.notEqual(run2.status, 0, `symlinked dir must be refused: ${run2.stdout} ${run2.stderr}`);
     assert.match(run2.stdout + run2.stderr, /refused=/, `symlink refusal reported: ${run2.stdout} ${run2.stderr}`);
     assert.ok(fs.lstatSync(linkedDir).isSymbolicLink(), "refused link still present");
     assert.equal(fs.readFileSync(path.join(realDir, "payload.txt"), "utf8"), "linked payload\n", "refused link target untouched");
+    await removeFixtureLink(workspace, "codexpro-linked-fixture", realDir);
 
     const plainScratch = path.join(workspace, "plain-scratch-no-prefix");
     fs.mkdirSync(plainScratch);
     fs.writeFileSync(path.join(plainScratch, "payload.txt"), "scratch payload\n");
-    const run3 = runMaintenance(plainScratch);
+    const run3 = runMaintenance("--inspect", plainScratch);
     assert.notEqual(run3.status, 0, `non-codexpro name must be refused: ${run3.stdout} ${run3.stderr}`);
     assert.match(run3.stdout + run3.stderr, /refused=/, `prefix refusal reported: ${run3.stdout} ${run3.stderr}`);
     assert.ok(fs.existsSync(plainScratch), "non-codexpro dir untouched");
@@ -267,48 +274,9 @@ try {
 
   succeeded = true;
 } finally {
-  if (retainedFixture) {
-    try {
-      if (fs.existsSync(retainedFixture)) {
-        const statNow = fs.lstatSync(retainedFixture, { bigint: true });
-        if (retainedIdentity && sameIdentity(statNow, retainedIdentity)) {
-          fs.rmSync(retainedFixture, { recursive: true, force: true });
-        } else {
-          cleanupFailures.push(`retained fixture identity changed: ${retainedFixture}`);
-        }
-      }
-    } catch (error) {
-      cleanupFailures.push(`retained fixture release failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  if (workspace) {
-    try {
-      if (fs.existsSync(workspace)) {
-        const statNow = fs.lstatSync(workspace, { bigint: true });
-        if (sameIdentity(statNow, workspaceIdentity)) {
-          fs.rmSync(workspace, { recursive: true, force: true });
-          forgetFixture(workspace);
-        } else {
-          cleanupFailures.push(`suite workspace identity changed: ${workspace}`);
-        }
-      } else {
-        forgetFixture(workspace);
-      }
-    } catch (error) {
-      cleanupFailures.push(`suite workspace release failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  if (cleanupFailures.length) {
-    console.error(`[fixture-cleanup-safety-smoke] cleanup failures: ${cleanupFailures.join("; ")}`);
-  }
+  // All child fixtures are contained in the enclosing run-owned fixture.
+  // The helper's bounded exit validation decides cleanup or retention.
+  assert.ok(sameIdentity(fs.lstatSync(workspace, { bigint: true }), workspaceIdentity), "enclosing fixture identity changed");
 }
-
-if (!succeeded) {
-  // Unreachable: a failure above propagates through the finally block. Kept as a
-  // guard so a silent try/finally regression can never print the success line.
-  process.exitCode = 1;
-} else if (cleanupFailures.length === 0) {
-  console.log("fixture-cleanup-safety-smoke: PASS (descendant-safe cleanup evidence complete)");
-} else {
-  process.exitCode = 1;
-}
+if (!succeeded) process.exitCode = 1;
+else console.log("fixture-cleanup-safety-smoke: PASS (descendant-safe cleanup and read-only recovery evidence complete)");

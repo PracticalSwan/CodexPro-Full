@@ -165,6 +165,32 @@ if (process.platform !== 'win32') {
   if (mode !== 0o600) throw new Error(`openai-key file mode must be 0600, got ${mode.toString(8)}`);
 }
 
+// Exercise the real save operation using only a synthetic, owned key file.
+{
+  const { saveOpenAiRuntimeKey, openAiRuntimeKeyFile } = await import('./openai-key-store.mjs');
+  const { default: fsSync } = await import('node:fs');
+  const { default: assert } = await import('node:assert/strict');
+  const rotationHome = await createFixtureDir('codexpro-key-rotation-');
+  const rotationFile = openAiRuntimeKeyFile(rotationHome);
+  saveOpenAiRuntimeKey(rotationHome, 'fixture-old-value');
+  const originalRename = fsSync.renameSync;
+  try {
+    fsSync.renameSync = (source, target) => {
+      if (path.resolve(target) === path.resolve(rotationFile)) {
+        throw Object.assign(new Error('fixture rename refused'), { code: 'EACCES' });
+      }
+      return originalRename(source, target);
+    };
+    assert.throws(() => saveOpenAiRuntimeKey(rotationHome, 'fixture-new-value'), { code: 'EACCES' });
+  } finally {
+    fsSync.renameSync = originalRename;
+  }
+  assert.equal((await fs.readFile(rotationFile, 'utf8')).trim(), 'fixture-old-value');
+  saveOpenAiRuntimeKey(rotationHome, 'fixture-new-value');
+  assert.equal((await fs.readFile(rotationFile, 'utf8')).trim(), 'fixture-new-value');
+  console.log('key rotation preserves previous value on refused rename and replaces on success');
+}
+
 const tunnelId = 'tunnel_0123456789abcdef0123456789abcdef';
 const fallbackHost = 'codexpro-fallback.ngrok-free.app';
 const token = 'codexpro-openai-local-token-0123456789abcdef';
@@ -189,11 +215,14 @@ const fakeTunnelClient = await writeNodeExecutable(path.join(fixtureDir, 'fake-t
   "const launchCountFile = process.env.CODEXPRO_FAKE_TUNNEL_LAUNCH_COUNT || '';",
   "let launchCount = 1;",
   "if (launchCountFile) { try { launchCount = Number(fs.readFileSync(launchCountFile, 'utf8')) + 1 || 1; } catch {} fs.writeFileSync(launchCountFile, String(launchCount)); }",
+  "let logProbe = process.env.CODEXPRO_FAKE_LOG_PROBE === '1';",
+  "if (logProbe) process.stdout.write('split-probe eyJmaXh0dXJl.aW5lcnRvbmx5.');",
   "const healthIndex = args.indexOf('--health.url-file');",
   "if (healthIndex < 0 || !args[healthIndex + 1]) process.exit(3);",
   "const healthUrlFile = args[healthIndex + 1];",
   "if (process.env.CODEXPRO_FAKE_TUNNEL_PID_FILE) fs.writeFileSync(process.env.CODEXPRO_FAKE_TUNNEL_PID_FILE, String(process.pid));",
   "const server = http.createServer((req, res) => {",
+  "  if (logProbe && req.url === '/readyz') { logProbe = false; console.log('synthetic-split-signature'); console.error('log-probe-complete'); }",
   "  const unhealthy = launchCount === 1 && process.env.CODEXPRO_FAKE_TUNNEL_UNHEALTHY_TRIGGER && fs.existsSync(process.env.CODEXPRO_FAKE_TUNNEL_UNHEALTHY_TRIGGER);",
   "  if (req.url === '/readyz' && unhealthy) { res.writeHead(503, { 'content-type': 'text/plain' }); res.end('not ready'); return; }",
   "  if (req.url === '/metrics') { res.writeHead(200, { 'content-type': 'text/plain' }); res.end(`commands_poll_last_successful_timestamp_seconds ${Date.now() / 1000}\n`); return; }",
@@ -326,6 +355,8 @@ const child = spawn(process.execPath, [
     OPENAI_API_KEY: '',
     CODEXPRO_FAKE_TUNNEL_ARGS: argsFile,
     CODEXPRO_FAKE_TUNNEL_ENV: envFile,
+    CODEXPRO_FAKE_LOG_PROBE: '1',
+    CODEXPRO_LOG_REQUESTS: '1',
     CODEXPRO_FAKE_TUNNEL_LAUNCH_COUNT: launchCountFile,
     CODEXPRO_FAKE_TUNNEL_UNHEALTHY_TRIGGER: unhealthyTriggerFile,
     CODEXPRO_OPENAI_TUNNEL_HEARTBEAT_MS: '100',
@@ -397,28 +428,53 @@ try {
   if (recoveredRuntime.runtimePid !== originalRuntimePid) throw new Error('OpenAI tunnel recovery restarted the local MCP server instead of only the tunnel child');
   if (recoveredRuntime.runtimeGenerationId !== runtime.runtimeGenerationId) throw new Error('OpenAI tunnel recovery changed the CodexPro runtime generation');
   const duplicatePort = await getFreePort();
+  // Earlier startup probes share the general duplicate witness files. Use
+  // fresh names for this specific rejected launch to avoid stale evidence.
+  const rejectedArgsFile = path.join(fixtureDir, 'rejected-duplicate-client-args.json');
+  const rejectedEnvFile = path.join(fixtureDir, 'rejected-duplicate-client-env.json');
   const duplicate = spawn(process.execPath, [
     'scripts/codexpro.mjs', 'start', '--root', duplicateRoot, '--no-profile', '--headless',
     '--tunnel', 'openai', '--openai-tunnel-id', tunnelId, '--tunnel-client', fakeTunnelClient,
     '--port', String(duplicatePort), '--token', token, '--no-copy-url'
   ], {
     cwd: path.resolve('.'),
-    env: { ...env, CODEXPRO_FAKE_TUNNEL_ARGS: duplicateArgsFile, CODEXPRO_FAKE_TUNNEL_ENV: duplicateEnvFile, NO_COLOR: '1' },
+    env: { ...env, CODEXPRO_FAKE_TUNNEL_ARGS: rejectedArgsFile, CODEXPRO_FAKE_TUNNEL_ENV: rejectedEnvFile, NO_COLOR: '1' },
     stdio: ['pipe', 'pipe', 'pipe']
   });
   let duplicateOutput = '';
   duplicate.stdout.on('data', (chunk) => { duplicateOutput += chunk; });
   duplicate.stderr.on('data', (chunk) => { duplicateOutput += chunk; });
-  const duplicateExit = await Promise.race([
-    new Promise((resolve) => duplicate.once('close', (code, signal) => resolve({ code, signal }))),
-    new Promise((resolve) => setTimeout(() => resolve(null), 2500))
-  ]);
-  if (!duplicateExit) {
-    await settleFixtureLauncher(duplicate);
-    throw new Error('second runtime with the same OpenAI tunnel ID was allowed to remain active');
+  // Windows performs multiple bounded process-start identity probes before
+  // refusing a duplicate lease. A 2.5 s observation window is not evidence
+  // that a duplicate actually started. Keep the wait bounded and check the
+  // persistent fake-client launch witness and the original lease as well.
+  let duplicateTimer;
+  let duplicateExit;
+  try {
+    duplicateExit = await Promise.race([
+      new Promise((resolve) => duplicate.once('close', (code, signal) => resolve({ code, signal }))),
+      new Promise((resolve) => { duplicateTimer = setTimeout(() => resolve(null), 15000); })
+    ]);
+  } finally {
+    clearTimeout(duplicateTimer);
+    if (duplicate.exitCode === null && duplicate.signalCode === null) await settleFixtureLauncher(duplicate);
   }
+  if (!duplicateExit) throw new Error('duplicate OpenAI tunnel refusal did not finish within the bounded observation window');
   if (duplicateExit.code === 0 || !/tunnel.*already active|already.*tunnel|tunnel.*in use/i.test(duplicateOutput)) {
     throw new Error(`duplicate OpenAI tunnel launch did not fail clearly: ${duplicateOutput}`);
+  }
+  for (const witness of [rejectedArgsFile, rejectedEnvFile]) {
+    try {
+      await fs.access(witness);
+      throw new Error('duplicate OpenAI tunnel client actually started');
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+  const leaseAfterDuplicate = JSON.parse(await fs.readFile(leasePath, 'utf8'));
+  if (leaseAfterDuplicate.leaseId !== liveLease.leaseId || leaseAfterDuplicate.pid !== child.pid ||
+      leaseAfterDuplicate.pidStartKey !== liveLease.pidStartKey || leaseAfterDuplicate.runtimeGenerationId !== runtime.runtimeGenerationId) {
+    throw new Error('duplicate launch changed the original tunnel lease ownership');
   }
   if (child.exitCode !== null) throw new Error('duplicate tunnel attempt disrupted the original runtime');
 
@@ -437,6 +493,10 @@ try {
     if (!output.toLowerCase().includes(expected.toLowerCase())) {
       throw new Error(`OpenAI ready output missing ${expected}\n${output}`);
     }
+  }
+  if (!output.includes('log-probe-complete') || !output.includes('split-probe [REDACTED_SECRET]') ||
+      output.includes('synthetic-split-signature') || output.includes('eyJmaXh0dXJl')) {
+    throw new Error('split synthetic credential was not safely redacted in launcher output');
   }
   if (output.includes(storedRuntimeKey) || output.includes(token)) {
     throw new Error(`launcher output leaked a secret\n${output}`);

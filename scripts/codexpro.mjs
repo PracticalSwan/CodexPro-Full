@@ -17,6 +17,7 @@ import {
   verifyCloudflaredAsset
 } from './cloudflared-release.mjs';
 import { resolveOpenAiRuntimeKey, runOpenAiKeyCommand } from './openai-key-store.mjs';
+import { createLineBufferedRedactor, redactForLog } from './launcher-redact.mjs';
 import { autoUpdateEnabled, runAutoUpdate } from './auto-update.mjs';
 import { readSettingsJson, updateSettingsJson, SettingsConflictError } from './settings-storage.mjs';
 
@@ -77,6 +78,7 @@ Usage:
   codexpro settings user-default --auto-update on|off
   codexpro profiles list|show
   codexpro status [--root /path/to/repo] [--json]
+  codexpro approvals [--root /path/to/repo]    Open local Pending approvals (including headless launches)
   codexpro stop [--root /path/to/repo] [--json]
   codexpro doctor
   codexpro connection-test --root /path/to/repo
@@ -935,6 +937,33 @@ function runtimeStatusPathForRoot(root) {
   return path.join(runtimeDir(), `${profileIdForRoot(root)}.json`);
 }
 
+// This protected, generation-bound record contains only the local opener
+// credential, not approval URLs or the short-lived editor credential. It is
+// never included in runtime status, diagnostics, or connector output.
+function approvalOpenerPathForRoot(root) {
+  return path.join(runtimeDir(), 'approval-openers', profileIdForRoot(root)+'.json');
+}
+
+async function runApprovals(argv) {
+  const args=parseArgs(argv);
+  if(args.help){console.log('Open Pending approvals from a local terminal: codexpro approvals [--root <launcher workspace>]');return;}
+  if(!process.stdin.isTTY||!process.stdout.isTTY)
+    throw new Error('Open Pending approvals from an interactive local terminal, not a redirected or remote tool session.');
+  const root=realDir(args.root??process.env.CODEXPRO_ROOT??process.cwd());
+  const runtime=readSettingsJson(runtimeStatusPathForRoot(root));
+  const opener=readSettingsJson(approvalOpenerPathForRoot(root));
+  if(!runtime||!opener||runtime.version!==1||opener.version!==1||runtime.root!==root||opener.root!==root||
+     runtime.phase!=='ready'||opener.pid!==runtime.pid||opener.pidStartKey!==runtime.pidStartKey||
+     opener.generation!==runtime.runtimeGenerationId||
+     recordedProcessState(runtime.pid,runtime.pidStartKey)!=='live'||
+     recordedProcessState(runtime.runtimePid,runtime.runtimePidStartKey)!=='live')
+    throw new Error('No verified local approval opener for this launcher. Check the workspace and running version.');
+  const {requestLocalApprovalEditor}=await import('./local-project-settings.mjs');
+  const invitation=await requestLocalApprovalEditor(opener.port,opener.key);
+  if(!openUrl(invitation))throw new Error('Browser launch failed. Re-run the local approvals command on a desktop session.');
+  console.log('Requested local Pending approvals browser launch. Review and decide each request independently.');
+}
+
 function readJsonFile(filePath) {
   try {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -1377,6 +1406,14 @@ async function runStop(argv) {
   const scratchRetained = runtime.tunnel === 'openai' && Boolean(runtime.openAiHealthRoot &&
     (!isFullyQualifiedNativePath(runtime.openAiHealthRoot) || fs.existsSync(runtime.openAiHealthRoot)));
   const portRelease = await waitForRuntimePortRelease(runtime.localBase);
+  // The launcher is proven gone; retire only its matching private opener
+  // record. A different generation is never removed by this stop.
+  try {
+    const openerFile=approvalOpenerPathForRoot(root);
+    if(readSettingsJson(openerFile))updateSettingsJson(openerFile,current=>
+      current?.version===1&&current.root===root&&current.generation===runtime.runtimeGenerationId&&
+      current.pid===launcherPid&&current.pidStartKey===runtime.pidStartKey?null:undefined);
+  } catch { statusLine('warn','Local approval opener record cleanup unverified; retained for reconciliation.'); }
   updateSettingsJson(filePath, current => current?.pid === launcherPid && current?.pidStartKey === runtime.pidStartKey &&
     current?.runtimeGenerationId === runtime.runtimeGenerationId && current?.root === runtime.root ? null : undefined);
   if (runtime.tunnel === 'openai' && typeof runtime.endpoint === 'string') {
@@ -1884,11 +1921,28 @@ function spawnLogged(name, command, args, options = {}) {
   });
   child.codexproKillTree = Boolean(invocation.killTree);
   const logLines = [];
-  const record = (stream, chunk) => {
-    const text = redactForLog(String(chunk));
-    logLines.push(...text.split(/\r?\n/).filter(Boolean).map((line) => `[${name}] ${line}`));
+  // Redaction must see whole logical lines: a credential whose bytes straddle
+  // a stream-chunk boundary would otherwise escape every pattern, so each
+  // stream buffers its trailing partial line and the child's exit flushes it.
+  const outputRedactors = new Map();
+  const emitLines = (stream, lines) => {
+    for (const line of lines) {
+      logLines.push(`[${name}] ${line}`);
+      if (verbose) stream.write(`[${name}] ${line}\n`);
+    }
     while (logLines.length > 120) logLines.shift();
-    if (verbose) stream.write(`[${name}] ${text}`);
+  };
+  const record = (stream, chunk) => {
+    let redactor = outputRedactors.get(stream);
+    if (!redactor) {
+      redactor = createLineBufferedRedactor();
+      outputRedactors.set(stream, redactor);
+    }
+    emitLines(stream, redactor.write(chunk));
+  };
+  const flushChildOutput = () => {
+    for (const [stream, redactor] of outputRedactors) emitLines(stream, redactor.flush());
+    outputRedactors.clear();
   };
   child.codexproLogTail = () => logLines.join('\n');
   spawnedChildren.add(child);
@@ -1898,9 +1952,11 @@ function spawnLogged(name, command, args, options = {}) {
     child.codexproSpawnError = error;
     spawnedChildren.delete(child);
     record(process.stderr, error.message);
+    flushChildOutput();
   });
   child.on('exit', (code, signal) => {
     spawnedChildren.delete(child);
+    flushChildOutput();
     if (verbose) console.error(`[${name}] exited code=${code} signal=${signal}`);
   });
   return child;
@@ -2329,18 +2385,8 @@ function shellCommandPreview(parts) {
   }).join(' ');
 }
 
-function redactForLog(value) {
-  return String(value)
-    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_SECRET]')
-    .replace(/\b(?:sk-ant-[A-Za-z0-9_-]{10,}|gh[opsru]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9_-]{20,})\b/g, '[REDACTED_SECRET]')
-    .replace(/\b(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED_SECRET]')
-    .replace(/([?&](?:codexpro_token|token|access_token|auth_token|api[_-]?key)=)[^&\s"'`<>]{8,}/gi, '$1[REDACTED_SECRET]')
-    .replace(/(["']?[A-Za-z0-9_]{0,64}(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY)[A-Za-z0-9_]{0,64}["']?\s*:\s*)(?:"[^"\r\n]{12,512}"|'[^'\r\n]{12,512}'|`[^`\r\n]{12,512}`|[A-Za-z0-9_./+=-]{20,512})/gi, '$1[REDACTED_SECRET]')
-    .replace(/\b[A-Za-z0-9_]{0,64}(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY)[A-Za-z0-9_]{0,64}\s*=\s*(?:"[^"\r\n]{12,512}"|'[^'\r\n]{12,512}'|`[^`\r\n]{12,512}`|[A-Za-z0-9_./+=-]{20,512})/gi, (match) => {
-      const index = match.indexOf('=');
-      return index < 0 ? '[REDACTED_SECRET]' : `${match.slice(0, index).trimEnd()}= [REDACTED_SECRET]`;
-    });
-}
+// redactForLog now lives in ./launcher-redact.mjs so the chunk-boundary
+// behavior can be regression-tested directly; the launcher reuses it unchanged.
 
 function redactEnvObject(env) {
   const out = {};
@@ -3840,7 +3886,7 @@ function printOpenAiTunnelBlock(tunnelId, token, options = {}) {
     console.log(`CODEXPRO_READY_TUNNEL ${tunnelId}`);
   } else {
     console.log('Next: open ChatGPT Settings -> Connectors, choose Connection: Tunnel, then select or paste the Tunnel ID above.');
-    console.log('Keys: Enter open | c copy tunnel ID | o status | p fields | h help | q quit');
+    console.log('Keys: Enter open | c copy tunnel ID | o status | a approvals | p fields | h help | q quit');
   }
   return { ...details, copied: { ok: false, command: '' }, opened, mode, toolMode: options.toolMode ?? 'standard' };
 }
@@ -3896,10 +3942,10 @@ function printConnectorBlock(endpoint, token, options = {}) {
     console.log(`CODEXPRO_READY ${serverUrl}`);
   } else if (publicHttps) {
     console.log('Next: press Enter to open ChatGPT, paste the Server URL, choose Authentication: None.');
-    console.log('Keys: Enter open | c copy | o status | h help | q quit');
+    console.log('Keys: Enter open | c copy | o status | a approvals | h help | q quit');
   } else {
     console.log('Next: use a local MCP client, or configure a tunnel for ChatGPT access.');
-    console.log('Keys: Enter/o status | c copy local URL | p local fields | h help | q quit');
+    console.log('Keys: Enter/o status | a approvals | c copy local URL | p local fields | h help | q quit');
   }
   return { ...details, copied, opened, mode, toolMode: options.toolMode ?? 'standard' };
 }
@@ -3912,6 +3958,7 @@ function printControlHelp(details) {
   console.log(localOnly ? '  c      copy local MCP URL' : '  c      copy connector value (Tunnel ID or Server URL)');
   console.log('  u      print connector value only');
   console.log('  o      open local setup/status page');
+  console.log('  a      open Pending approvals in the local operator editor');
   console.log(localOnly ? '  p      print local MCP client settings' : '  p      print Create App fields');
   console.log('  m      print mode help');
   console.log('  h      show controls');
@@ -5223,7 +5270,7 @@ function writeControlPrompt() {
   process.stdout.write('codexpro> ');
 }
 
-function runControlPanel(details, cleanup = cleanupChildren, root) {
+function runControlPanel(details, cleanup = cleanupChildren, root, approvalInbox) {
   let localSettings;
   let openingSettings = false;
   process.once('exit', () => localSettings?.close());
@@ -5271,8 +5318,8 @@ function runControlPanel(details, cleanup = cleanupChildren, root) {
       } else if (normalized === 'u') {
         console.log(`\n${details.connectionType === 'tunnel' ? details.tunnelId : details.serverUrl}`);
         writeControlPrompt();
-      } else if (normalized === 'o' || (details.connectionType === 'local' && (key === '\r' || key === '\n'))) {
-        if (!details.localStatusUrl) {
+      } else if (normalized === 'a' || normalized === 'o' || (details.connectionType === 'local' && (key === '\r' || key === '\n'))) {
+        if (normalized !== 'a' && !details.localStatusUrl) {
           console.log('\nNo local status page URL is available for this run.');
         } else {
           if (openingSettings) return;
@@ -5282,15 +5329,20 @@ function runControlPanel(details, cleanup = cleanupChildren, root) {
               localSettings?.close();
               localSettings = undefined;
               const { startLocalProjectSettings } = await import('./local-project-settings.mjs');
-              localSettings = await startLocalProjectSettings(root, details.runningAccess);
-              const localUrl = new URL(localSettings.url);
-              const statusUrl = new URL(details.localStatusUrl);
-              statusUrl.hash = 'local-settings=' + localUrl.port + '.' + localUrl.hash.slice(1);
-              const opened = openUrl(statusUrl.href);
-              console.log(opened ? '\nOpened local CodexPro Full setup/status page. Manage projects in Settings.' : '\nCould not open the browser. Press o to try again.');
+              localSettings = await startLocalProjectSettings(root, details.runningAccess, approvalInbox?.list, {approvalOnly:normalized==='a'});
+              if (normalized === 'a') {
+                const opened = openUrl(localSettings.url);
+                console.log(opened ? '\nOpened local Pending approvals. Select a request and review its exact effects.' : '\nCould not open the browser. Press a to try again.');
+              } else {
+                const localUrl = new URL(localSettings.url);
+                const statusUrl = new URL(details.localStatusUrl);
+                statusUrl.hash = 'local-settings=' + localUrl.port + '.' + localUrl.hash.slice(1);
+                const opened = openUrl(statusUrl.href);
+                console.log(opened ? '\nOpened local CodexPro Full setup/status page. Manage projects in Settings.' : '\nCould not open the browser. Press o to try again.');
+              }
             } catch (error) {
               console.log('\nLocal settings unavailable: ' + error.message);
-              openUrl(details.localStatusUrl);
+              if (normalized !== 'a' && details.localStatusUrl) openUrl(details.localStatusUrl);
             } finally { openingSettings = false; writeControlPrompt(); }
           })();
           return;
@@ -5336,7 +5388,7 @@ function waitForUnexpectedRuntimeExit(server, cleanup = cleanupChildren, label =
 }
 
 function holdRuntime(server, details, cleanup, headless, root, runningAccess) {
-  return headless ? waitForUnexpectedRuntimeExit(server, cleanup) : runControlPanel({...details, runningAccess}, cleanup, root);
+  return headless ? waitForUnexpectedRuntimeExit(server, cleanup) : runControlPanel({...details, runningAccess}, cleanup, root, server.codexproApprovalInbox);
 }
 
 async function main() {
@@ -5353,6 +5405,10 @@ async function main() {
     return;
   }
   let subcommand = argv[0];
+  if (subcommand === 'approvals') {
+    await runApprovals(argv.slice(1));
+    return;
+  }
   if (subcommand === 'status') {
     await runStatus(argv.slice(1));
     return;
@@ -5634,6 +5690,7 @@ async function main() {
       : optionValue(args, profile, 'token', ['CODEXPRO_HTTP_TOKEN', 'CODEBASE_BRIDGE_HTTP_TOKEN'], '');
   if (!token && !args.noAuth) token = stableToken();
 
+  const localApprovalEnabled = ['full','unrestricted'].includes(accessProfile) && bash === 'full';
   const serverEnv = {
     ...process.env,
     CODEXPRO_ROOT: root,
@@ -5667,6 +5724,7 @@ async function main() {
     CODEXPRO_ALLOW_GIT_PUSH: allowGitPush ? '1' : '0',
     CODEXPRO_INHERIT_ENV: inheritEnv ? '1' : '0',
     CODEXPRO_MODE: mode,
+    CODEXPRO_LOCAL_APPROVAL_EDITOR: localApprovalEnabled ? 'available' : 'unavailable',
     CODEXPRO_TUNNEL: tunnel,
     CODEXPRO_TUNNEL_MODE: tunnel === 'none' ? '0' : '1',
     CODEXPRO_ALLOW_NO_HTTP_TOKEN: args.noAuth ? '1' : '0'
@@ -5694,11 +5752,13 @@ async function main() {
   const runtimeGenerationId = reserveRuntimeConnection(root, localBase, tunnel);
   serverEnv.CODEXPRO_RUNTIME_GENERATION_ID = runtimeGenerationId;
   let cleanupTunnelCredentials = () => {};
+  let closeLocalApprovalOpener = () => {};
   let cleanupAfterChildren = async () => true;
   let cleaning;
   let runtimeStopping = false;
   const cleanup = () => cleaning ??= (async () => {
     runtimeStopping = true;
+    closeLocalApprovalOpener();
     cleanupTunnelCredentials();
     const stopped = await cleanupChildren();
     if (!stopped) {
@@ -5746,7 +5806,21 @@ async function main() {
 
   const verboseLogs = Boolean(args.logRequests || process.env.CODEXPRO_LOG_REQUESTS === '1');
   statusLine('wait', 'Starting local MCP server');
+  const { createLocalApprovalInbox } = await import('./local-project-settings.mjs');
+  const approvalInbox = createLocalApprovalInbox();
   const server = spawnLogged('codexpro', process.execPath, [httpPath, ...(accessProfile ? ['--access-profile', accessProfile] : []), ...(accessProfile === 'unrestricted' ? ['--root',root,...allowRoots.flatMap(dir=>['--allow-root',dir])] : [])], { cwd: projectRoot, env: serverEnv, verbose: verboseLogs, ipc: true });
+  server.codexproApprovalInbox = approvalInbox;
+  server.on('message', message => {
+    if (message?.type !== 'codexpro:approval:pending' && message?.type !== 'codexpro:approval:closed') return;
+    const accepted = approvalInbox.accept(message);
+    if (message.type === 'codexpro:approval:pending') {
+      if (!accepted) console.error('\nLocal approval notice rejected. Review the request status before retrying.');
+      else console.log(headless || !process.stdin.isTTY
+        ? '\nLocal approval pending. In a separate local terminal run codexpro approvals for the launcher workspace.'
+        : '\nLocal approval pending. Press a to open Pending approvals.');
+    }
+  });
+  server.once('exit', () => approvalInbox.clear());
   let cloudflared;
   const serverStartKey = server.pid ? processStartIdentity(server.pid) : null;
   if (!server.pid || !serverStartKey) throw new Error('Cannot establish MCP server process identity.');
@@ -5755,6 +5829,35 @@ async function main() {
   }))) throw new Error('Runtime ownership changed during server startup.');
   const expectedHealth = {generation:runtimeGenerationId,pid:server.pid,root,build:buildIdentity()};
   const runningAccess = await waitForHealth(`${localBase}/healthz`, token, 15000, expectedHealth, server);
+  if (localApprovalEnabled) {
+    const {startLocalApprovalOpener}=await import('./local-project-settings.mjs');
+    const opener=await startLocalApprovalOpener(root,runningAccess,approvalInbox.list);
+    const openerFile=approvalOpenerPathForRoot(root);
+    const runtime=readSettingsJson(runtimeStatusPathForRoot(root));
+    const record={version:1,root,generation:runtimeGenerationId,pid:process.pid,pidStartKey:runtime?.pidStartKey,port:opener.port,key:opener.key};
+    let published=false;
+    closeLocalApprovalOpener=()=>{
+      opener.close();
+      if(!published)return;
+      try{
+        updateSettingsJson(openerFile,current=>current?.root===record.root&&current.generation===record.generation&&current.pid===record.pid&&current.key===record.key?null:undefined);
+        published=false;
+      }catch{console.error('Local approval opener record cleanup unverified; retained for reconciliation.');}
+    };
+    server.once('exit',closeLocalApprovalOpener);
+    try{
+      if(!runtime||runtime.pid!==process.pid||runtime.runtimeGenerationId!==runtimeGenerationId||!runtime.pidStartKey)
+        throw new Error('Runtime ownership unavailable.');
+      // A previously reserved generation has already excluded an active
+      // predecessor. A stale opener record never grants approval authority.
+      updateSettingsJson(openerFile,()=>record);
+      published=true;
+    }catch{
+      closeLocalApprovalOpener();
+      throw new Error('Cannot establish the private local approval opener; launch refused.');
+    }
+    statusLine('ok','Pending approvals: run codexpro approvals in a local terminal for this launcher workspace (or press a in the interactive launcher).');
+  }
   statusLine('ok', `Local MCP ready at ${localBase}/mcp`);
   const runtimeOptions = {
     localBase,

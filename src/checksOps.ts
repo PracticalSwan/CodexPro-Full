@@ -26,6 +26,9 @@ export interface CheckExecutionResult {
   signal: NodeJS.Signals | null;
   durationMs: number;
   terminationReason: string;
+  /** Optional for historical evidence; new results explicitly record exit observation. */
+  exitObserved?: boolean;
+  cleanupUnverified?: boolean;
   ok: boolean;
   structured: StructuredTestResult;
   safetyAdvisories?: SafetyAdvisory[];
@@ -141,13 +144,19 @@ export async function runChecks(request: {
     const result = await runBash(request.config, request.guard, request.workspace, check.command, { timeoutMs: requestedTimeoutMs, sessionId: request.sessionId });
     results.push({
       check, exitCode: result.exitCode, signal: result.signal, durationMs: result.durationMs, terminationReason: result.terminationReason,
-      ok: result.exitCode === 0 && result.terminationReason === "normal",
+      exitObserved: result.exitObserved, cleanupUnverified: result.cleanupUnverified,
+      ok: result.exitObserved && !result.cleanupUnverified && result.exitCode === 0 && result.terminationReason === "normal",
       ...(result.safetyAdvisories ? { safetyAdvisories: result.safetyAdvisories } : {}),
       structured: normalizeStructuredFailurePaths(parseTestOutput(check.framework, result.stdout, result.stderr, request.config.maxCheckOutputBytes), request.workspace.root)
     });
+    // No later check may run while the preceding native execution might
+    // still be active or its cleanup is uncertain.
+    if (!result.exitObserved || result.cleanupUnverified) break;
   }
+  const complete = results.length === selectedChecks.length &&
+    results.every(result => result.exitObserved === true && result.cleanupUnverified === false);
   const routing = verificationRoutingHint(request.config, selectedChecks, request.timeoutMs, "start_checks");
-  return { ok: results.every((result) => result.ok), complete: true, remainingCheckIds: [], selectedChecks, results, routing, execution_hint: routing.executionHint, source_evidence: compareSourceIdentity(sourceBefore, captureSourceIdentity(request.workspace.root, request.config.gitExecutable)) };
+  return { ok: complete && results.every((result) => result.ok), complete, remainingCheckIds: selectedChecks.filter(check => !results.some(result => result.check.id === check.id && result.exitObserved === true && result.cleanupUnverified === false)).map(check => check.id), selectedChecks, results, routing, execution_hint: routing.executionHint, source_evidence: compareSourceIdentity(sourceBefore, captureSourceIdentity(request.workspace.root, request.config.gitExecutable)) };
 }
 export function selectVerificationChecks(analysis: ChangeAnalysis, discovered: TrustedCheck[]): TrustedCheck[] {
   const byCommand = new Map(discovered.map((check) => [check.command, check]));

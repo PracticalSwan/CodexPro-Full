@@ -70,6 +70,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -139,7 +140,7 @@ const ephemeralPort = () => new Promise((resolve, reject) => {
 
 const servers = [];
 const clients = [];
-const spawnFixtureServer = async ({ home, workspace, profile, bash, toolMode }) => {
+const spawnFixtureServer = async ({ home, workspace, profile, bash, toolMode, runtime, fixtureName = profile, ipc = false, onMessage, localEditor, bashSession }) => {
   const port = await ephemeralPort();
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CODEXPRO_|^CODEBASE_BRIDGE_|^CODEX_HOME$/i.test(k)));
   Object.assign(env, {
@@ -149,12 +150,15 @@ const spawnFixtureServer = async ({ home, workspace, profile, bash, toolMode }) 
     CODEXPRO_PORT: String(port),
     CODEXPRO_ALLOW_NO_HTTP_TOKEN: "1",
     CODEXPRO_CODEX_SESSIONS: "off",
-    CODEX_HOME: `${root}/codex-${profile}`,
-    CODEXPRO_CODEX_DIR: `${root}/codex-${profile}`
+    CODEX_HOME: `${root}/codex-${fixtureName}`,
+    CODEXPRO_CODEX_DIR: `${root}/codex-${fixtureName}`
   });
   for (const dir of ["OPERATION", "CHECKPOINT", "ACTIVITY", "TRUST", "JOB", "GOAL", "BATCH"]) {
-    env[`CODEXPRO_${dir}_DIR`] = `${root}/${profile}-${dir.toLowerCase()}`;
+    env[`CODEXPRO_${dir}_DIR`] = `${root}/${fixtureName}-${dir.toLowerCase()}`;
   }
+  if (runtime) env.CODEXPRO_BASH_RUNTIME = runtime;
+  if (localEditor) env.CODEXPRO_LOCAL_APPROVAL_EDITOR = localEditor;
+  if (bashSession) { env.CODEXPRO_BASH_SESSION_ID=bashSession; env.CODEXPRO_REQUIRE_BASH_SESSION='1'; }
   const child = spawn(process.execPath, [
     "dist/http.js",
     "--root", workspace,
@@ -162,7 +166,8 @@ const spawnFixtureServer = async ({ home, workspace, profile, bash, toolMode }) 
     "--bash", bash,
     "--tool-mode", toolMode,
     "--write", "workspace"
-  ], { cwd: process.cwd(), env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  ], { cwd: process.cwd(), env, stdio: ipc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"], windowsHide: true });
+  if (ipc && onMessage) child.on("message", onMessage);
   let stderr = "";
   child.stderr.on("data", (c) => { stderr = (stderr + String(c)).slice(-12000); });
   child.stdout.resume();
@@ -176,8 +181,8 @@ const spawnFixtureServer = async ({ home, workspace, profile, bash, toolMode }) 
   return { port, base: `http://127.0.0.1:${port}` };
 };
 
-const connectClient = async (base, label) => {
-  const transport = new StreamableHTTPClientTransport(new URL(`${base}/mcp`));
+const connectClient = async (base, label, token) => {
+  const transport = new StreamableHTTPClientTransport(new URL(`${base}/mcp`), token ? {requestInit:{headers:{Authorization:"Bearer "+token}}} : {});
   const client = new Client({ name: label, version: "1.0" });
   await client.connect(transport);
   assert.ok(transport.sessionId, `${label}: initialize handshake must hold a session`);
@@ -335,6 +340,9 @@ await runCase("pending result is self-describing for plain-text clients (case 10
   for (const field of ["approval_required", "approval_id", "expires_at", "category", "reason", "command"]) {
     assert.ok(field in call.structured, `pending structured result must expose plain ${field} for non-flow clients`);
   }
+  assert.equal(call.structured.restriction_origin,"authorization_required");
+  assert.equal(call.structured.execution_started,false);
+  assert.match(call.text,/continue independent/i);
   // P1-2: the confirm URL and its token live only on the server stderr, never
   // in the model-visible fields above; the operator flow fetches the page from
   // the stderr-handed URL.
@@ -766,6 +774,42 @@ await runCase("compound approval command binds every affected target (case E)", 
   notes.push(`compound approval bound both caseE-a.txt and caseE-b.txt with content hashes; modifying the second after the page decision voided the record (voidReason "target modified since approval") and the retry failed closed naming the target`);
 });
 
+// SAF-06: a filename's case cannot determine native object identity. Use
+// exclusive creation to observe the actual fixture filesystem semantics.
+await runCase("case-distinct operand spellings survive native approval binding", async notes => {
+  const upper = "IdentityCase.txt", lower = "identitycase.txt";
+  const a = path.join(workspaceA, upper), b = path.join(workspaceA, lower);
+  await fs.writeFile(a, "first witness", { flag: "wx" });
+  let distinct = true;
+  try { await fs.writeFile(b, "second witness", { flag: "wx" }); }
+  catch (error) { if (error.code !== "EEXIST") throw error; distinct = false; }
+  const beforeA = await fs.lstat(a, { bigint: true });
+  const beforeB = await fs.lstat(b, { bigint: true });
+  const sameObject = beforeA.dev === beforeB.dev && beforeA.ino === beforeB.ino && beforeA.birthtimeNs === beforeB.birthtimeNs;
+  assert.equal(sameObject, !distinct, "fixture creation must agree with native identity");
+  const verifyBindings = async (command, names, kind) => {
+    const pending = await expectPending(await callBash(mainClient, command), "case-spelling", { category: "file_removal" });
+    try {
+      const record = await readStateJson(path.join(homeA, "approvals", "pending", pending.id + ".json"), 1_048_576);
+      assert.deepEqual(record.targets.map(target => path.basename(target.path)), names, "SAF-06: all exact normalized spellings must be bound");
+      assert.ok(record.targets.every(target => target.kind === kind));
+      const page = await (await fetch(pending.confirmUrl)).text();
+      const section = page.slice(page.indexOf("<dt>Targets</dt>"), page.indexOf("<dt>", page.indexOf("<dt>Targets</dt>") + 1));
+      for (const name of names) assert.ok(section.includes(name), "confirmation inventory omitted an operand");
+      return record.targets;
+    } finally {
+      assert.equal((await postDecision(pending.confirmUrl, "deny")).status, 200);
+    }
+  };
+  const pins = await verifyBindings("rm IdentityCase.txt && rm identitycase.txt", [upper, lower], "file");
+  assert.equal(pins[0].identity === pins[1].identity, sameObject);
+  await verifyBindings("rm MissingCase.txt && rm ./MissingCase.txt && rm missingcase.txt", ["MissingCase.txt", "missingcase.txt"], "absent");
+  assert.equal(await fs.readFile(a, "utf8"), "first witness");
+  assert.equal(await fs.readFile(b, "utf8"), distinct ? "second witness" : "first witness");
+  notes.push(distinct ? "case-sensitive fixture: two distinct native objects" : "case-insensitive fixture: two spellings alias one native object");
+  notes.push("both existing and absent spellings bound; normalized exact duplicate deduplicated; review denied without executing");
+});
+
 await runCase("git restore binds its actual pathspecs, not the working directory (case F)", async notes => {
   const payloadPath = path.join(workspaceA, "caseF.txt");
   await fs.writeFile(payloadPath, "caseF payload", "utf8");
@@ -881,9 +925,20 @@ await runCase("approval target sets above the bound are rejected, never truncate
   const command = `${parts.join(" && ")} # caseJ over-bound probe`;
   const pendingDirJ = path.join(homeA, "approvals", "pending");
   const countBefore = (await fs.readdir(pendingDirJ)).filter(n => n.endsWith(".json")).length;
+  const operationsDir=path.join(root,"full-operation");
+  const receiptNames=async()=> (await fs.readdir(operationsDir,{recursive:true})).map(String).filter(n=>/(?:^|[\\/])op_[^\\/]+\.json$/.test(n)).sort();
+  const beforeReceipts=await receiptNames();
   const result = await callBash(mainClient, command);
   assert.equal(result.isError, true, `the over-bound command must hard-deny, got: ${show(result.structured)}`);
   assert.ok(/exceeds the 16-target bound/i.test(result.text), `the denial must name the target-set bound, got:\n${result.text}`);
+  assert.equal(result.structured.restriction_origin,"invalid_request","hard-denied unresolved target must identify its origin");
+  assert.match(result.text,/not started/i,"pre-admission denial must identify that no command started");
+  assert.match(result.text,/not approvable/i,"hard denial must distinguish reviewed actions");
+  assert.deepEqual(await receiptNames(),beforeReceipts,"pre-admission denial must not allocate a mutation receipt");
+  const launch=await mainClient.callTool({name:"start_workspace_process",arguments:{command}});
+  assert.equal(launch.isError,true);
+  assert.equal(launch.structuredContent?.restriction_origin,"invalid_request");
+  assert.deepEqual(await receiptNames(),beforeReceipts,"managed pre-admission denial must not allocate a receipt");
   const countAfter = (await fs.readdir(pendingDirJ)).filter(n => n.endsWith(".json")).length;
   assert.equal(countAfter, countBefore, "a hard-denied over-bound command must not create any approval record");
   notes.push(`a 17-target compound removal hard-denied with the bound named and created zero approval records (no silent truncation to an incomplete set)`);
@@ -910,6 +965,343 @@ await runCase("twin approved approvals deduplicate one consumption each (case K)
   notes.push(`two page-approved twins were consumed one-per-retry (pending count 2 -> 1 -> 0) and the third run opened exactly one fresh approval; no double consumption or silent reuse`);
 });
 
+// Native preview qualification uses the same fixture-only approval flow.
+// No live operator record, installed service, or unreviewed execution is used.
+let previewReceipt;
+let previewSnapshot;
+const { createScratch, assertReceipt, previewScratch, removeScratch } = await import("../dist/scratchSafety.js");
+if (process.platform === "win32") {
+  await runCase("reviewed native PowerShell previews preserve exact fixture state", async notes => {
+    previewReceipt = await createScratch();
+    await assertReceipt(previewReceipt);
+    const ws = previewReceipt.root;
+    const home = path.join(root, "home-native-preview");
+    await fs.mkdir(home);
+    await fs.mkdir(path.join(ws, "src"));
+    await fs.mkdir(path.join(ws, "dst"));
+    for (const [name, content] of [["fixture.tmp", "removal witness"], ["src/source.txt", "source witness"], ["dst/extra.txt", "destination witness"]]) {
+      await fs.writeFile(path.join(ws, name), content, { flag: "wx" });
+    }
+    const snapshot = async () => {
+      await assertReceipt(previewReceipt);
+      assert.deepEqual(await previewScratch(previewReceipt), { entries: 6, files: 3 });
+      assert.deepEqual((await fs.readdir(ws)).sort(), ["dst", "fixture.tmp", "src"]);
+      assert.deepEqual(await fs.readdir(path.join(ws, "src")), ["source.txt"]);
+      assert.deepEqual(await fs.readdir(path.join(ws, "dst")), ["extra.txt"]);
+      const items = [];
+      for (const name of ["src", "dst", "fixture.tmp", "src/source.txt", "dst/extra.txt"]) {
+        const target = path.join(ws, name);
+        const info = await fs.lstat(target, { bigint: true });
+        assert.equal(info.isSymbolicLink(), false);
+        items.push([name, info.dev, info.ino, info.birthtimeNs, info.mtimeNs, info.size, info.isFile() ? await fs.readFile(target, "utf8") : null]);
+      }
+      return items;
+    };
+    previewSnapshot = { read: snapshot, before: await snapshot() };
+    const native = await spawnFixtureServer({ home, workspace: ws, profile: "full", bash: "full", toolMode: "full", runtime: "powershell", fixtureName: "native-preview" });
+    const client = await connectClient(native.base, "approval-adversarial-native-preview");
+    const server = servers.at(-1);
+    const version = await callBash(client, "$PSVersionTable.PSVersion.ToString()");
+    assert.equal(version.isError, false);
+    assert.equal(version.structured.exitCode, 0);
+    assert.equal(version.structured.bashRuntime, "powershell");
+    const versionText = String(version.structured.stdout ?? "").trim();
+    assert.match(versionText, /^\d+\.\d+/);
+    for (const [command, category, witness] of [
+      ["Remove-Item -LiteralPath fixture.tmp -WhatIf", "file_removal", /What if:.*fixture\.tmp/i],
+      ["robocopy src dst /MIR /L /XJ /R:0 /W:0", "destructive_synchronization", /extra\.txt/i]
+    ]) {
+      const pending = await expectPending(await callBash(client, command), "native-preview", { fixtureServer: server, category });
+      assert.deepEqual(await snapshot(), previewSnapshot.before);
+      const page = await (await fetch(pending.confirmUrl)).text();
+      assert.ok(pageShowsCommand(page, command));
+      assert.equal((await postDecision(pending.confirmUrl, "approve")).status, 200);
+      const actual = await callBash(client, command);
+      assert.equal(actual.isError, false, "reviewed native preview must reach execution");
+      assert.equal(actual.structured.approval_required, undefined);
+      assert.equal(actual.structured.terminationReason, "normal");
+      assert.equal(actual.structured.bashRuntime, "powershell");
+      assert.match(String(actual.structured.stdout), witness);
+      // Robocopy reports differences with a nonzero informational exit code;
+      // Windows PowerShell may normalize a native nonzero status to 1.
+      assert.ok(Number.isInteger(actual.structured.exitCode) && actual.structured.exitCode >= 0 && actual.structured.exitCode < 8);
+      if (category === "file_removal") assert.equal(actual.structured.exitCode, 0);
+      assert.deepEqual(await snapshot(), previewSnapshot.before);
+      const again = await expectPending(await callBash(client, command), "native-preview-once", { fixtureServer: server, category });
+      assert.notEqual(again.id, pending.id);
+      assert.equal((await postDecision(again.confirmUrl, "deny")).status, 200);
+      assert.deepEqual(await snapshot(), previewSnapshot.before);
+      notes.push(category + ": native preview output, exit " + actual.structured.exitCode + ", preserved tree and one-time approval");
+    }
+    notes.push("PowerShell " + versionText);
+  });
+}
+
+// Launcher-style private IPC delivery must work without verbose logging or
+// exposing the confirmation capability through the MCP result or stderr.
+await runCase("local operator approval delivery for five independent requests", async notes => {
+  const home = path.join(root, "home-inbox");
+  const workspace = path.join(root, "workspace-inbox");
+  await fs.mkdir(home);
+  await fs.mkdir(workspace);
+  const { createLocalApprovalInbox, startLocalProjectSettings } = await import("./local-project-settings.mjs");
+  const inbox = createLocalApprovalInbox();
+  const messages = [];
+  const fixture = await spawnFixtureServer({ home, workspace, profile: "full", bash: "full", toolMode: "full", fixtureName: "inbox", ipc: true, onMessage: message => { messages.push(message); inbox.accept(message); } });
+  const client = await connectClient(fixture.base, "approval-inbox");
+  const ids = [];
+  for (let i = 0; i < 5; i++) {
+    const name = "inbox-" + i + ".txt";
+    await fs.writeFile(path.join(workspace, name), "retained witness", { flag: "wx" });
+    const pending = await callBash(client, "rm " + name);
+    assert.equal(pending.isError, false);
+    assert.equal(pending.structured.approval_required, true);
+    assert.match(pending.structured.approval_id, APPROVAL_ID_PATTERN);
+    assert.equal(pending.structured.confirm_url, undefined);
+    assert.ok(!pending.text.includes("http://") && !pending.text.includes("https://"));
+    ids.push(pending.structured.approval_id);
+  }
+  assert.equal(new Set(ids).size, 5);
+  for (let i = 0; i < 50 && messages.filter(m => m?.type === "codexpro:approval:pending").length < 5; i++) await delay(100);
+  const notices = messages.filter(m => m?.type === "codexpro:approval:pending");
+  assert.equal(notices.length, 5, "all five pending requests must reach the private launcher IPC channel");
+  assert.deepEqual(notices.map(m => m.approvalId).sort(), [...ids].sort());
+  assert.ok(!/\/confirm\/[0-9a-f]{32}/.test(servers.at(-1).stderr()), "launcher mode must not emit confirmation credentials to captured stderr");
+  for (let i = 0; i < 5; i++) assert.equal(await fs.readFile(path.join(workspace, "inbox-" + i + ".txt"), "utf8"), "retained witness");
+  const priorHome = process.env.CODEXPRO_HOME;
+  process.env.CODEXPRO_HOME = home;
+  let editor;
+  try {
+    editor = await startLocalProjectSettings(workspace, undefined, inbox.list);
+    const editorUrl = new URL(editor.url);
+    const endpoint = editorUrl.origin + "/api/approvals";
+    const operatorHeaders = { Authorization: "Bearer " + editorUrl.hash.slice(1) };
+    const getRequests = async () => {
+      const response = await fetch(endpoint, { headers: operatorHeaders });
+      assert.equal(response.status, 200);
+      return (await response.json()).requests;
+    };
+    assert.equal((await fetch(endpoint)).status, 401);
+    assert.equal((await fetch(endpoint, { headers: { ...operatorHeaders, Origin: "https://untrusted.example" } })).status, 403);
+    assert.equal((await fetch(fixture.base + "/api/approvals")).status, 404);
+    const html = await (await fetch(editorUrl.origin)).text();
+    assert.ok(html.includes("Pending approvals") && html.includes("Selecting a request does not approve it"));
+    const requests = await getRequests();
+    assert.deepEqual(requests.map(r => r.approvalId).sort(), [...ids].sort());
+    for (const request of requests) {
+      const page = await fetch(request.url);
+      assert.equal(page.status, 200);
+      assert.ok((await page.text()).includes("Approve once"));
+      const record = await readStateJson(path.join(home, "approvals", "pending", request.approvalId + ".json"), 1_048_576);
+      assert.equal(record.decision, undefined, "opening the request must not authorize it");
+    }
+    assert.equal(inbox.accept({ ...notices[0], url: "https://untrusted.example/" }), false);
+    assert.equal(inbox.accept({ ...notices[0], approvalId: ids[1] }), false);
+    assert.equal(inbox.accept({ ...notices[0], expiresAt: new Date(Date.now() - 1).toISOString() }), false);
+    const approved = requests.find(r => r.approvalId === ids[0]);
+    const denied = requests.find(r => r.approvalId === ids[1]);
+    assert.equal((await postDecision(approved.url, "approve")).status, 200);
+    assert.equal((await postDecision(denied.url, "deny")).status, 200);
+    for (let i = 0; i < 50 && inbox.list().length !== 3; i++) await delay(100);
+    assert.deepEqual((await getRequests()).map(r => r.approvalId).sort(), ids.slice(2).sort());
+    for (let i = 0; i < 5; i++) assert.equal(await fs.readFile(path.join(workspace, "inbox-" + i + ".txt"), "utf8"), "retained witness");
+    const actual = await callBash(client, "rm inbox-0.txt");
+    assert.equal(actual.isError, false);
+    assert.equal(actual.structured.approval_required, undefined);
+    assert.equal(actual.structured.exitCode, 0);
+    assert.equal(await fs.access(path.join(workspace, "inbox-0.txt")).then(() => true, () => false), false);
+    for (let i = 1; i < 5; i++) assert.equal(await fs.readFile(path.join(workspace, "inbox-" + i + ".txt"), "utf8"), "retained witness");
+    notes.push("five private notices, authenticated local list, unauthenticated and cross-origin refusal, view-only selection, synthetic approve/deny, three remaining requests and one exact approved fixture removal verified");
+  } finally {
+    editor?.close();
+    if (priorHome === undefined) delete process.env.CODEXPRO_HOME;
+    else process.env.CODEXPRO_HOME = priorHome;
+  }
+});
+
+await runCase("noninteractive launcher refuses inaccessible new approvals", async notes => {
+  const home = path.join(root, "home-inbox-unavailable");
+  const workspace = path.join(root, "workspace-inbox-unavailable");
+  await fs.mkdir(home);
+  await fs.mkdir(workspace);
+  await fs.writeFile(path.join(workspace, "witness.txt"), "retained witness", { flag: "wx" });
+  const fixture = await spawnFixtureServer({ home, workspace, profile: "full", bash: "full", toolMode: "full", fixtureName: "inbox-unavailable", ipc: true, localEditor: "unavailable" });
+  const client = await connectClient(fixture.base, "approval-inbox-unavailable");
+  const result = await callBash(client, "rm witness.txt");
+  assert.equal(result.isError, true);
+  assert.match(result.text, /no interactive local operator editor/i);
+  assert.equal(result.structured.approval_required, undefined);
+  assert.equal(await fs.readFile(path.join(workspace, "witness.txt"), "utf8"), "retained witness");
+  const pendingFiles = await fs.readdir(path.join(home, "approvals", "pending")).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  assert.equal(pendingFiles.length, 0, "an unavailable operator editor must not accumulate unreachable requests");
+  notes.push("new request refused before creation; exact witness preserved");
+});
+
+// Exercise the real source launcher, not only a server with simulated IPC.
+// The operator HTTP calls below use exclusively fixture-generated credentials;
+// never invoke a genuine review or write those credentials to test output.
+for (const headless of [false,true]) {
+  await runCase('actual '+(headless?'headless':'normal')+' launcher local approval opener', async notes=>{
+    const label=headless?'launcher-headless':'launcher-normal';
+    const home=path.join(root,'home-'+label);
+    const rawWorkspace=path.join(root,'workspace-'+label);
+    await fs.mkdir(home);await fs.mkdir(rawWorkspace);
+    const workspace=await fs.realpath(rawWorkspace);
+    const profileId=createHash('sha256').update(workspace).digest('hex').slice(0,24);
+    const runtimeFile=path.join(home,'runtime',profileId+'.json');
+    const openerFile=path.join(home,'runtime','approval-openers',profileId+'.json');
+    const port=await ephemeralPort(),base='http://127.0.0.1:'+port;
+    const token=randomBytes(32).toString('hex');
+    const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^CODEXPRO_|^CODEBASE_BRIDGE_|^CODEX_HOME$/i.test(k)));
+    Object.assign(env,{CODEXPRO_HOME:home,CODEX_HOME:path.join(root,label+'-codex'),CODEXPRO_CODEX_DIR:path.join(root,label+'-codex'),NO_COLOR:'1'});
+    for(const dir of ['OPERATION','CHECKPOINT','ACTIVITY','TRUST','JOB','GOAL','BATCH'])env['CODEXPRO_'+dir+'_DIR']=path.join(root,label+'-'+dir.toLowerCase());
+    const launcher=spawn(process.execPath,['scripts/codexpro.mjs','start','--root',workspace,'--no-profile','--auto-update','off',
+      '--tunnel','none','--port',String(port),'--token',token,'--no-copy-url','--access-profile','full',
+      '--bash','full','--write','workspace','--tool-mode','full','--codex-sessions','off',...(headless?['--headless']:[])],
+      {env,cwd:process.cwd(),stdio:['pipe','pipe','pipe'],windowsHide:true});
+    const exited=once(launcher,'exit');
+    let output='',client,opener,editorUrl;
+    const observedSecrets=[];
+    launcher.stdout.on('data',chunk=>{output=(output+String(chunk)).slice(-65536);});
+    launcher.stderr.on('data',chunk=>{output=(output+String(chunk)).slice(-65536);});
+    const readOptional=async file=>fs.readFile(file,'utf8').then(JSON.parse,error=>{if(error.code==='ENOENT')return null;throw error;});
+    const waitUntil=async (fn,label,timeout=25000)=>{
+      const end=Date.now()+timeout;
+      for(;;){const result=await fn();if(result)return result;if(Date.now()>=end)throw new Error('Timed out: '+label);await delay(100);}
+    };
+    try {
+      const ready=await waitUntil(async()=>{
+        if(launcher.exitCode!==null)throw new Error('Fixture launcher exited before readiness');
+        const record=await readOptional(runtimeFile);
+        return record?.phase==='ready'&&record.pid===launcher.pid?record:null;
+      },'actual launcher readiness');
+      opener=await readOptional(openerFile);
+      assert.ok(opener&&opener.pid===launcher.pid&&opener.generation===ready.runtimeGenerationId,'private opener missing or misbound');
+      observedSecrets.push(opener.key);
+      const {requestLocalApprovalEditor}=await import('./local-project-settings.mjs');
+      const localOpen='http://127.0.0.1:'+opener.port+'/open';
+      assert.equal((await fetch(localOpen,{method:'POST'})).status,401);
+      assert.equal((await fetch(localOpen,{method:'POST',headers:{Authorization:'Bearer '+token}})).status,401);
+      assert.equal((await fetch(localOpen,{method:'POST',headers:{Authorization:'Bearer '+opener.key,Origin:'https://untrusted.example'}})).status,403);
+      assert.equal((await fetch(localOpen,{headers:{Authorization:'Bearer '+opener.key}})).status,403);
+      const status=spawnSync(process.execPath,['scripts/codexpro.mjs','status','--root',workspace,'--json'],{env,cwd:process.cwd(),encoding:'utf8',timeout:15000,windowsHide:true});
+      assert.equal(status.status,0,'fixture status command failed');
+      assert.ok(!status.stdout.includes(opener.key),'public runtime status exposed private opener credential');
+      const nonlocal=spawnSync(process.execPath,['scripts/codexpro.mjs','approvals','--root',workspace],{env,cwd:process.cwd(),encoding:'utf8',timeout:10000,windowsHide:true});
+      assert.notEqual(nonlocal.status,0,'redirected operator command unexpectedly succeeded');
+      assert.match(nonlocal.stderr,/interactive local terminal/i);
+      client=await connectClient(base,label,token);
+      const ids=[];
+      for(const name of ['approve-me.txt','deny-me.txt']){
+        await fs.writeFile(path.join(workspace,name),'fixture witness',{flag:'wx'});
+        const result=await callBash(client,'rm '+name);
+        assert.equal(result.isError,false);
+        assert.equal(result.structured.approval_required,true);
+        assert.ok(!result.text.includes('/confirm/')&&!result.text.includes(opener.key)&&!result.structured.confirm_url,'MCP exposed local credentials');
+        assert.ok(result.text.includes('codexpro approvals'));
+        ids.push(result.structured.approval_id);
+      }
+      editorUrl=new URL(await requestLocalApprovalEditor(opener.port,opener.key));
+      observedSecrets.push(editorUrl.hash.slice(1));
+      const editorAuth={Authorization:'Bearer '+editorUrl.hash.slice(1)};
+      const endpoint=editorUrl.origin+'/api/approvals';
+      assert.equal((await fetch(endpoint)).status,401);
+      assert.equal((await fetch(endpoint,{headers:{Authorization:'Bearer '+opener.key}})).status,401);
+      assert.equal((await fetch(endpoint,{headers:editorAuth})).status,200);
+      assert.equal((await fetch(editorUrl.origin+'/api/state',{headers:editorAuth})).status,404,'approval-only session must not access workspace settings');
+      assert.equal((await fetch(base+'/api/approvals',{headers:{Authorization:'Bearer '+token}})).status,404);
+      const getRequests=async()=>{
+        const res=await fetch(endpoint,{headers:editorAuth});assert.equal(res.status,200);return (await res.json()).requests;
+      };
+      const requests=await waitUntil(async()=>{const list=await getRequests();return list.length===2?list:null;},'two requests in actual launcher inbox');
+      assert.deepEqual(requests.map(r=>r.approvalId).sort(),ids.slice().sort());
+      const html=await (await fetch(editorUrl.origin)).text();
+      assert.ok(html.includes('const approvalOnly=true')&&html.includes('Pending approvals'));
+      for(const request of requests){
+        observedSecrets.push(new URL(request.url).pathname.split('/').at(-1));
+        const page=await fetch(request.url);
+        assert.equal(page.status,200);
+        const body=await page.text();
+        const name=request.approvalId===ids[0]?'approve-me.txt':'deny-me.txt';
+        assert.ok(pageShowsCommand(body,'rm '+name)&&body.includes(name)&&body.includes('Approve once')&&body.includes('Deny'));
+        assert.ok(Number.isFinite(Date.parse(request.expiresAt))&&Date.parse(request.expiresAt)>Date.now());
+        const stored=await readStateJson(path.join(home,'approvals','pending',request.approvalId+'.json'),1_048_576);
+        assert.equal(stored.decision,undefined,'viewing did not approve');
+        assert.equal(await fs.readFile(path.join(workspace,name),'utf8'),'fixture witness');
+      }
+      assert.equal((await postDecision(requests.find(r=>r.approvalId===ids[0]).url,'approve')).status,200);
+      assert.equal((await postDecision(requests.find(r=>r.approvalId===ids[1]).url,'deny')).status,200);
+      await waitUntil(async()=>!(await getRequests()).length,'decision removed both inbox entries');
+      const retry=await callBash(client,'rm approve-me.txt');
+      assert.equal(retry.structured.exitCode,0);assert.equal(retry.structured.approval_required,undefined);
+      assert.equal(await readMarker(workspace,'approve-me.txt'),null);
+      assert.equal(await readMarker(workspace,'deny-me.txt'),'fixture witness');
+      assert.ok(observedSecrets.every(secret=>!output.includes(secret)),'launcher log exposed a local credential');
+      notes.push('actual launcher, ordinary logging, private opener authentication, approval-only session, exact targets, expiry, approve/deny and exact execution verified');
+    }finally{
+      if(client){await client.close().catch(()=>{});const i=clients.indexOf(client);if(i>=0)clients.splice(i,1);}
+      if(launcher.exitCode===null&&launcher.signalCode===null){
+        if(!headless)launcher.stdin.end('q\n');
+        else{
+          const stopped=spawnSync(process.execPath,['scripts/codexpro.mjs','stop','--root',workspace,'--json'],{env,cwd:process.cwd(),encoding:'utf8',timeout:30000,windowsHide:true});
+          if(stopped.status!==0)throw new Error('Owned headless fixture stop failed; reconcile fixture state');
+        }
+        const result=await Promise.race([exited,delay(10000).then(()=>null)]);
+        if(!result)throw new Error('Owned launcher exit not observed');
+      }
+      assert.ok(launcher.exitCode!==null||launcher.signalCode!==null,'fixture launcher still running');
+      if(opener){
+        assert.equal(await readOptional(openerFile),null,'private opener record retained after verified shutdown');
+        assert.ok(await fetch('http://127.0.0.1:'+opener.port+'/open',{method:'POST',signal:AbortSignal.timeout(1000)}).then(()=>false,()=>true),'opener still reachable after shutdown');
+      }
+      assert.ok(observedSecrets.every(secret=>!output.includes(secret)),'launcher shutdown log exposed a local credential');
+    }
+  });
+}
+
+await runCase('shell admission validates session and retry key before requesting approval',async notes=>{
+  const home=path.join(root,'home-shell-admission'),workspace=path.join(root,'workspace-shell-admission');
+  await fs.mkdir(home);await fs.mkdir(workspace);
+  await fs.writeFile(path.join(workspace,'witness.txt'),'unchanged',{flag:'wx'});
+  const fixture=await spawnFixtureServer({home,workspace,profile:'full',bash:'full',toolMode:'full',fixtureName:'shell-admission',bashSession:'fixture-required-session'});
+  const client=await connectClient(fixture.base,'shell-admission');
+  const command='rm witness.txt';
+  const cases=[];
+  for(const name of ['bash','start_workspace_process']){
+    for(const session_id of [undefined,'wrong-session']){
+      const result=await client.callTool({name,arguments:{command,...(session_id?{session_id}:{})}});
+      cases.push({name,refused:result.isError===true,pending:result.structuredContent?.approval_required===true});
+    }
+  }
+  const invalidKey=await callBash(client,command,{session_id:'fixture-required-session',idempotency_key:'invalid\nkey'});
+  cases.push({name:'bash invalid retry key',refused:invalidKey.isError,pending:invalidKey.structured.approval_required===true});
+  const count=await fs.readdir(path.join(home,'approvals','pending')).then(entries=>entries.length,error=>{if(error.code==='ENOENT')return 0;throw error;});
+  assert.equal(await readMarker(workspace,'witness.txt'),'unchanged');
+  assert.deepEqual({cases,count},{cases:cases.map(c=>({name:c.name,refused:true,pending:false})),count:0});
+  notes.push('invalid session or retry key refused before any approval record or target mutation');
+});
+
+await runCase('direct shell receipts preserve abnormal termination and replay uncertainty',async notes=>{
+  const home=path.join(root,'home-shell-receipts'),workspace=path.join(root,'workspace-shell-receipts');
+  await fs.mkdir(home);await fs.mkdir(workspace);
+  const fixture=await spawnFixtureServer({home,workspace,profile:'full',bash:'full',toolMode:'full',fixtureName:'shell-receipts'});
+  const client=await connectClient(fixture.base,'shell-receipts');
+  const command='node -e "setTimeout(()=>{},4000)"';
+  const first=await callBash(client,command,{timeout_ms:1000,idempotency_key:'timeout-receipt'});
+  assert.equal(first.isError,false);
+  assert.equal(first.structured.terminationReason,'timeout');
+  const replay=await callBash(client,command,{timeout_ms:1000,idempotency_key:'timeout-receipt'});
+  assert.equal(replay.structured.replayed,true);
+  const summary=first.structured.operation.summary;
+  const replaySummary=replay.structured.operation.summary;
+  assert.deepEqual({reason:summary.terminationReason,observed:summary.exitObserved,replayReason:replaySummary.terminationReason,replayText:replay.text.includes('timeout')},
+    {reason:'timeout',observed:true,replayReason:'timeout',replayText:true});
+  notes.push('timeout receipt retained termination evidence and exact idempotent replay did not repeat');
+});
+
 // ---- Evidence summary and honest exit ---------------------------------------
 const failed = outcomes.filter(o => o.status === "fail");
 console.log("\nAdversarial matrix summary:");
@@ -924,7 +1316,7 @@ if (failed.length > 0) {
     console.error(String(o.error?.stack ?? o.error).split("\n").slice(0, 12).map(l => "    " + l).join("\n"));
   }
   const serverLogs = servers.map(s => s.stderr()).filter(Boolean);
-  if (serverLogs.length) console.error(`fixture server stderr tails:\n${serverLogs.map(l => l.slice(-4000)).join("\n---\n")}`);
+  if (serverLogs.length) console.error(`fixture server stderr tails:\n${serverLogs.map(l => l.slice(-4000).replace(/(\/confirm\/)[0-9a-f]{32}/g, "$1[REDACTED]")).join("\n---\n")}`);
   process.exitCode = 1;
 } else {
   console.log("\napproval adversarial smoke passed");
@@ -942,3 +1334,14 @@ await Promise.all(servers.map(async server => {
     await server.exit;
   }
 }));
+if (previewReceipt) {
+  try {
+    assert.ok(previewSnapshot, "native preview inventory was not established");
+    assert.deepEqual(await previewSnapshot.read(), previewSnapshot.before);
+    assert.equal((await removeScratch(previewReceipt)).removed, true);
+    console.log("native preview receipt-owned fixture removed");
+  } catch (error) {
+    console.error("native preview fixture retained for reviewed recovery:", error.message);
+    process.exitCode = 1;
+  }
+}

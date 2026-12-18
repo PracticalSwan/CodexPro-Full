@@ -5,9 +5,11 @@ import { loadConfig } from '../dist/config.js';
 import { PathGuard, WorkspaceManager } from '../dist/guard.js';
 import { discoverTrustedChecks, runChecks, verificationRoutingHint, verifyChanges } from '../dist/checksOps.js';
 import { parseTestOutput } from '../dist/testResultOps.js';
-import { fixtureDir } from './smoke-fixtures.mjs';
+import { createScratch, removeScratch } from '../dist/scratchSafety.js';
+import { setTimeout as delay } from 'node:timers/promises';
 
-const root = await fixtureDir('codexpro-checks-smoke-');
+const scratch = await createScratch();
+const root = scratch.root;
 const envKeys = ['CODEXPRO_ROOT','CODEXPRO_ALLOWED_ROOTS','CODEXPRO_BASH_MODE','CODEXPRO_ALLOW_NO_HTTP_TOKEN'];
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
 process.env.CODEXPRO_ROOT = root;
@@ -74,7 +76,9 @@ try {
   const slowCheck = discovered.find((check) => check.command === 'npm run test:unit');
   assert(slowCheck, 'slow check not found');
   const timed = await runChecks({ config, guard, workspace, checkIds: [slowCheck.id], timeoutMs: 1_000 });
-  assert.equal(timed.complete, true);
+  assert.equal(timed.complete, timed.results[0]?.exitObserved === true && timed.results[0]?.cleanupUnverified === false);
+  assert.equal(timed.ok, false);
+  assert.deepEqual(timed.remainingCheckIds, timed.complete ? [] : [slowCheck.id]);
   assert.equal(timed.results.length, 1);
   assert.equal(timed.results[0].terminationReason, 'timeout');
   for (const marker of ['#', '\u2139']) {
@@ -115,11 +119,32 @@ try {
   assert.equal(noChecks.results.length, 0);
   assert.equal(noChecks.ok, null);
   assert.equal(noChecks.status, 'not_run');
-  console.log('checks smoke passed');
 } finally {
   for (const key of envKeys) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
-  await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  // MSYS may report the shell exit before the finite native Node fixture
+  // exits. The marker is observation only; never signal a marker PID.
+  const marker = await fs.readFile(path.join(root, 'slow.pid'), 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (marker !== null) {
+    const pid = Number(marker);
+    assert(Number.isInteger(pid) && pid > 0 && pid !== process.pid);
+    const deadline = Date.now() + 12000;
+    for (;;) {
+      try { process.kill(pid, 0); }
+      catch (error) {
+        if (error.code === 'ESRCH') break;
+        throw error;
+      }
+      assert(Date.now() < deadline, 'native slow-check fixture exit not verified; retain scratch');
+      await delay(100);
+    }
+    console.log('[checks] native slow fixture exit observed');
+  }
+  await removeScratch(scratch);
 }
+console.log('checks smoke passed');

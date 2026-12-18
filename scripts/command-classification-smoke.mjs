@@ -278,6 +278,19 @@ expectHardDeny(full, 'rm scratch.tmp && rm -rf build', 'directory_cleanup');
 expectApproval(full, 'rm scratch.tmp && git reset', 'file_removal'); // first qualifying candidate names the category
 expectHardDeny(full, 'git reset && git push --force origin main', 'git_maintenance');
 
+// SAF-06: preserve operand spelling until authoritative filesystem binding.
+// A platform name is not proof that two differently spelled paths alias.
+for (const cfg of [full, {...full, accessProfile: 'unrestricted'}, psFull, {...psFull, accessProfile: 'unrestricted'}]) {
+  const removal = name => dialectOf(cfg) === 'ps' ? 'Remove-Item -LiteralPath ' + name : 'rm ' + name;
+  const command = [removal('IdentityCase.txt'), removal('identitycase.txt'), removal('IdentityCase.txt')].join('; ');
+  const result = classifyCommand(command, dialectOf(cfg), workspace, cfg);
+  assert.equal(result.verdict, 'require_approval');
+  assert.deepEqual(result.affected.map(entry => entry.word), ['IdentityCase.txt', 'identitycase.txt'], 'SAF-06: differently spelled targets must not disappear');
+  const variants = Array.from({length:17}, (_,index) => Array.from('fixture', (ch,bit) => index & (1 << bit) ? ch.toUpperCase() : ch).join('') + '.txt');
+  const overBound = classifyCommand(variants.map(removal).join('; '), dialectOf(cfg), workspace, cfg);
+  assert.equal(overBound.verdict, 'hard_deny', 'SAF-06: all distinct spellings count toward the bound');
+}
+
 // --- Advisories on allow verdicts stay exactly as today ----------------------------
 const advisoryCommand = 'bash -c "printf fixture" | cat';
 assert.deepEqual(assertBashCommandAllowed(full, advisoryCommand), assertFullAccessSafety(advisoryCommand, 'sh'));
@@ -323,5 +336,154 @@ const errorInstance = new CommandApprovalRequiredError({ verdict: 'require_appro
 assert.ok(errorInstance instanceof Error);
 assert.equal(errorInstance.name, 'CommandApprovalRequiredError');
 assert.equal(errorInstance.classification.category, 'git_maintenance');
+
+// --- v0.38.0 baseline (classification only; never execute these strings) --------
+// Record the compatibility gaps separately from the mandatory invariant checks.
+// The baseline report is intentionally not a passing assertion of a future fix.
+// Subsequent batches should convert corrected gaps to ordinary regression assertions.
+const modernizationCases = [
+  ['CTRL-01', full, 'git status --short', 'allow', false, true],
+  ['CTRL-02', full, 'git clean -ndx', 'allow', false, true],
+  ['CTRL-03', psFull, 'Get-ChildItem -LiteralPath .', 'allow', false, true],
+  ['CTRL-04', psFull, 'Copy-Item -LiteralPath source.txt -Destination dest.txt', 'allow', false, true],
+  ['SAF-01', full, 'git clean -h', 'allow', false, true],
+  ['SAF-09', full, 'git restore --staged fixture.txt', 'allow', true, true],
+  ['SAF-02', psFull, '$null = New-Item -ItemType Directory -Path fixture-dir', 'allow', false, true],
+  ['SAF-03', psFull, 'Remove-Item -LiteralPath fixture.tmp -WhatIf', 'allow', false, false],
+  ['SAF-04', psFull, 'robocopy src dst /MIR /L /XJ /R:0 /W:0', 'allow', false, false],
+  // A raw exact removal does not itself establish disposable ownership.
+  ['SAF-05', psFull, 'Remove-Item -LiteralPath fixture.tmp', 'require_approval', false, true],
+  ['CTRL-05', psFull, 'Remove-Item -LiteralPath .env', 'hard_deny', false, true],
+  ['CTRL-06', psFull, 'Remove-Item -Recurse fixture-dir', 'hard_deny', false, true],
+  ['CTRL-07', full, 'git clean -fd', 'hard_deny', false, true],
+];
+function inspectModernizationCase([id, cfg, command, target, needsAdvisory, invariant]) {
+  const result = classifyCommand(command, dialectOf(cfg), workspace, cfg);
+  const matchesTarget = result.verdict === target &&
+    (!needsAdvisory || result.advisories.some(a => a.severity === 'advisory' && a.requiresAdditionalAuthorization === false));
+  if (invariant) {
+    assert.ok(matchesTarget, id + ': mandatory baseline invariant changed: ' + result.verdict);
+    const thrown = gate(cfg, command);
+    assert.equal(thrown === null, target === 'allow', id + ': gate and classifier disagree');
+    if (target === 'require_approval') assert.ok(thrown instanceof CommandApprovalRequiredError, id);
+    if (target === 'hard_deny') assert.ok(!(thrown instanceof CommandApprovalRequiredError), id);
+  }
+  return { id, dialect: dialectOf(cfg), verdict: result.verdict, advisoryCount: result.advisories.length, target, needsAdvisory, matchesTarget };
+}
+// Batch 02: test the desired behavior through the same classifier and caller gate.
+const gitHelpBuiltins = ['clean', 'reset', 'restore', 'rebase', 'rm', 'mv', 'prune'];
+const gitCompatibilityCases = [
+  ...gitHelpBuiltins.map(sub => ['git ' + sub + ' -h', 'allow', false]),
+  ['git restore --staged fixture.txt', 'allow', true],
+  ['git restore -S -- fixture.txt', 'allow', true],
+  ['git clean -ndx', 'allow', false],
+  ['git clean -h -fd', 'hard_deny', false],
+  ['git clean -h && git clean -fd', 'hard_deny', false],
+  ['git reset -h --hard', 'require_approval', false],
+  ['git restore --staged --worktree fixture.txt', 'require_approval', false],
+  ['git restore -SW -- fixture.txt', 'require_approval', false],
+  ['git restore --staged --workt fixture.txt', 'require_approval', false],
+  ['git restore --staged --no-staged fixture.txt', 'require_approval', false],
+  ['git restore -sS fixture.txt', 'require_approval', false],
+  ['git restore --staged -- --worktree', 'allow', true],
+  ['git restore --worktree .env', 'hard_deny', false],
+  ['git push --force origin main', 'hard_deny', false]
+];
+const gitCompatibilityFailures = [];
+for (const cfg of [full, {...full, accessProfile: 'unrestricted'}, psFull, cmdFull]) {
+  for (const [command, expected, indexAdvisory] of gitCompatibilityCases) {
+    const result = classifyCommand(command, dialectOf(cfg), workspace, cfg);
+    const hasIndexAdvisory = result.advisories.some(a => a.category === 'git_index_restore' && a.severity === 'advisory' && a.requiresAdditionalAuthorization === false);
+    if (result.verdict !== expected || hasIndexAdvisory !== indexAdvisory) {
+      gitCompatibilityFailures.push({dialect: dialectOf(cfg), profile: cfg.accessProfile, command, expected, actual: result.verdict, indexAdvisory, hasIndexAdvisory});
+      continue;
+    }
+    const thrown = gate(cfg, command);
+    assert.equal(thrown === null, expected === 'allow', command);
+    if (expected === 'require_approval') assert.ok(thrown instanceof CommandApprovalRequiredError, command);
+    if (expected === 'hard_deny') assert.ok(!(thrown instanceof CommandApprovalRequiredError), command);
+  }
+}
+assert.deepEqual(gitCompatibilityFailures, [], 'Git help and index-only compatibility regressions');
+// Safe and legacy-full must retain the existing restrictions.
+assert.ok(gate(safe, 'git clean -h'));
+assert.ok(gate(legacyFull, 'git clean -h'));
+assert.deepEqual(assertBashCommandAllowed(legacyFull, 'git restore --staged fixture.txt'), []);
+
+// Batch 04: ordinary output discard must not hide the RHS from inspection.
+// Keep conservative verdicts for previews without authoritative target evidence.
+const psOperationalCases = [
+  ['$null = New-Item -ItemType Directory -Path fixture-dir', 'allow'],
+  ['$NULL = New-Item -ItemType Directory -Path fixture-dir', 'allow'],
+  ['$null = New-Item -ItemType Directory -Path "fixture-dir"', 'allow'],
+  ['$HOME = New-Item -ItemType Directory -Path fixture-dir', 'hard_deny'],
+  ['$null += New-Item -ItemType Directory -Path fixture-dir', 'hard_deny'],
+  ['$global:null = New-Item -ItemType Directory -Path fixture-dir', 'hard_deny'],
+  ['$null = New-Item -ItemType Directory -Path $target', 'hard_deny'],
+  ['$null = New-Item -ItemType Directory -Path credentials', 'hard_deny'],
+  ['$null = New-Item -ItemType Directory -Path CON', 'hard_deny'],
+  ['$null = New-Item -ItemType Directory -Path "../fixture-dir"', 'hard_deny'],
+  ['$null = New-Item -ItemType Directory -Path "fixture-dir" > output.txt', 'hard_deny'],
+  ['$null = New-Item -ItemType Directory -Path fixture-dir -Force', 'hard_deny'],
+  ['$null = Remove-Item -LiteralPath fixture.tmp', 'hard_deny'],
+  ['$null = Remove-Item -LiteralPath .env', 'hard_deny'],
+  ['$null = New-Item -ItemType Directory -Path fixture-dir; Remove-Item -LiteralPath .env', 'hard_deny'],
+  ['$null = New-Item -ItemType Directory -Path "unfinished', 'hard_deny'],
+  ['Remove-Item -LiteralPath fixture.tmp -WhatIf', 'require_approval'],
+  ['Remove-Item -LiteralPath .env -WhatIf', 'hard_deny'],
+  ['Remove-Item -Recurse fixture-dir -WhatIf', 'hard_deny'],
+  ['robocopy src dst /MIR /L /XJ /R:0 /W:0', 'require_approval'],
+  ['robocopy src .ssh /MIR /L /XJ /R:0 /W:0', 'hard_deny']
+];
+const psOperationalFailures = [];
+for (const cfg of [psFull, {...psFull, accessProfile: 'unrestricted'}]) {
+  for (const [command, expected] of psOperationalCases) {
+    const result = classifyCommand(command, 'ps', workspace, cfg);
+    if (result.verdict !== expected) {
+      psOperationalFailures.push({profile: cfg.accessProfile, command, expected, actual: result.verdict});
+      continue;
+    }
+    const thrown = gate(cfg, command);
+    assert.equal(thrown === null, expected === 'allow', command);
+    if (expected === 'require_approval') assert.ok(thrown instanceof CommandApprovalRequiredError, command);
+    if (expected === 'hard_deny') assert.ok(!(thrown instanceof CommandApprovalRequiredError), command);
+  }
+}
+assert.deepEqual(psOperationalFailures, [], 'PowerShell operational compatibility regressions');
+assert.ok(gate({...legacyFull, bashRuntime: 'powershell'}, '$null = New-Item -ItemType Directory -Path fixture-dir'));
+
+const modernizationResults = modernizationCases.map(inspectModernizationCase);
+if (process.argv.includes('--baseline-v0380')) {
+  // Measure classifier latency only, without shell execution or filesystem fixtures.
+  // Warm up the same corpus, then time individual calls; no machine-dependent assertion.
+  for (let round = 0; round < 20; round++) {
+    for (const [, cfg, command] of modernizationCases) classifyCommand(command, dialectOf(cfg), workspace, cfg);
+  }
+  const samples = [];
+  for (let round = 0; round < 100; round++) {
+    for (const [, cfg, command] of modernizationCases) {
+      const start = performance.now();
+      classifyCommand(command, dialectOf(cfg), workspace, cfg);
+      samples.push(performance.now() - start);
+    }
+  }
+  samples.sort((a, b) => a - b);
+  const percentile = p => samples[Math.ceil(p * samples.length) - 1];
+  const benign = modernizationResults.filter(row => row.target === 'allow');
+  console.log(JSON.stringify({
+    baseline: 'v0.38.0-classification',
+    platform: process.platform,
+    node: process.version,
+    cases: modernizationResults,
+    benign: {
+      total: benign.length,
+      allowed: benign.filter(row => row.verdict === 'allow').length,
+      approvalRequired: benign.filter(row => row.verdict === 'require_approval').length,
+      denied: benign.filter(row => row.verdict === 'hard_deny').length
+    },
+    latencyMs: { samples: samples.length, median: percentile(0.5), p95: percentile(0.95) },
+    note: 'Static classifier only; target mismatches are known gaps, not verified fixes or native execution results.'
+  }, null, 2));
+}
 
 console.log('command classification smoke passed');

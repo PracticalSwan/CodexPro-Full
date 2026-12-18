@@ -113,6 +113,11 @@ export function proposalFingerprint(input: { workspaceId: string; workspaceRootI
   return createHash("sha256").update(canonical).digest("hex");
 }
 
+/** A stored approval is valid only for its exact immutable proposal. */
+export function assertGoalProposal(record: GoalRecord): void {
+  if (proposalFingerprint(record) !== record.fingerprint) throw new Error("Goal proposal fingerprint no longer matches its definition; review a new proposal.");
+}
+
 export function boundedGoalError(error: unknown): string {
   return redactSensitiveText(error instanceof Error ? error.message : String(error)).replace(/[\r\n\0]+/g, " ").slice(0, 480);
 }

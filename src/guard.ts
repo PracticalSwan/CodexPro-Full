@@ -42,6 +42,7 @@ function canonicalDirectoryIdentity(root: string): DirectoryIdentity {
  * refused). Re-verified at approval consumption.
  */
 export function captureDirectoryIdentity(dirPath: string): string {
+  assertUnlinkedApprovalAncestors(dirPath);
   const identity = canonicalDirectoryIdentity(dirPath);
   return createHash("sha256").update(identity).digest("hex");
 }
@@ -53,11 +54,34 @@ export function captureDirectoryIdentity(dirPath: string): string {
  * for the approved file. Symbolic links are refused; re-verified at
  * approval consumption alongside the content hash.
  */
+// Approval pins must name ordinary native paths, not aliases through linked
+// ancestors. This is narrower than ordinary guarded read access.
+function assertUnlinkedApprovalAncestors(target: string): void {
+  if (!isFullyQualifiedNativePath(target)) throw new CodexProError("Approval target identity requires a validated absolute native path.");
+  let parent = path.dirname(path.resolve(target));
+  for (;;) {
+    const info = fs.lstatSync(parent);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new CodexProError("Approval target identity is unavailable through a linked or non-directory ancestor.");
+    const next = path.dirname(parent);
+    if (next === parent) break;
+    parent = next;
+  }
+}
+
 export function captureFileObjectIdentity(filePath: string): string {
+  assertUnlinkedApprovalAncestors(filePath);
   const stat = fs.lstatSync(filePath, { bigint: true });
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.ino === 0n) {
     throw new CodexProError("File object identity is unavailable for approval binding.");
   }
+  const canonical = fs.realpathSync.native(filePath);
+  const after = fs.lstatSync(filePath, { bigint: true });
+  if (path.relative(path.resolve(filePath), canonical) !== "" || !after.isFile() ||
+      after.isSymbolicLink() || after.nlink !== 1n || after.dev !== stat.dev ||
+      after.ino !== stat.ino || after.birthtimeNs !== stat.birthtimeNs) {
+    throw new CodexProError("File object identity changed or resolves through a linked path.");
+  }
+  assertUnlinkedApprovalAncestors(filePath);
   return createHash("sha256").update(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}`).digest("hex");
 }
 function rootIdentityError(): CodexProError {

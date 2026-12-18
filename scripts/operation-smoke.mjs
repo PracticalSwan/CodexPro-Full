@@ -481,10 +481,74 @@ assert(txId,'prepare_change_set did not return an id');
 const txApplied=await mcpClient.request('tools/call',{name:'apply_change_set',arguments:{change_set_id:txId}});
 assert(txApplied.structuredContent.operation?.state==='completed','apply_change_set did not complete through MCP');
 assert(await fs.readFile(path.join(root,'mcp-tx.txt'),'utf8')==='changed\n','MCP transaction did not change file');
+// Disk policy changes cannot silently authorize mutations under a stale snapshot.
+const policyPath=path.join(root,'.codexpro-policy.json');
+const revertPolicy=JSON.stringify({version:2,toolRules:[{action:'revert_operation',resource:'mcp-tx.txt',effect:'deny'}]});
+const policyPrepared=await mcpClient.request('tools/call',{name:'prepare_change_set',arguments:{changes:[{path:'stale-policy-apply.txt',content:'never'}]}});
+assert(policyPrepared.structuredContent.change_set?.id,'policy-change fixture preparation failed');
+await fs.writeFile(policyPath,revertPolicy);
+const policyApply=await mcpClient.request('tools/call',{name:'apply_change_set',arguments:{change_set_id:policyPrepared.structuredContent.change_set.id}});
+assert(policyApply.isError===true && /policy snapshot.*changed/i.test(JSON.stringify(policyApply)),'stale prepared change set was admitted');
+assert(await fs.stat(path.join(root,'stale-policy-apply.txt')).catch(()=>null)===null,'stale prepared change set mutated target');
+const deniedRevert=await mcpClient.request('tools/call',{name:'revert_operation',arguments:{operation_id:txApplied.structuredContent.operation.id}});
+const contentAfterDenied=await fs.readFile(path.join(root,'mcp-tx.txt'),'utf8');
+assert(deniedRevert.isError===true && /policy snapshot.*changed/i.test(JSON.stringify(deniedRevert)), 'stale revert admission was not refused');
+assert(contentAfterDenied==='changed\n','stale revert altered the target');
+const stalePolicy=await mcpClient.request('tools/call',{name:'effective_policy',arguments:{}});
+assert(stalePolicy.structuredContent.policy_snapshot.freshness==='changed','stale policy diagnostics unavailable');
+const staleReceipt=await mcpClient.request('tools/call',{name:'operation_status',arguments:{operation_id:txApplied.structuredContent.operation.id}});
+assert(staleReceipt.structuredContent.operation.state==='completed','historical receipt unavailable under stale policy');
+const staleWrite=await mcpClient.request('tools/call',{name:'write',arguments:{path:'stale-policy.txt',content:'never'}});
+assert(staleWrite.isError===true && await fs.stat(path.join(root,'stale-policy.txt')).catch(()=>null)===null,'stale policy permitted new write');
+await fs.writeFile(policyPath,'{malformed');
+const malformedWrite=await mcpClient.request('tools/call',{name:'write',arguments:{path:'stale-policy.txt',content:'never'}});
+assert(malformedWrite.isError===true && /policy snapshot.*unavailable/i.test(JSON.stringify(malformedWrite)),'malformed current policy permitted write');
+await fs.unlink(policyPath);
+const failedWriteArgs={path:'mcp-operation.txt',content:'never\n',overwrite:false,idempotency_key:'mcp-failed-write'};
+const failedWrite=await mcpClient.request('tools/call',{name:'write',arguments:failedWriteArgs});
+const failedWriteReplay=await mcpClient.request('tools/call',{name:'write',arguments:failedWriteArgs});
+const mcpStalePrepared=await mcpClient.request('tools/call',{name:'prepare_change_set',arguments:{changes:[{path:'mcp-operation.txt',content:'never\n',expected_sha256:sha256('one\n')}]}});
+await fs.writeFile(path.join(root,'mcp-operation.txt'),'external\n');
+const mcpStaleArgs={change_set_id:mcpStalePrepared.structuredContent.change_set.id};
+const mcpStaleApply=await mcpClient.request('tools/call',{name:'apply_change_set',arguments:mcpStaleArgs});
+const mcpStaleReplay=await mcpClient.request('tools/call',{name:'apply_change_set',arguments:mcpStaleArgs});
 const txReverted=await mcpClient.request('tools/call',{name:'revert_operation',arguments:{operation_id:txApplied.structuredContent.operation.id}});
 assert(txReverted.structuredContent.operation?.state==='completed','revert_operation did not complete through MCP');
 assert(await fs.readFile(path.join(root,'mcp-tx.txt'),'utf8')==='base\n','MCP revert did not restore file');
 await mcpClient.close();
+
+// Independently prove exact rollback resource authorization under a current
+// policy loaded at initialization, rather than relying on stale admission.
+await fs.writeFile(policyPath,revertPolicy);
+const exactPolicyClient = new McpClient(['dist/stdio.js','--root',root,'--allow-root',root,'--write','workspace','--tool-mode','full'], {
+  ...process.env, CODEXPRO_ROOT: root, CODEXPRO_ALLOWED_ROOTS: root, CODEXPRO_OPERATION_DIR: mcpStateDir, CODEXPRO_ALLOW_NO_HTTP_TOKEN: '1'
+});
+try {
+  await exactPolicyClient.request('initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'operation-policy-smoke',version:'0.1.0'}});
+  exactPolicyClient.notify('notifications/initialized');
+  const prepared=await exactPolicyClient.request('tools/call',{name:'prepare_change_set',arguments:{changes:[{path:'mcp-tx.txt',content:'exact-policy-after\n',expected_sha256:sha256('base\n')}]}});
+  const applied=await exactPolicyClient.request('tools/call',{name:'apply_change_set',arguments:{change_set_id:prepared.structuredContent.change_set.id}});
+  assert(applied.structuredContent.operation.state==='completed','current policy fixture apply failed');
+  const denied=await exactPolicyClient.request('tools/call',{name:'revert_operation',arguments:{operation_id:applied.structuredContent.operation.id}});
+  assert(denied.isError===true && /denied by workspace policy for resource mcp-tx.txt/i.test(JSON.stringify(denied)),'exact revert target authorization was not enforced');
+  assert(await fs.readFile(path.join(root,'mcp-tx.txt'),'utf8')==='exact-policy-after\n','denied exact revert changed target');
+  await fs.unlink(policyPath);
+  try {
+    const removed=await exactPolicyClient.request('tools/call',{name:'write',arguments:{path:'removed-policy.txt',content:'never'}});
+    assert(removed.isError===true && /policy snapshot.*changed/i.test(JSON.stringify(removed)),'removed policy silently granted mutation admission');
+    assert(await fs.stat(path.join(root,'removed-policy.txt')).catch(()=>null)===null,'removed policy permitted mutation');
+  } finally {await fs.writeFile(policyPath,revertPolicy);}
+  console.log('[operation] prepared change set and removed policy refused under stale snapshot');
+} finally {
+  await exactPolicyClient.close();
+  await fs.unlink(policyPath);
+}
+
+const mutationBoundaryResults={revertDenied:deniedRevert.isError===true&&contentAfterDenied==='changed\n',writeReplayDenied:failedWrite.isError===true&&failedWriteReplay.isError===true,applyReplayDenied:mcpStaleApply.isError===true&&mcpStaleReplay.isError===true};
+console.log('[operation] mutation boundaries',JSON.stringify(mutationBoundaryResults));
+assert(Object.values(mutationBoundaryResults).every(Boolean),'structured mutation admission or replay boundary failed');
+assert(await fs.readFile(path.join(root,'mcp-operation.txt'),'utf8')==='external\n','failed operation retry changed target');
+console.log('[operation] path-specific revert authorization and failed mutation replay passed');
 
 // A receipt-bookkeeping failure after an applied change must not record the change as failed.
 {
@@ -509,6 +573,55 @@ await mcpClient.close();
     'a retry must surface the unconfirmed receipt instead of repeating the change');
   await originalComplete(unconfirmed.operationId, { reconciled: true });
 }
+
+// A bookkeeping outage after native apply/revert must not undo verified effects
+// or label them failed. Both pre-save and post-save receipt failures are tested.
+for (const afterSave of [false,true]) {
+  for (const action of ['apply','revert']) {
+    const file='receipt-'+action+'-'+afterSave+'.txt';
+    await fs.writeFile(path.join(root,file),'prior\n');
+    const bookkeeping=new OperationManager(store,workspace);
+    const prepared=await prepareChangeSet({operationManager:bookkeeping,config,guard,workspace,changes:[{path:file,content:'applied\n',expectedSha256:sha256('prior\n')}]});
+    const originalApplied=action==='revert'?await applyChangeSet(prepared.id):null;
+    const complete=bookkeeping.complete.bind(bookkeeping);
+    let operationId;
+    bookkeeping.complete=async(id,summary)=>{
+      operationId=id;
+      if(afterSave) await complete(id,summary);
+      throw new Error('fixture receipt completion interrupted');
+    };
+    const run=()=>action==='apply'?applyChangeSet(prepared.id):revertOperation(originalApplied.id);
+    await rejects(run,/was applied, but its receipt could not be completed/i,action+' uncertain receipt');
+    const expected=action==='apply'?'applied\n':'prior\n';
+    assert(await fs.readFile(path.join(root,file),'utf8')===expected,action+' receipt failure reversed verified native effects');
+    const receipt=await bookkeeping.status(operationId);
+    assert(receipt.state===(afterSave?'completed':'started'),action+' receipt failure falsely recorded failed state');
+    const replay=await run();
+    assert(replay.reused && replay.id===operationId && replay.state===receipt.state,action+' uncertain receipt repeated mutation');
+    assert(await fs.readFile(path.join(root,file),'utf8')===expected,action+' retry changed target');
+    if(!afterSave) await complete(operationId,{note:'fixture reconciliation'});
+  }
+}
+console.log('[operation] apply/revert receipt uncertainty preserves verified native effects');
+{
+  const files=['partial-revert-a.txt','partial-revert-b.txt'];
+  for(const file of files)await fs.writeFile(path.join(root,file),'before\n');
+  const p=await prepareChangeSet({operationManager:manager,config,guard,workspace,changes:files.map(path=>({path,content:'after\n',expectedSha256:sha256('before\n')}))});
+  const applied=await applyChangeSet(p.id);
+  const open=fs.open;
+  try {
+    fs.open=async(file,flags,...args)=>{
+      if(file===path.join(root,files[0]) && flags==='r+')throw new Error('fixture second restore interrupted');
+      return open(file,flags,...args);
+    };
+    await rejects(()=>revertOperation(applied.id),/1 of 2 targets were verified restored before failure/,'partial revert evidence');
+  } finally {fs.open=open;}
+  assert(await fs.readFile(path.join(root,files[0]),'utf8')==='after\n','failed restore changed first target');
+  assert(await fs.readFile(path.join(root,files[1]),'utf8')==='before\n','verified first restoration was lost');
+  const replay=await revertOperation(applied.id);
+  assert(replay.state==='failed'&&replay.reused,'partial revert was repeated or reported as completed');
+}
+console.log('[operation] partial revert preserves and reports actual verified effects');
 
 console.log('✓ operation core smoke test passed');
 

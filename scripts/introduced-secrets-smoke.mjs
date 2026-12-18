@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { introducedSecretFindings, hasSecretValue } from '../dist/redact.js';
+import { introducedSecretFindings, hasSecretValue, redactSensitiveText, redactStructured } from '../dist/redact.js';
 const fakeTokenA = 'ghp_' + 'abcdefghijklmnopqrstuvwxyz012345';
 const old = 'const accessToken = "' + fakeTokenA + '";\nconst safe = 1;\n';
 const changed = old.replace('const safe = 1;', 'const safe = 2;');
@@ -18,6 +18,24 @@ assert.equal(introduced[0].line, 3);
 assert.equal(introduced[0].category, 'token');
 assert(!JSON.stringify(introduced).includes('abcdefghijklmnopqrstuvwxyz'));
 assert.equal(introducedSecretFindings('', old).length, 1);
+// Inert JWT-shaped data generated locally, never signed or used to authenticate.
+const fixtureJwt = [Buffer.from(JSON.stringify({alg:'fixture',typ:'JWT'})).toString('base64url'),Buffer.from(JSON.stringify({sub:'fixture',exp:1})).toString('base64url'),'fixture-only-not-a-signature'].join('.');
+const header = 'Bearer ' + fixtureJwt;
+const credentialForms=[fixtureJwt,JSON.stringify({Authorization:header}),"@{Authorization = '"+header+"'}"];
+for(const form of credentialForms){
+  assert(!redactSensitiveText(form).includes(fixtureJwt),'JWT-shaped credential was returned without redaction');
+}
+assert(hasSecretValue(fixtureJwt),'raw JWT-shaped credential must be detected');
+const longPayload = Buffer.from(JSON.stringify({note:'X'.repeat(1200)})).toString('base64url');
+const longJwt = [fixtureJwt.split('.')[0], longPayload, 'fixture-only-not-a-signature'].join('.');
+for (const form of [longJwt, 'access_token='+longJwt, JSON.stringify({accessToken:longJwt})]) {
+  const redacted = redactSensitiveText(form);
+  assert(!redacted.includes(longPayload.slice(-40)) && !redacted.includes('fixture-only-not-a-signature'), 'long JWT fragment escaped redaction');
+}
+let deep={value:fixtureJwt};
+for(let depth=0;depth<12;depth++)deep={next:deep};
+assert(!JSON.stringify(redactStructured(deep)).includes(fixtureJwt),'deep structured output leaked credential');
+console.log('[redaction] raw and header JWT-shaped values and deep structures protected');
 import fs from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -30,7 +48,7 @@ import { fixtureDir } from './smoke-fixtures.mjs';
 
 const tempRoot=await fixtureDir('codexpro-secret-baseline-');
 const root=realpathSync.native(tempRoot); // Match WorkspaceManager's canonical root identity.
-try {
+{ // fixtureDir owns bounded, identity-validated cleanup at process exit.
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'});
   git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid');
   await fs.writeFile(path.join(root,'session.py'),old);
@@ -63,8 +81,6 @@ try {
   assert.equal(nestedResult.ok,true,'unchanged secret in nested Git checkout must be identified against its own HEAD path');
   assert(nestedResult.notices.some(n=>n.kind==='secret'&&n.baseline==='HEAD'));
 
-} finally {
-  await fs.rm(tempRoot,{recursive:true,force:true});
 }
 
 console.log('introduced secret regression passed');

@@ -84,7 +84,8 @@ export class OperationManager {
         state: "started",
         ...(hash ? { idempotencyKeyHash: hash, intentHash } : {}),
         startedAt: now,
-        updatedAt: now
+        updatedAt: now,
+        ...(input.initialSummary ? { summary: input.initialSummary } : {})
       };
       return save(receipt);
     });
@@ -148,7 +149,7 @@ export class OperationManager {
 
   async execute<T>(
     input: OperationStartInput,
-    task: () => Promise<T>,
+    task: (operationId: string) => Promise<T>,
     summarize: (result: T) => OperationSummary = () => ({})
   ): Promise<OperationExecution<T>> {
     const started = await this.start(input);
@@ -156,9 +157,11 @@ export class OperationManager {
     let result: T;
     try {
       assertWorkspaceRootIdentity(this.workspace, started.workspaceRootIdentity);
-      result = await task();
+      result = await task(started.id);
     } catch (error) {
-      // Nothing was applied, so the receipt records the failure.
+      if (error instanceof OperationReceiptUnconfirmedError && error.operationId === started.id) throw error;
+      // A failed task may already have changed its target. Failure records the
+      // observed error, not proof of rollback or absence of effects.
       try { await this.fail(started.id, error); } catch {}
       throw error;
     }
@@ -200,7 +203,7 @@ export function assertCompletedReplay(receipt: OperationReceipt): void {
     const recorded = receipt.error
       ? ` (recorded error ${receipt.error.code}: ${receipt.error.message})`
       : " (no recorded error summary)";
-    throw new CodexProError(`Replayed operation ${receipt.id} was recorded as failed${recorded}; the mutation was not repeated. Resolve the recorded failure and use a new idempotency key if the mutation is still intended.`);
+    throw new CodexProError(`Replayed operation ${receipt.id} was recorded as failed${recorded}; the mutation was not repeated. Inspect actual target state and reconcile any partial effects before using a new idempotency key.`);
   }
-  throw new CodexProError(`Replayed operation ${receipt.id} is still started (unfinished; outcome unknown), so the mutation was not performed and the receipt requires reconciliation. Inspect the workspace and the receipt before retrying.`);
+  throw new CodexProError(`Replayed operation ${receipt.id} is still started (unfinished; outcome unknown), so the mutation was not repeated and the receipt requires reconciliation. Inspect the workspace and the receipt before retrying.`);
 }

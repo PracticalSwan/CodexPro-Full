@@ -6,6 +6,7 @@ import { introducedSecretFindings } from "../redact.js";
 import { canonicalWriteKey, sha256, withFileWriteLocks, writeTextFile } from "../fsOps.js";
 import type { BigIntStats } from "node:fs";
 import { ResourceBudget } from "./budget.js";
+import { OperationReceiptUnconfirmedError } from "./manager.js";
 import type { ChangeSetRequest, PreparedChangeSet, OperationReceipt } from "./types.js";
 
 type FileIdentity = Pick<BigIntStats, "dev" | "ino" | "birthtimeNs">;
@@ -241,6 +242,7 @@ export async function applyChangeSet(id: string, checkpoint?: {
 
   const budget = budgetFor(changeSet.request);
   const applied: InternalChange[] = [];
+  let appliedVerified = false;
   try {
     await withFileWriteLocks(changeSet.changes.map((change) => change.absPath), async () => {
       for (const change of changeSet.changes) {
@@ -271,6 +273,10 @@ export async function applyChangeSet(id: string, checkpoint?: {
         }
         change.appliedIdentity = state.identity;
       }
+      for (const change of changeSet.changes) assertMatchesAfter(change, await currentState(changeSet.request, change));
+      appliedVerified = true;
+      changeSet.prepared = { ...changeSet.prepared, state: "applied", operationId: started.id };
+      operationToChangeSet.set(started.id, id);
       if (checkpoint) await checkpoint.finalize();
     });
     const beforeHashes: Record<string, string> = {};
@@ -290,6 +296,7 @@ export async function applyChangeSet(id: string, checkpoint?: {
     operationToChangeSet.set(receipt.id, id);
     return receipt;
   } catch (error) {
+    if (appliedVerified) throw new OperationReceiptUnconfirmedError(started.id, error);
     let rollbackError: unknown;
     try {
       await withFileWriteLocks(applied.map((change) => change.absPath), async () => {
@@ -297,6 +304,7 @@ export async function applyChangeSet(id: string, checkpoint?: {
           const current = await currentState(changeSet.request, change);
           assertMatchesAfter(change, current);
           await restoreRaw(changeSet.request, change);
+          assertMatchesBefore(change, await currentState(changeSet.request, change));
         }
       });
     } catch (rollbackFailure) {
@@ -304,7 +312,7 @@ export async function applyChangeSet(id: string, checkpoint?: {
     }
     changeSet.prepared = { ...changeSet.prepared, state: "failed", operationId: started.id };
     const finalError = rollbackError
-      ? new CodexProError(`Change set apply failed and rollback could not be completed safely: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
+      ? new CodexProError(`Change set apply failed: ${error instanceof Error ? error.message : String(error)}; rollback could not be completed safely: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}. Reconcile actual target state before retrying.`)
       : error;
     try { await changeSet.request.operationManager.fail(started.id, finalError); } catch {}
     throw finalError;
@@ -332,7 +340,11 @@ export async function revertOperation(operationId: string): Promise<OperationRec
   if (changeSet.busy) throw new CodexProError("Change set operation is in progress; reconcile before retrying.");
   changeSet.busy = true;
   let started: OperationReceipt | undefined;
+  let restoredVerified = false;
+  let restoredCount = 0;
   try {
+    const original = await manager.status(operationId);
+    if (original?.state !== "completed") throw new CodexProError("Original apply receipt is not confirmed; reconcile before reverting.");
     started = await manager.start({ kind: "revert", idempotencyKey: `revert:${operationId}`, intent: { operationId, changeSetId } });
     changeSet.revertOperationId = started.id;
     if (started.reused) return started;
@@ -343,12 +355,12 @@ export async function revertOperation(operationId: string): Promise<OperationRec
         // A revert receipt must carry verified evidence, matching checkpoint
         // restore: the restored state is re-observed and compared before the
         // operation completes.
-        const restored = await currentState(changeSet.request, change);
-        if (restored.exists !== change.beforeExists ||
-            (change.beforeExists && restored.sha !== change.beforeSha)) {
-          throw new CodexProError(`Revert could not be verified for ${change.path}; reconcile the actual state before retrying.`);
-        }
+        assertMatchesBefore(change, await currentState(changeSet.request, change));
+        restoredCount++;
       }
+      for (const change of changeSet.changes) assertMatchesBefore(change, await currentState(changeSet.request, change));
+      restoredVerified = true;
+      changeSet.prepared = { ...changeSet.prepared, state: "reverted" };
     });
     const receipt = await manager.complete(started.id, {
       paths: changeSet.changes.map((change) => change.path),
@@ -359,7 +371,12 @@ export async function revertOperation(operationId: string): Promise<OperationRec
     changeSet.prepared = { ...changeSet.prepared, state: "reverted" };
     return receipt;
   } catch (error) {
-    if (started && !started.reused) try { await manager.fail(started.id, error); } catch {}
+    if (started && restoredVerified) throw new OperationReceiptUnconfirmedError(started.id, error);
+    if (started && !started.reused) {
+      const failure = new CodexProError(`Revert failed: ${error instanceof Error ? error.message : String(error)}. ${restoredCount} of ${changeSet.changes.length} targets were verified restored before failure; reconcile all targets before retrying.`);
+      try { await manager.fail(started.id, failure, { paths: changeSet.prepared.paths, items: restoredCount }); } catch {}
+      throw failure;
+    }
     throw error;
   } finally {
     changeSet.busy = false;
@@ -368,6 +385,12 @@ export async function revertOperation(operationId: string): Promise<OperationRec
 export function getPreparedChangeSet(id: string): PreparedChangeSet | null {
   const changeSet = changeSets.get(id);
   return changeSet ? { ...changeSet.prepared, paths: [...changeSet.prepared.paths] } : null;
+}
+
+export function pathsForRevertOperation(operationId: string): string[] | undefined {
+  const changeSetId = operationToChangeSet.get(operationId);
+  const changeSet = changeSetId ? changeSets.get(changeSetId) : undefined;
+  return changeSet ? [...changeSet.prepared.paths] : undefined;
 }
 
 export function workspaceForRevertOperation(operationId: string): string | undefined {

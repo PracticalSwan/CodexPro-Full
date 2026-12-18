@@ -37,7 +37,7 @@ export function saveOpenAiRuntimeKey(homeDir, secret) {
     fs.writeFileSync(tmp, `${value}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     if (process.platform === 'win32') hardenWindowsSecretPath(tmp, false);
     else fs.chmodSync(tmp, 0o600);
-    if (process.platform === 'win32') fs.rmSync(filePath, { force: true });
+    // Replace without deleting first; a refused rename preserves the old value.
     fs.renameSync(tmp, filePath);
     if (process.platform === 'win32') hardenWindowsSecretPath(filePath, false);
   } finally {

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { isFullyQualifiedNativePath } from "../scripts/native-path.mjs";
 import { assertStateRecordKey, readStateJson, withStateRecordLock, writeStateJsonAtomic } from "./stateRecord.js";
-import { assertWorkspaceRootIdentity, captureDirectoryIdentity } from "./guard.js";
+import { assertWorkspaceRootIdentity, captureDirectoryIdentity, captureFileObjectIdentity } from "./guard.js";
 import { MAX_BASH_COMMAND_UTF16 } from "./fullAccessSafety.js";
 
 // Pending command approvals for classified RequireApproval verdicts. Each
@@ -20,8 +20,8 @@ import { MAX_BASH_COMMAND_UTF16 } from "./fullAccessSafety.js";
 // approval voids the record. The resolved log keeps the outcome
 // (approved / denied / expired) plus an optional voidReason, so replay is
 // impossible. The confirmation credential (per-approval 128-bit token) is
-// delivered on the local machine's console only and never in model-visible
-// tool output. The local loopback confirmation server is the fallback for
+// delivered to the private local launcher inbox or standalone console, never
+// in model-visible tool output. The local loopback confirmation server is the fallback for
 // hosts without in-band input_required support and reuses the local operator
 // authorization pattern (loopback-only listener, per-approval secret in the
 // URL path, strict origin/host checks) from the local project settings editor.
@@ -103,7 +103,7 @@ export interface HookCommandApprovalRecord {
   decidedAt?: string;
 }
 
-export interface ResolvedApprovalRecord extends Omit<HookCommandApprovalRecord, "confirmToken"> {
+export interface ResolvedApprovalRecord extends Omit<HookCommandApprovalRecord, "confirmToken" | "confirmPath"> {
   outcome: ApprovalOutcome;
   resolvedAt: string;
   /** Why an approved binding was voided at consumption (e.g. target changed). */
@@ -197,6 +197,8 @@ const MAX_REASON_LENGTH = 2000;
 const MAX_SWEEP_ENTRIES = 1024;
 const CONFIRMATION_BODY_LIMIT = 4096;
 const CONFIRMATION_GRACE_MS = 60_000;
+export const MAX_ACTIVE_APPROVAL_CONFIRMATIONS = 128;
+const activeConfirmationIds = new Set<string>();
 const APPROVAL_ID_PATTERN = /^appr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX64_PATTERN = /^[a-f0-9]{64}$/;
 const TOKEN_PATTERN = /^[0-9a-f]{32}$/;
@@ -288,13 +290,16 @@ function validateContextSha256(value: unknown): string | null {
 // than the one pinned. The caller refuses creation above the bound instead of
 // under-binding silently.
 export interface TargetFilePin { identity: string; sha256: string; sizeBytes: number; }
-async function captureTargetFilePin(filePath: string): Promise<TargetFilePin> {
+export async function captureTargetFilePin(filePath: string): Promise<TargetFilePin> {
+  const expectedIdentity = captureFileObjectIdentity(filePath);
   const handle = await fsp.open(filePath, "r");
   try {
     const start = await handle.stat({ bigint: true });
     if (!start.isFile() || start.isSymbolicLink() || start.nlink !== 1n || start.ino === 0n) {
       throw approvalError(`target ${filePath} is not a plain regular file.`);
     }
+    const identity = createHash("sha256").update(`${start.dev}:${start.ino}:${start.birthtimeNs}`).digest("hex");
+    if (!sameHex(identity, expectedIdentity)) throw approvalError(`target ${filePath} changed before its approval pin could be captured.`);
     if (start.size > MAX_TARGET_FULL_HASH_BYTES) {
       throw approvalError(`target ${filePath} exceeds the ${MAX_TARGET_FULL_HASH_BYTES} byte approval binding bound; remove or split the target.`);
     }
@@ -309,10 +314,12 @@ async function captureTargetFilePin(filePath: string): Promise<TargetFilePin> {
       offset += bytesRead;
     }
     const end = await handle.stat({ bigint: true });
-    if (end.ino !== start.ino || end.dev !== start.dev || end.birthtimeNs !== start.birthtimeNs || end.size !== start.size) {
+    if (!end.isFile() || end.nlink !== 1n || end.ino !== start.ino || end.dev !== start.dev ||
+        end.birthtimeNs !== start.birthtimeNs || end.size !== start.size ||
+        end.mtimeNs !== start.mtimeNs || end.ctimeNs !== start.ctimeNs ||
+        !sameHex(captureFileObjectIdentity(filePath), identity)) {
       throw approvalError(`target ${filePath} changed while its approval pin was being captured; request a new approval.`);
     }
-    const identity = createHash("sha256").update(`${start.dev}:${start.ino}:${start.birthtimeNs}`).digest("hex");
     return { identity, sha256: hash.digest("hex"), sizeBytes: total };
   } finally {
     await handle.close();
@@ -324,7 +331,9 @@ async function captureTargetFilePin(filePath: string): Promise<TargetFilePin> {
 // live state from them inside the lock (so a changed target voids the
 // approval rather than silently re-matching a new approval request).
 function sameTargetPath(recorded: CommandApprovalTarget, presented: CommandApprovalTarget): boolean {
-  return sameRoot(recorded.path, presented.path);
+  // A case-folded comparison cannot establish equivalence on all filesystems.
+  // Keep the reviewed spelling exact; live native object checks remain separate.
+  return path.resolve(recorded.path) === path.resolve(presented.path);
 }
 
 function validateBoundTargets(values: unknown): CommandApprovalTarget[] {
@@ -340,7 +349,7 @@ function validateBoundTargets(values: unknown): CommandApprovalTarget[] {
       throw approvalError(`binding target must be a validated absolute native path: ${String(value.path).slice(0, 120)}`);
     }
     const targetPath = path.resolve(value.path as string);
-    if (targets.some(existing => sameRoot(existing.path, targetPath))) {
+    if (targets.some(existing => existing.path === targetPath)) {
       throw approvalError(`duplicate canonical binding target: ${targetPath}`);
     }
     if (value.kind !== "file" && value.kind !== "directory" && value.kind !== "absent") {
@@ -534,6 +543,7 @@ function sanitizePendingRecord(raw: unknown, approvalId: string): HookCommandApp
   if (value.schemaVersion !== 1 || value.kind !== "hook-command-approval") {
     throw approvalError("unsupported approval record schema.");
   }
+  assertStateRecordKey(value, approvalId, typeof value.workspaceRootIdentity === "string" ? value.workspaceRootIdentity : "");
   const base = validateCreateInput({
     root: value.workspaceRoot as string,
     identity: value.workspaceRootIdentity as string,
@@ -573,7 +583,8 @@ function sanitizePendingRecord(raw: unknown, approvalId: string): HookCommandApp
   if (value.decision !== undefined && value.decision !== "approved") {
     throw approvalError("malformed approval decision marker.");
   }
-  if (value.decidedAt !== undefined && (typeof value.decidedAt !== "string" || !Number.isFinite(Date.parse(value.decidedAt)))) {
+  if ((value.decision === undefined) !== (value.decidedAt === undefined) ||
+      (value.decidedAt !== undefined && (typeof value.decidedAt !== "string" || !Number.isFinite(Date.parse(value.decidedAt))))) {
     throw approvalError("malformed approval decision timestamp.");
   }
   const record: HookCommandApprovalRecord = {
@@ -646,8 +657,8 @@ async function unknownApprovalError(approvalId: string): Promise<Error> {
 
 // Move a pending record out of consumable state: the pending file is removed
 // first (consumption becomes impossible even if the process dies here), then
-// the outcome is appended to the resolved log. The raw confirmation token is
-// stripped from the durable resolved copy.
+// the outcome is appended to the resolved log. Both confirmation credential
+// fields are stripped from the durable resolved copy.
 async function resolveRecordLocked(
   record: HookCommandApprovalRecord,
   outcome: ApprovalOutcome,
@@ -657,9 +668,9 @@ async function resolveRecordLocked(
   await assertOwned();
   await ensureLayout();
   await fsp.unlink(pendingFilePath(record.id));
-  const { confirmToken: _strippedToken, ...withoutToken } = record;
+  const { confirmToken: _strippedToken, confirmPath: _strippedPath, ...withoutCredentials } = record;
   const resolved: ResolvedApprovalRecord = {
-    ...withoutToken,
+    ...withoutCredentials,
     outcome,
     resolvedAt: new Date().toISOString(),
     ...(voidReason !== undefined ? { voidReason } : {})
@@ -885,6 +896,12 @@ export async function consumeApproval(approvalId: string, binding: AssertApprova
       await resolveRecordLocked(record, "denied", assertOwned, "target modified since approval");
       throw error;
     }
+    // Re-verification may be expensive; an approval must still be current
+    // immediately before consumption, not only when the lock was acquired.
+    if (isExpired(record)) {
+      await resolveRecordLocked(record, "expired", assertOwned);
+      throw approvalError(`approval ${approvalId} expired at ${record.expiresAt}.`);
+    }
     return resolveRecordLocked(record, "approved", assertOwned);
   });
 }
@@ -1056,8 +1073,9 @@ function confirmationPage(record: HookCommandApprovalRecord): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CodexPro Full · Command approval</title><style>body{font:14px/1.5 system-ui,sans-serif;margin:0;background:#f5f6f8;color:#172230}main{max-width:720px;margin:auto;padding:24px 16px}h1{font-size:20px}dl{display:grid;grid-template-columns:140px 1fr;gap:8px 12px}dt{font-weight:600}dd{margin:0;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;border:1px solid #d5dce5;border-radius:8px;padding:12px}ul{padding-left:18px;margin:0}form{display:flex;gap:8px;margin-top:18px}button{font:inherit;font-weight:600;min-height:40px;padding:8px 18px;border-radius:7px;border:1px solid #d5dce5;cursor:pointer}.deny{color:#c34f36;border-color:#c34f36}.note{color:#536477;font-size:12px}</style></head><body><main>
 <h1>Command approval required</h1>
-<p>An agent requested approval to run the following exact command in this workspace. Approve only if you accept the stated consequence.</p>
+<p>An agent requested approval to run the following exact command in this workspace. Approve only if you accept the stated consequence. Approval records a decision; it does not run the command.</p>
 <dl>
+  <dt>Request ID</dt><dd><code>${escapeHtml(record.id)}</code></dd>
   <dt>Tool</dt><dd>${escapeHtml(record.toolName)}</dd>
   <dt>Command</dt><dd><pre>${escapeHtml(record.command)}</pre></dd>
   <dt>Working directory</dt><dd><code>${escapeHtml(record.cwd)}</code></dd>
@@ -1071,18 +1089,22 @@ ${affected}
   <dt>Category</dt><dd>${escapeHtml(record.category)}</dd>
   <dt>Reason</dt><dd>${escapeHtml(record.reason)}</dd>
   <dt>Dialect</dt><dd>${escapeHtml(record.dialect)}</dd>
+  <dt>Runtime</dt><dd>${escapeHtml(record.runtimeName)}</dd>
+  <dt>Access profile</dt><dd>${escapeHtml(record.accessProfile)}</dd>
   <dt>Expires</dt><dd>${escapeHtml(record.expiresAt)}</dd>
 </dl>
+<p>Do not assume this operation is reversible. Closing the page without a decision does not approve the request.</p>
 <form method="post" action="${escapeHtml(record.confirmPath)}">
-  <button type="submit" name="decision" value="approve">Approve</button>
+  <button type="submit" name="decision" value="approve">Approve once</button>
   <button type="submit" name="decision" value="deny" class="deny">Deny</button>
 </form>
-<p class="note">This confirmation page is served only on this machine (127.0.0.1), expires with the approval, and accepts a single decision. The confirmation link is delivered on this machine only; it is never shown to the model. Execution re-verifies these targets and refuses if any changed after approval.</p>
+<p class="note">This confirmation page is served only on this machine (127.0.0.1), expires with the approval, and accepts a single decision. The confirmation link is delivered on this machine only; it is never shown to the model. Execution requires a matching retry and re-verifies the bound targets. Approval is not evidence of execution or success.</p>
 </main></body></html>`;
 }
 
 function decidedPage(decision: "approved" | "denied"): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CodexPro Full · Command ${decision}</title></head><body><main><h1>Command ${decision}.</h1><p>Decision recorded locally. You can close this page.</p></main></body></html>`;
+  const next = decision === "approved" ? "Only an exact, still-valid retry can consume this approval." : "Do not retry this request without a new independent review.";
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CodexPro Full · Decision ${decision}</title></head><body><main><h1>Decision recorded: ${decision}.</h1><p>No command has been started by this page. ${next} You can close this page.</p></main></body></html>`;
 }
 
 function sendJson(res: import("node:http").ServerResponse, status: number, value: unknown): void {
@@ -1149,6 +1171,7 @@ export async function startApprovalConfirmationServer(approvalId: string): Promi
     if (closed) return;
     closed = true;
     if (expiryTimer) clearTimeout(expiryTimer);
+    activeConfirmationIds.delete(approvalId);
     server?.close();
     server?.closeAllConnections();
   };
@@ -1192,7 +1215,9 @@ export async function startApprovalConfirmationServer(approvalId: string): Promi
         if (req.headers.origin !== base) fail("Untrusted browser origin.", 403);
         if (!/^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers["content-type"] ?? "")) fail("Invalid confirmation request.", 403);
         const body = await readBoundedBody(req, CONFIRMATION_BODY_LIMIT);
-        const requested = new URLSearchParams(body).get("decision");
+        const decisions = new URLSearchParams(body).getAll("decision");
+        if (decisions.length !== 1) fail("Exactly one decision is required.", 400);
+        const requested = decisions[0];
         if (requested !== "approve" && requested !== "deny") fail("decision must be approve or deny.", 400);
         const outcome = requested === "approve" ? "approved" as const : "denied" as const;
         await withStateRecordLock(lockFilePath(approvalId), async assertOwned => {
@@ -1213,10 +1238,12 @@ export async function startApprovalConfirmationServer(approvalId: string): Promi
             await resolveRecordLocked(current, "denied", assertOwned);
           }
         });
-        res.on("finish", () => {
-          settle(outcome);
-          close();
-        });
+        // The decision is durable before the browser receives its response.
+        // A disconnected client must not keep an already decided request live.
+        settle(outcome);
+        if (res.destroyed) { close(); return; }
+        res.once("finish", close);
+        res.once("close", close);
         sendPage(res, 200, decidedPage(outcome));
         return;
       }
@@ -1227,10 +1254,20 @@ export async function startApprovalConfirmationServer(approvalId: string): Promi
     }
   });
   server.maxConnections = 4;
-  await new Promise<void>((resolve, reject) => {
-    server!.once("error", reject);
-    server!.listen(0, "127.0.0.1", () => resolve());
-  });
+  if (activeConfirmationIds.has(approvalId)) throw approvalError("confirmation is already open for this approval.");
+  if (activeConfirmationIds.size >= MAX_ACTIVE_APPROVAL_CONFIRMATIONS) {
+    throw approvalError("too many active local confirmation requests; resolve or allow existing requests to expire.");
+  }
+  activeConfirmationIds.add(approvalId);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.listen(0, "127.0.0.1", () => resolve());
+    });
+  } catch (error) {
+    activeConfirmationIds.delete(approvalId);
+    throw error;
+  }
   port = (server!.address() as { port: number }).port;
   base = `http://127.0.0.1:${port}`;
   expiryTimer = setTimeout(() => {

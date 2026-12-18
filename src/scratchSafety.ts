@@ -43,9 +43,8 @@ export async function createScratch(parentPath = os.tmpdir()): Promise<ScratchRe
   await assertReceipt(receipt);
   return receipt;
 }
-async function inventory(receipt: ScratchReceipt): Promise<Entry[]> {
+async function inventory(receipt: ScratchReceipt, deadline = Date.now() + MAX_MS): Promise<Entry[]> {
   await assertReceipt(receipt);
-  const deadline = Date.now() + MAX_MS;
   const found: Entry[] = [], pending = [receipt.root];
   while (pending.length) {
     if (Date.now() > deadline || found.length + pending.length > MAX_ENTRIES) fail("inventory limit exceeded");
@@ -61,6 +60,7 @@ async function inventory(receipt: ScratchReceipt): Promise<Entry[]> {
       }
     }
   }
+  if (Date.now() > deadline) fail("inventory limit exceeded");
   return found.reverse();
 }
 export async function previewScratch(receipt: ScratchReceipt) {
@@ -68,7 +68,12 @@ export async function previewScratch(receipt: ScratchReceipt) {
   return { entries: entries.length, files: entries.filter(e => !e.identity.directory).length };
 }
 export async function removeScratch(receipt: ScratchReceipt, allowedFiles?: readonly string[]) {
-  let entries = await inventory(receipt);
+  const deadline = Date.now() + MAX_MS;
+  let entries = await inventory(receipt, deadline);
+  // Keep every previously observed identity through retries. A new inventory
+  // cannot replace an old pin or make a previously removed path disposable again.
+  const known = new Map(entries.map(entry => [entry.absolute, entry.identity]));
+  const removed = new Set<string>();
   const confirmContents = () => {
     if (allowedFiles && entries.some(entry => !equalPath(entry.absolute, receipt.root) &&
         (entry.identity.directory || !allowedFiles.includes(path.relative(receipt.root, entry.absolute))))) {
@@ -76,7 +81,6 @@ export async function removeScratch(receipt: ScratchReceipt, allowedFiles?: read
     }
   };
   confirmContents();
-  const deadline = Date.now() + MAX_MS;
   // Confirm all identities before any deletion, then recheck each ancestor and
   // exact entry immediately before unlink/rmdir. Never recursively delete.
   // A fixture writer for this disposable scratch can flush AFTER inventory and
@@ -89,7 +93,10 @@ export async function removeScratch(receipt: ScratchReceipt, allowedFiles?: read
     pass += 1;
     try {
       const indexed = new Map(entries.map(entry => [entry.absolute, entry.identity]));
-      for (const entry of entries) await assertIdentity(entry.absolute, entry.identity);
+      for (const entry of entries) {
+        if (Date.now() > deadline) fail("cleanup time limit exceeded");
+        await assertIdentity(entry.absolute, entry.identity);
+      }
       for (const entry of entries) {
         for (let attempt = 0; ; attempt++) {
           if (Date.now() > deadline) fail("cleanup time limit exceeded");
@@ -102,6 +109,7 @@ export async function removeScratch(receipt: ScratchReceipt, allowedFiles?: read
           await assertIdentity(entry.absolute, entry.identity);
           try {
             if (entry.identity.directory) await fs.rmdir(entry.absolute); else await fs.unlink(entry.absolute);
+            removed.add(entry.absolute);
             break;
           } catch (error) {
             if (process.platform !== "win32" || attempt >= 7 || !["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
@@ -113,8 +121,16 @@ export async function removeScratch(receipt: ScratchReceipt, allowedFiles?: read
       const code = (error as NodeJS.ErrnoException).code;
       if ((code !== "ENOTEMPTY" && code !== "ENOENT") || Date.now() > deadline || pass >= 6) throw error;
       await new Promise(resolve => setTimeout(resolve, 150 * pass));
-      entries = await inventory(receipt);
+      entries = await inventory(receipt, deadline);
       confirmContents();
+      for (const entry of entries) {
+        const previous = known.get(entry.absolute);
+        if (removed.has(entry.absolute) || (previous && !same(previous, entry.identity))) fail("filesystem identity changed during cleanup retry");
+        if (!previous) {
+          if (known.size >= MAX_ENTRIES) fail("cumulative inventory limit exceeded");
+          known.set(entry.absolute, entry.identity);
+        }
+      }
       continue;
     }
     break;
@@ -122,32 +138,40 @@ export async function removeScratch(receipt: ScratchReceipt, allowedFiles?: read
   try { await fs.lstat(receipt.root); fail("scratch root still exists"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   await assertIdentity(receipt.parent, receipt.parentIdentity);
-  return { removed: true, entries: entries.length };
+  return { removed: true, entries: removed.size };
 }
 
 // Authority is a live server-issued receipt, not an arbitrary supplied path.
 // A restart deliberately leaves existing artifacts for reviewed recovery.
 export class ScratchRegistry {
-  private readonly entries = new Map<string, { workspace: string; receipt: ScratchReceipt; busy: boolean }>();
+  private readonly entries = new Map<string, { workspace: string; receipt: ScratchReceipt; busy: boolean; retained: boolean }>();
   private allocating = 0;
   async create(workspace: string) {
     if (this.entries.size + this.allocating >= 32) fail("too many active scratch artifacts");
     this.allocating++;
     try {
       const receipt = await createScratch();
-      this.entries.set(receipt.id, { workspace, receipt, busy: false });
+      this.entries.set(receipt.id, { workspace, receipt, busy: false, retained: false });
       return { id: receipt.id, path: receipt.root };
     } finally { this.allocating--; }
   }
   async use(workspace: string, id: string, remove: boolean) {
     const entry = this.entries.get(id);
     if (!entry || entry.workspace !== workspace || entry.busy) throw new CodexProError("Unknown, unavailable or busy scratch artifact.");
+    if (remove && entry.retained) fail("previous cleanup was interrupted; use reviewed recovery");
     entry.busy = true;
     try {
-      if (!remove) return { id, ...await previewScratch(entry.receipt) };
-      const result = await removeScratch(entry.receipt);
-      this.entries.delete(id);
-      return { id, ...result };
+      if (!remove) return { id, ...await previewScratch(entry.receipt), ...(entry.retained ? { state: "retained" as const } : {}) };
+      try {
+        const result = await removeScratch(entry.receipt);
+        this.entries.delete(id);
+        return { id, ...result };
+      } catch (error) {
+        // A fresh remove would acquire new descendant pins after an ambiguous
+        // partial mutation. Keep the receipt for inspection, not further removal.
+        entry.retained = true;
+        throw error;
+      }
     } finally { entry.busy = false; }
   }
 }

@@ -4,9 +4,9 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { GoalRecord } from "./types.js";
 import type { CodexProConfig } from "../config.js";
-import { validateAbsoluteWorkspaceRoot, sameRegularFileSnapshot } from "../guard.js";
+import { validateAbsoluteWorkspaceRoot, sameRegularFileSnapshot, captureWorkspaceRootIdentity, assertWorkspaceRootIdentity } from "../guard.js";
 import { processStartIdentity } from "../processIdentity.js";
-import { readStateJson, assertStateRecordKey } from "../stateRecord.js";
+import { readStateJson, assertStateRecordKey, readBoundedRegularFile, withStateRecordLock, writeStateJsonAtomic } from "../stateRecord.js";
 
 const MAX_GOAL_BYTES = 256 * 1024;
 function safeId(value: string): string {
@@ -15,7 +15,7 @@ function safeId(value: string): string {
 }
 function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
 async function delay(ms: number): Promise<void> { await new Promise((resolve) => setTimeout(resolve, ms)); }
 const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
@@ -147,17 +147,20 @@ export class GoalStore {
   }
 
   async update(id: string, mutate: (record: GoalRecord) => GoalRecord | Promise<GoalRecord>, assertOwnership?: () => Promise<void>): Promise<GoalRecord> {
-    return this.withRecordLock(id, async () => {
+    return this.withRecordLock(id, async (assertEditOwned) => {
+      const assertOwned = async () => { await assertEditOwned(); if (assertOwnership) await assertOwnership(); };
       // A running scheduler writes only while its claim is current, so a replaced execution
       // never overwrites the state of the one that superseded it.
-      if (assertOwnership) await assertOwnership();
+      await assertOwned();
       const current = await this.require(id);
       const next = await mutate(structuredClone(current));
-      if (assertOwnership) await assertOwnership();
+      await assertOwned();
       assertStateRecordKey(next, current.id, current.workspaceId);
       if (next.workspaceRoot !== current.workspaceRoot || next.workspaceRootIdentity !== current.workspaceRootIdentity) throw new Error("Goal workspace identity cannot change during update.");
       next.updatedAt = new Date().toISOString();
-      return this.save(next);
+      await writeStateJsonAtomic(this.recordPath(id), next, MAX_GOAL_BYTES, assertOwned);
+      try { await this.prune(); } catch (error) { throw new Error(`Goal ${id} record was persisted, but pruning failed; reconcile before retrying.`, { cause: error }); }
+      return next;
     });
   }
 
@@ -168,9 +171,6 @@ export class GoalStore {
   }
   private lockOwner(value: unknown): GoalLockOwner {
     return value && typeof value === "object" ? value as GoalLockOwner : {};
-  }
-  private async readLockOwner(file: string): Promise<GoalLockOwner> {
-    try { return this.lockOwner(JSON.parse(await fsp.readFile(file, "utf8"))); } catch { return {}; }
   }
   // An unreadable claim is never stolen. A live PID is live unless its recorded start
   // identity no longer matches: the original owner exited and the PID was reused.
@@ -186,60 +186,126 @@ export class GoalStore {
     return current === null || current === owner.startKey;
   }
 
-  private async withRecordLock<T>(id: string, task: () => Promise<T>): Promise<T> {
-    await this.ensureDirs(); const lockDir = this.editLockDir(id); const deadline = Date.now() + this.lockTimeoutMs;
-    const startKey = this.ownStartKey(); const probed = { at: 0 };
-    for (;;) {
-      try { await fsp.mkdir(lockDir, { mode: 0o700 }); break; }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        const now = Date.now();
-        if (!this.ownerIsLive(await this.readLockOwner(path.join(lockDir, "owner.json")), probed, now)) {
-          await fsp.rm(lockDir, { recursive: true, force: true }).catch(() => undefined); continue;
+  private async withRecordLock<T>(id: string, task: (assertOwned: () => Promise<void>) => Promise<T>): Promise<T> {
+    await this.ensureDirs();
+    const lockDir = this.editLockDir(id), ownerPath = path.join(lockDir, "owner.json");
+    const admission = lockDir + ".admission";
+    const directory = { root: lockDir };
+    const deadline = Date.now() + this.lockTimeoutMs;
+    const startKey = this.ownStartKey();
+    if (!startKey) throw new Error("Goal record lock process identity is unavailable.");
+    // Only short admission/release transactions are serialized; the actual
+    // record mutation runs under the independently attested edit claim.
+    let claim: { identity: string; stat: fs.BigIntStats } | undefined;
+    const assertClaim = async (identity: string, stat: fs.BigIntStats) => {
+      assertWorkspaceRootIdentity(directory, identity);
+      const entries = await fsp.readdir(lockDir);
+      if (entries.length !== 1 || entries[0] !== "owner.json" || stat.nlink !== 1n ||
+          !sameRegularFileSnapshot(stat, await fsp.lstat(ownerPath, { bigint: true })))
+        throw new GoalOwnershipLostError(id);
+      assertWorkspaceRootIdentity(directory, identity);
+    };
+    const removeClaim = async (identity: string, stat: fs.BigIntStats, verify: () => Promise<void>) => {
+      await verify();
+      await assertClaim(identity, stat);
+      await fsp.unlink(ownerPath);
+      await verify();
+      assertWorkspaceRootIdentity(directory, identity);
+      await fsp.rmdir(lockDir); // Never recursively remove an unverified claim.
+    };
+    while (!claim) {
+      claim = await withStateRecordLock(admission, async verify => {
+        await verify();
+        try { await fsp.mkdir(lockDir, { mode: 0o700 }); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          let snapshot: { bytes: Buffer; stat: fs.BigIntStats }, identity: string, owner: GoalLockOwner;
+          try {
+            identity = captureWorkspaceRootIdentity(directory);
+            snapshot = await readBoundedRegularFile(ownerPath, 16_384);
+            owner = this.lockOwner(JSON.parse(snapshot.bytes.toString("utf8")));
+          } catch { return undefined; }
+          if (!Number.isInteger(owner.pid) || owner.pid! <= 0 || typeof owner.startKey !== "string" ||
+              !owner.startKey || !Number.isFinite(Date.parse(owner.at ?? "")) ||
+              this.ownerIsLive(owner, { at: 0 }, Date.now())) return undefined;
+          await removeClaim(identity, snapshot.stat, verify);
+          await verify();
+          await fsp.mkdir(lockDir, { mode: 0o700 });
         }
-        if (now >= deadline) throw new Error(`Goal record lock is busy: ${id}`);
+        const identity = captureWorkspaceRootIdentity(directory);
+        const handle = await fsp.open(ownerPath, "wx", 0o600);
+        let stat: fs.BigIntStats;
+        try {
+          await handle.writeFile(JSON.stringify({ pid: process.pid, at: new Date().toISOString(), startKey, nonce: randomBytes(16).toString("hex") }));
+          await handle.sync();
+          stat = await handle.stat({ bigint: true });
+        } finally { await handle.close(); }
+        await verify();
+        await assertClaim(identity, stat);
+        return { identity, stat };
+      });
+      if (!claim) {
+        if (Date.now() >= deadline) throw new Error(`Goal record lock is busy: ${id}`);
         await delay(25);
       }
     }
+    const owned = claim;
+    const assertOwned = () => assertClaim(owned.identity, owned.stat);
+    const release = () => withStateRecordLock(admission, verify => removeClaim(owned.identity, owned.stat, verify));
+    let result: T;
     try {
-      await fsp.writeFile(path.join(lockDir, "owner.json"), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), ...(startKey ? { startKey } : {}) }), { mode: 0o600 });
-    } catch (error) { await fsp.rm(lockDir, { recursive: true, force: true }).catch(() => undefined); throw error; }
-    try { return await task(); } finally { await this.releaseRecordLock(lockDir); }
-  }
-  private async releaseRecordLock(lockDir: string): Promise<void> {
-    // Only the recorded owner removes its claim; a replaced claim belongs to its new owner.
-    const owner = await this.readLockOwner(path.join(lockDir, "owner.json"));
-    if (owner.pid !== process.pid || (owner.startKey ?? null) !== (this.selfStartKey ?? null)) return;
-    await fsp.rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+      await assertOwned();
+      result = await task(assertOwned);
+    } catch (error) {
+      try { await release(); }
+      catch (cleanup) { if (error instanceof Error && error.cause === undefined) error.cause = cleanup; }
+      throw error;
+    }
+    try { await release(); }
+    catch (error) { throw new Error(`Goal ${id} record update completed, but lock release could not be verified; reconcile persisted state before retrying.`, { cause: error }); }
+    return result;
   }
 
   async acquireScheduler(id: string): Promise<GoalSchedulerClaim> {
-    await this.ensureDirs(); const target = this.schedulerLockPath(id);
+    await this.ensureDirs();
+    const target = this.schedulerLockPath(id);
+    return withStateRecordLock(`${target}.admission`, verify => this.acquireSchedulerLocked(id, verify));
+  }
+
+  private async acquireSchedulerLocked(id: string, verify: () => Promise<void>): Promise<GoalSchedulerClaim> {
+    const target = this.schedulerLockPath(id);
     const startKey = this.ownStartKey();
+    if (!startKey) throw new Error("Goal scheduler process identity is unavailable.");
     const claimText = `${JSON.stringify({ pid: process.pid, at: new Date().toISOString(), ...(startKey ? { startKey } : {}) })}\n`;
-    for (;;) {
-      let handle: Awaited<ReturnType<typeof fsp.open>>;
-      try { handle = await fsp.open(target, "wx", 0o600); }
-      catch (error) {
-        const code = (error as NodeJS.ErrnoException).code ?? "";
-        if (code !== "EEXIST" && !(process.platform === "win32" && WINDOWS_RENAME_RETRY_CODES.has(code))) throw error;
-        const content = await fsp.readFile(target, "utf8").then((text) => text, () => "");
-        const now = Date.now();
-        let owner: GoalLockOwner | undefined;
-        try { owner = this.lockOwner(JSON.parse(content)); } catch { owner = undefined; }
-        // A claim whose owner cannot be read is either still being written or abandoned;
-        // only its age tells those apart, so a fresh one is never stolen.
-        const live = owner === undefined || typeof owner.pid !== "number"
-          ? await fsp.stat(target).then((stat) => now - stat.mtimeMs < LOCK_IDENTITY_GRACE_MS, () => true)
-          : this.ownerIsLive(owner, { at: 0 }, now);
-        if (live) throw new Error(`Goal scheduler already has a live owner: ${id}`);
-        await fsp.rm(target, { force: true });
-        continue;
-      }
-      try { await handle.writeFile(claimText, "utf8"); await handle.sync(); } finally { await handle.close(); }
-      break;
+    await verify();
+    let handle: Awaited<ReturnType<typeof fsp.open>>;
+    try { handle = await fsp.open(target, "wx", 0o600); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (code !== "EEXIST" && !(process.platform === "win32" && WINDOWS_RENAME_RETRY_CODES.has(code))) throw error;
+      const snapshot = await readBoundedRegularFile(target, 16_384);
+      let owner: GoalLockOwner | undefined;
+      try { owner = this.lockOwner(JSON.parse(snapshot.bytes.toString("utf8"))); } catch { owner = undefined; }
+      // Age alone never establishes abandonment. Serialize recovery with other
+      // cooperating contenders and revalidate the exact observed file.
+      const live = !owner || !Number.isInteger(owner.pid) || owner.pid! <= 0 ||
+        typeof owner.startKey !== "string" || !owner.startKey || !Number.isFinite(Date.parse(owner.at ?? "")) ||
+        this.ownerIsLive(owner, { at: 0 }, Date.now());
+      if (live || snapshot.stat.nlink !== 1n) throw new Error(`Goal scheduler already has a live owner or unverified claim: ${id}`);
+      await verify();
+      if (!sameRegularFileSnapshot(snapshot.stat, await fsp.lstat(target, { bigint: true }))) throw new GoalOwnershipLostError(id);
+      await fsp.unlink(target);
+      await verify();
+      handle = await fsp.open(target, "wx", 0o600);
     }
-    const owned = await fsp.lstat(target, { bigint: true });
+    let owned: fs.BigIntStats;
+    try {
+      await handle.writeFile(claimText, "utf8");
+      await handle.sync();
+      owned = await handle.stat({ bigint: true });
+    } finally { await handle.close(); }
+    await verify();
+    if (owned.nlink !== 1n || !sameRegularFileSnapshot(owned, await fsp.lstat(target, { bigint: true }))) throw new GoalOwnershipLostError(id);
     const stillOwned = async (): Promise<fs.BigIntStats | null> => {
       const current = await fsp.lstat(target, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null; throw error;
@@ -249,16 +315,26 @@ export class GoalStore {
     };
     return Object.assign(async () => {
       // Only the owner removes its claim; a replaced claim belongs to the execution that now holds it.
-      if (await stillOwned().catch(() => null)) await fsp.unlink(target);
+      await withStateRecordLock(`${target}.admission`, async verifyRelease => {
+        await verifyRelease();
+        if (await stillOwned()) await fsp.unlink(target);
+      });
     }, { assertOwned: async () => {
       if (!(await stillOwned())) throw new GoalOwnershipLostError(id);
     } });
   }
 
   async schedulerOwnerAlive(id: string): Promise<boolean> {
-    const owner = await this.readLockOwner(this.schedulerLockPath(id));
-    if (typeof owner.pid !== "number") return false;
-    return this.ownerIsLive(owner, { at: 0 }, Date.now());
+    const target = this.schedulerLockPath(id);
+    try {
+      const owner = this.lockOwner(await readStateJson(target, 16_384));
+      if (!Number.isInteger(owner.pid) || owner.pid! <= 0 || !owner.startKey ||
+          !Number.isFinite(Date.parse(owner.at ?? ""))) return true;
+      return this.ownerIsLive(owner, { at: 0 }, Date.now());
+    } catch (error) {
+      // Missing is distinct from unreadable or otherwise unverified.
+      return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    }
   }
 
   private async prune(): Promise<void> {

@@ -20,10 +20,11 @@ import {
   createHookCommandApproval,
   denyApproval,
   expireSweep,
+  MAX_ACTIVE_APPROVAL_CONFIRMATIONS,
   startApprovalConfirmationServer
 } from "../dist/approvalOps.js";
 import { captureDirectoryIdentity, captureFileObjectIdentity, captureWorkspaceRootIdentity } from "../dist/guard.js";
-import { fixtureDir } from "./smoke-fixtures.mjs";
+import { fixtureDir, removeFixtureLink } from "./smoke-fixtures.mjs";
 
 const base = await fixtureDir("codexpro-approvals-");
 const home = path.join(base, "home");
@@ -81,6 +82,10 @@ try {
   const consumed = await consumeApproval(approval.approvalId, binding);
   assert.equal(consumed.outcome, "approved");
   assert.equal(consumed.confirmToken, undefined, "resolved records must not retain the confirmation token");
+  assert.equal(Object.hasOwn(consumed, "confirmPath"), false, "resolved records must not retain the credential-bearing confirmation path");
+  const consumedRaw = await readStateJson(path.join(home, "approvals", "resolved", `${approval.approvalId}.json`), 1_048_576);
+  assert.equal(Object.hasOwn(consumedRaw, "confirmToken"), false);
+  assert.equal(Object.hasOwn(consumedRaw, "confirmPath"), false);
   await assert.rejects(() => consumeApproval(approval.approvalId, binding), /already approved/, "replay must fail");
   await assert.rejects(() => assertApprovalConsumable(approval.approvalId, binding), /already approved/);
 
@@ -96,6 +101,8 @@ try {
   await assert.rejects(() => assertApprovalConsumable(id, { ...binding, cwd: path.join(base, "other-root") }), /working directory does not match/);
   await assert.rejects(() => assertApprovalConsumable(id, { ...binding, executionArguments: { timeoutMs: 45000, sessionId: null } }), /execution arguments do not match/);
   await assert.rejects(() => assertApprovalConsumable(id, { ...binding, targets: [{ ...markerTarget, path: path.join(root, "other.txt") }] }), /bound target identities do not match/);
+  // Case-only spelling changes cannot substitute a different reviewed target.
+  await assert.rejects(() => assertApprovalConsumable(id, { ...binding, targets: [{ ...markerTarget, path: path.join(root, "Marker.txt") }] }), /bound target identities do not match/);
 
   const policyBound = await createHookCommandApproval({ ...createInput, policySha256: policyFingerprint });
   await assertApprovalConsumable(policyBound.approvalId, { ...binding, policySha256: policyFingerprint });
@@ -205,7 +212,9 @@ try {
     assert(page.includes("draft.txt"), "the page must show the actual affected path");
     assert(page.includes("shell_wrapper"));
     assert(page.includes("Wrapped shell command needs review."));
-    assert(page.includes("Approve") && page.includes("Deny"));
+    assert(page.includes("Approve once") && page.includes("Deny"));
+    assert(page.includes("native-bash") && page.includes("Access profile"));
+    assert(page.includes("Approval records a decision; it does not run the command."));
     const wrongToken = await fetch(`${new URL(session.url).origin}/approvals/${pageApproval.approvalId}/confirm/${"0".repeat(32)}`);
     assert.equal(wrongToken.status, 404, "a wrong token must not disclose the page");
     const noOrigin = await postDecision(session, "approve", { includeOrigin: false });
@@ -213,6 +222,7 @@ try {
     const decided = await postDecision(session, "approve");
     assert.equal(decided.status, 200);
     assert.equal(await session.decision, "approved");
+    assert.ok(decided.text.includes("No command has been started by this page."));
   } finally {
     session.close();
   }
@@ -260,6 +270,24 @@ try {
   await assertApprovalConsumable(undecided.approvalId, pinBinding);
   await denyApproval(undecided.approvalId);
 
+  console.log("[approvals] native identity rejects linked approval paths");
+  const identityDir = path.join(root, "identity-real");
+  const identityAlias = path.join(root, "identity-alias");
+  const identityFile = path.join(identityDir, "witness.txt");
+  await fs.mkdir(identityDir);
+  await fs.writeFile(identityFile, "identity witness", { flag: "wx" });
+  const originalIdentity = captureFileObjectIdentity(identityFile);
+  await fs.symlink(identityDir, identityAlias, process.platform === "win32" ? "junction" : "dir");
+  try {
+    assert.throws(() => captureFileObjectIdentity(path.join(identityAlias, "witness.txt")), /identity|linked/i,
+      "approval binding must reject a file reached through a linked ancestor");
+    assert.throws(() => captureDirectoryIdentity(identityAlias), /identity|linked/i);
+    assert.equal(captureFileObjectIdentity(identityFile), originalIdentity);
+    assert.equal(await fs.readFile(identityFile, "utf8"), "identity witness");
+  } finally {
+    await removeFixtureLink(base, "workspace/identity-alias", identityDir);
+  }
+
   console.log("[approvals] directory identity pinning voids on replacement");
   const dirTargetPath = path.join(root, "pinned-dir");
   await fs.mkdir(dirTargetPath, { recursive: true });
@@ -275,6 +303,94 @@ try {
   const dirVoided = await readStateJson(path.join(home, "approvals", "resolved", `${dirApproval.approvalId}.json`), 1_048_576);
   assert.equal(dirVoided.outcome, "denied");
   assert.equal(dirVoided.voidReason, "target modified since approval");
+
+  console.log("[approvals] malformed record identity, decision form and concurrent consumption");
+  const malformed = await createHookCommandApproval(createInput);
+  const malformedFile = path.join(home, "approvals", "pending", `${malformed.approvalId}.json`);
+  const malformedLock = path.join(home, "approvals", "locks", `${malformed.approvalId}.lock`);
+  await withStateRecordLock(malformedLock, async assertOwned => {
+    const raw = await readStateJson(malformedFile, 1_048_576);
+    await writeStateJsonAtomic(malformedFile, { ...raw, id: `appr_${randomUUID()}` }, 1_048_576, assertOwned);
+  });
+  const malformedRejected = await assertApprovalConsumable(malformed.approvalId, binding).then(() => false, () => true);
+
+  const ambiguous = await createHookCommandApproval(createInput);
+  const ambiguousSession = await startApprovalConfirmationServer(ambiguous.approvalId);
+  let ambiguousStatus;
+  try {
+    const response = await postDecision(ambiguousSession, "approve&decision=deny");
+    ambiguousStatus = response.status;
+  } finally {
+    ambiguousSession.close();
+  }
+  const concurrent = await createHookCommandApproval(createInput);
+  await pageApprove(concurrent.approvalId);
+  const outcomes = await Promise.allSettled([
+    consumeApproval(concurrent.approvalId, binding),
+    consumeApproval(concurrent.approvalId, binding)
+  ]);
+  assert.equal(outcomes.filter(result => result.status === "fulfilled").length, 1);
+  assert.equal(outcomes.filter(result => result.status === "rejected").length, 1);
+  assert.deepEqual({ malformedRejected, ambiguousStatus }, { malformedRejected: true, ambiguousStatus: 400 });
+
+  console.log("[approvals] decision marker integrity and expiry during target revalidation");
+  const missingTimestamp = await createHookCommandApproval(createInput);
+  await withStateRecordLock(path.join(home, "approvals", "locks", missingTimestamp.approvalId + ".lock"), async assertOwned => {
+    const file = path.join(home, "approvals", "pending", missingTimestamp.approvalId + ".json");
+    const raw = await readStateJson(file, 1_048_576);
+    await writeStateJsonAtomic(file, { ...raw, decision: "approved" }, 1_048_576, assertOwned);
+  });
+  const missingTimestampRejected = await assertApprovalConsumable(missingTimestamp.approvalId, binding).then(() => false, () => true);
+
+  const expiryRace = await createHookCommandApproval(pinInput);
+  await pageApprove(expiryRace.approvalId);
+  const expiryAt = Date.now() + 2500;
+  await withStateRecordLock(path.join(home, "approvals", "locks", expiryRace.approvalId + ".lock"), async assertOwned => {
+    const file = path.join(home, "approvals", "pending", expiryRace.approvalId + ".json");
+    const raw = await readStateJson(file, 1_048_576);
+    await writeStateJsonAtomic(file, { ...raw, expiresAt: new Date(expiryAt).toISOString() }, 1_048_576, assertOwned);
+  });
+  const originalOpen = fs.open;
+  let reachedTarget = false;
+  let expiredDuringValidation;
+  try {
+    fs.open = async (...args) => {
+      if (args[0] === pinTargetPath && args[1] === "r") {
+        reachedTarget = true;
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, expiryAt - Date.now()) + 25));
+      }
+      return originalOpen(...args);
+    };
+    expiredDuringValidation = await consumeApproval(expiryRace.approvalId, pinBinding).then(() => false, error => /expired/.test(error.message));
+  } finally { fs.open = originalOpen; }
+  assert.equal(reachedTarget, true, "the fixture must cross expiry during actual file-pin verification");
+  const expiryResolved = await readStateJson(path.join(home, "approvals", "resolved", expiryRace.approvalId + ".json"), 1_048_576);
+  assert.deepEqual({ missingTimestampRejected, expiredDuringValidation, outcome: expiryResolved.outcome }, { missingTimestampRejected: true, expiredDuringValidation: true, outcome: "expired" });
+  assert.equal(await fs.readFile(pinTargetPath, "utf8"), "v1");
+
+  const oneListener = await createHookCommandApproval(createInput);
+  const listener = await startApprovalConfirmationServer(oneListener.approvalId);
+  try { await assert.rejects(() => startApprovalConfirmationServer(oneListener.approvalId), /already open/); }
+  finally { listener.close(); }
+  const reopened = await startApprovalConfirmationServer(oneListener.approvalId);
+  reopened.close();
+  await denyApproval(oneListener.approvalId);
+
+  console.log("[approvals] bounded live confirmation listeners");
+  const openListeners = [];
+  let overflow;
+  try {
+    for (let i = 0; i < MAX_ACTIVE_APPROVAL_CONFIRMATIONS; i++) {
+      const request = await createHookCommandApproval(createInput);
+      openListeners.push(await startApprovalConfirmationServer(request.approvalId));
+    }
+    overflow = await createHookCommandApproval(createInput);
+    await assert.rejects(() => startApprovalConfirmationServer(overflow.approvalId), /too many active local confirmation requests/);
+    openListeners.pop().close();
+    openListeners.push(await startApprovalConfirmationServer(overflow.approvalId));
+  } finally {
+    for (const openListener of openListeners) openListener.close();
+  }
 
   console.log("[approvals] an approval survives process restart and consumes exactly once");
   const restart = await createHookCommandApproval(createInput);

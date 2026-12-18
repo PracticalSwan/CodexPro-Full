@@ -184,6 +184,8 @@ export async function writeStateJsonAtomic(target: string, value: unknown, maxBy
       if (before ? !current || !sameRegularFileSnapshot(before, current) : current !== null) {
         throw new Error("State record destination changed; reconcile before retrying.");
       }
+      // Re-attest after the final destination observation, not before its await.
+      await assertOwned();
       try { await fsp.rename(temp, target); break; }
       catch (error) {
         if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "") || Date.now() >= deadline) throw error;
@@ -191,8 +193,10 @@ export async function writeStateJsonAtomic(target: string, value: unknown, maxBy
       }
     }
   } catch (error) {
-    await assertOwned();
-    if (owned && sameRegularFileSnapshot(owned, await fsp.lstat(temp, { bigint: true }))) await fsp.unlink(temp);
+    try {
+      await assertOwned();
+      if (owned && sameRegularFileSnapshot(owned, await fsp.lstat(temp, { bigint: true }))) await fsp.unlink(temp);
+    } catch (cleanupError) { attachCleanupError(error, cleanupError); }
     throw error;
   }
 }
