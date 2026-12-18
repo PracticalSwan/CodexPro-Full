@@ -195,6 +195,18 @@ export class OperationStore {
   }
 
   private async prune(workspaceId: string, savedId: string, assertOwned: () => Promise<void>): Promise<void> {
+    // Cheap pre-check: eviction is only possible when the workspace holds
+    // more receipts than the cap, so skip the full inventory (a readdir plus
+    // a read/parse of every receipt) while at or under it. Terminal receipts
+    // can never exceed the total file count, so the outcome is identical.
+    const dir = this.workspaceDir(workspaceId);
+    let names: string[];
+    try { names = await fsp.readdir(dir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    if (names.filter(name => name.endsWith(".json")).length <= this.maxReceipts) return;
     // Never evict unfinished evidence. The terminal limit is independent of
     // started receipts (which may represent interrupted, uncertain mutations).
     const receipts = (await this.list(workspaceId)).filter(receipt => receipt.state !== "started");

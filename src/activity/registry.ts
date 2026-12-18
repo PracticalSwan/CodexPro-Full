@@ -8,10 +8,7 @@ export class ActivityRegistry {
 
   append(input: ActivityInput): Promise<ActivityRecord> {
     const previous = this.tails.get(input.workspaceId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(async () => {
-      const sequence = (await this.store.lastSequence(input.workspaceId)) + 1;
-      return this.store.append({ ...input, sequence, timestamp: new Date().toISOString() });
-    });
+    const next = previous.catch(() => undefined).then(() => this.store.appendNext(input.workspaceId, input));
     this.tails.set(input.workspaceId, next);
     return next.finally(() => {
       if (this.tails.get(input.workspaceId) === next) this.tails.delete(input.workspaceId);
