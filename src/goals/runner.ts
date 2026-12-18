@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { hasExpandedNativeAccess, type CodexProConfig } from "../config.js";
 import { PathGuard, captureWorkspaceRootIdentity, assertWorkspaceRootIdentity, bindWorkspaceRootIdentity, validateAbsoluteWorkspaceRoot, type Workspace } from "../guard.js";
-import { runBash } from "../bashOps.js";
+import { runBash, verifiedNormalExit } from "../bashOps.js";
+import { restrictedWorkerEnvironment } from "../workerEnv.js";
 import { runChecks } from "../checksOps.js";
 import { OperationStore } from "../operations/store.js";
 import { OperationManager } from "../operations/manager.js";
@@ -71,12 +72,7 @@ function runtimeForGoal(config:CodexProConfig,isolationRoot:string):CodexProConf
 }
 
 function workerEnv():NodeJS.ProcessEnv{
-  const names=["PATH","Path","SystemRoot","WINDIR","ComSpec","PATHEXT","TEMP","TMP","HOME","USERPROFILE","LOCALAPPDATA","APPDATA","ProgramFiles","ProgramFiles(x86)","ProgramW6432","ProgramData","CommonProgramFiles","CommonProgramFiles(x86)","CommonProgramW6432"];
-  const normalize=(name:string)=>process.platform==="win32"?name.toUpperCase():name;
-  const allow=new Set(names.map(normalize));
-  const env:NodeJS.ProcessEnv={NO_COLOR:"1"};
-  for(const [key,value] of Object.entries(process.env)) if(value!==undefined&&allow.has(normalize(key))) env[key]=value;
-  return env;
+  return restrictedWorkerEnvironment({NO_COLOR:"1"});
 }
 
 function launchWorker(store:GoalStore,id:string):void{
@@ -183,7 +179,7 @@ export function createGoalTaskExecutor(config:CodexProConfig,store:GoalStore,goa
       );
       const result=execution.result;
       if(!result) return replayedVerification(execution.receipt,"command");
-      return {ok:result.exitObserved&& !result.cleanupUnverified&&result.exitCode===0&&result.terminationReason==="normal",summary:result.exitObserved&&!result.cleanupUnverified?`exit ${result.exitCode}; ${result.terminationReason}`:`exit or cleanup unverified; ${result.terminationReason}; reconcile before retrying`,operationId:execution.receipt.id,durationMs:result.durationMs,exitCode:result.exitCode,...(result.safetyAdvisories?{safetyAdvisories:result.safetyAdvisories}:{})};
+      return {ok:verifiedNormalExit(result),summary:result.exitObserved&&!result.cleanupUnverified?`exit ${result.exitCode}; ${result.terminationReason}`:`exit or cleanup unverified; ${result.terminationReason}; reconcile before retrying`,operationId:execution.receipt.id,durationMs:result.durationMs,exitCode:result.exitCode,...(result.safetyAdvisories?{safetyAdvisories:result.safetyAdvisories}:{})};
     }
     const execution=await operations.execute(
       {kind:"goal_task_check",idempotencyKey:`${goal.id}:${task.id}`,intent:{checkId:task.checkId,timeoutMs:config.maxOperationDurationMs}},

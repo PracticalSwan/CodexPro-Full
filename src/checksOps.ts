@@ -3,7 +3,7 @@ import path from "node:path";
 import type { CodexProConfig } from "./config.js";
 import { classifyExecutionHint, executionHintPublic } from "./executionGuidance.js";
 import { CodexProError, type PathGuard, type Workspace } from "./guard.js";
-import { runBash } from "./bashOps.js";
+import { runBash, verifiedNormalExit } from "./bashOps.js";
 import type { SafetyAdvisory } from "./fullAccessSafety.js";
 import { discoverVerificationCommands, reviewWorkspaceChanges } from "./analysis/impact.js";
 import type { ChangeAnalysis } from "./analysis/types.js";
@@ -145,7 +145,7 @@ export async function runChecks(request: {
     results.push({
       check, exitCode: result.exitCode, signal: result.signal, durationMs: result.durationMs, terminationReason: result.terminationReason,
       exitObserved: result.exitObserved, cleanupUnverified: result.cleanupUnverified,
-      ok: result.exitObserved && !result.cleanupUnverified && result.exitCode === 0 && result.terminationReason === "normal",
+      ok: verifiedNormalExit(result),
       ...(result.safetyAdvisories ? { safetyAdvisories: result.safetyAdvisories } : {}),
       structured: normalizeStructuredFailurePaths(parseTestOutput(check.framework, result.stdout, result.stderr, request.config.maxCheckOutputBytes), request.workspace.root)
     });

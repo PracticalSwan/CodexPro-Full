@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { processStartIdentity } from "../processIdentity.js";
+import { captureStartIdentity, processIsGone, processStartIdentity } from "../processIdentity.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { redactSensitiveText } from "../redact.js";
@@ -59,7 +59,21 @@ async function runOne(event: HookEvent, root: string, command: HookCommand, requ
       detached: process.platform !== "win32"
     });
     const pid = child.pid;
-    const identity = pid ? processStartIdentity(pid) : null;
+    // The spawn-time capture retries in the background (transient probe
+    // failures are normal under load); the interrupt path below additionally
+    // resolves the identity with a bounded wait before refusing termination.
+    const identityState: { identity?: string | null } = {};
+    if (pid) captureStartIdentity(pid, identityState);
+    const resolveIdentity = async (): Promise<string | null> => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (identityState.identity) return identityState.identity;
+        const value = pid ? processStartIdentity(pid) : null;
+        if (value) { identityState.identity = value; return value; }
+        if (!pid || processIsGone(pid)) return null;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      return identityState.identity ?? null;
+    };
     const finish = (exitCode: number | null, reason?: string) => {
       if (settled) return;
       settled = true;
@@ -81,22 +95,28 @@ async function runOne(event: HookEvent, root: string, command: HookCommand, requ
       if (interruption || settled) return;
       interruption = reason;
       clearTimeout(timer);
-      if (!exitObserved && pid) {
-        const pending = interruptedHooks.get(root) ?? new Set();
-        pending.add(child);
-        interruptedHooks.set(root, pending);
-        if (identity && child.pid === pid && child.exitCode === null && child.signalCode === null && processStartIdentity(pid) === identity) {
-          try { terminateHostProcessTree(child, "SIGKILL"); }
-          catch { cleanupReason = "Hook termination request failed."; }
-        } else cleanupReason = "Hook termination refused: live spawn identity could not be verified.";
-      }
-      if (exitObserved) {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        finish(child.exitCode, interruption);
-      } else {
-        grace = setTimeout(() => finish(null, interruption), 5_000);
-      }
+      void (async () => {
+        if (!exitObserved && pid) {
+          const pending = interruptedHooks.get(root) ?? new Set();
+          pending.add(child);
+          interruptedHooks.set(root, pending);
+          const identity = await resolveIdentity();
+          // The child may have exited while the identity was being resolved;
+          // its exit path has already finished the result in that case.
+          if (settled) return;
+          if (identity && child.pid === pid && child.exitCode === null && child.signalCode === null && processStartIdentity(pid) === identity) {
+            try { terminateHostProcessTree(child, "SIGKILL"); }
+            catch { cleanupReason = "Hook termination request failed."; }
+          } else cleanupReason = "Hook termination refused: live spawn identity could not be verified.";
+        }
+        if (exitObserved) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode, interruption);
+        } else {
+          grace = setTimeout(() => finish(null, interruption), 5_000);
+        }
+      })();
     };
     const collect = (kind: "stdout" | "stderr", chunk: Buffer) => {
       if (settled || interruption) return;

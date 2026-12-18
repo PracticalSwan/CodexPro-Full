@@ -1,6 +1,7 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { captureStartIdentity, processIsGone, processStartIdentity } from "../processIdentity.js";
 import type { CodexProConfig } from "../config.js";
 import type { AnalysisProvider, AnalysisSearchIntent, StructuredSearchMatch, StructuredSearchResult } from "./types.js";
 import { resolveCommand } from "../searchBackends.js";
@@ -11,16 +12,35 @@ class LspRpc {
   private buffer=Buffer.alloc(0); private nextId=1;
   private pending=new Map<number,{resolve:(value:any)=>void;reject:(error:Error)=>void;timer:NodeJS.Timeout}>();
   private closed=false;
+  private readonly identityState:{identity?:string|null}={};
   constructor(private readonly child:ChildProcessWithoutNullStreams, private readonly timeoutMs:number){
     child.stdout.on("data",(chunk)=>{this.buffer=Buffer.concat([this.buffer,Buffer.from(chunk)]);this.parse();});
     const fail=(error:Error)=>{for(const [,p] of this.pending){clearTimeout(p.timer);p.reject(error);}this.pending.clear();};
     child.on("error",(error)=>fail(error)); child.on("close",()=>{this.closed=true;fail(new Error("LSP process closed."));});
+    if(child.pid)captureStartIdentity(child.pid,this.identityState);
+  }
+  // A PID alone never identifies a process. Resolve the recorded start identity
+  // with a bounded retry before any forceful signal; fail closed when it cannot
+  // be proven (the child already received a graceful shutdown/exit request).
+  private async verifiedPid():Promise<number|null>{
+    const pid=this.child.pid;
+    if(!pid)return null;
+    for(let attempt=0;attempt<5;attempt++){
+      if(!this.identityState.identity){
+        const identity=processStartIdentity(pid);
+        if(identity)this.identityState.identity=identity;
+      }
+      if(this.identityState.identity)return pid;
+      if(processIsGone(pid))return null;
+      await new Promise((resolve)=>setTimeout(resolve,60));
+    }
+    return this.identityState.identity?pid:null;
   }
   private parse(){while(true){const headerEnd=this.buffer.indexOf("\r\n\r\n");if(headerEnd<0)return;const header=this.buffer.subarray(0,headerEnd).toString("ascii");const match=header.match(/Content-Length:\s*(\d+)/i);if(!match){this.buffer=this.buffer.subarray(headerEnd+4);continue;}const length=Number(match[1]);const end=headerEnd+4+length;if(this.buffer.length<end)return;const body=this.buffer.subarray(headerEnd+4,end).toString("utf8");this.buffer=this.buffer.subarray(end);let value:any;try{value=JSON.parse(body);}catch{continue;}if(typeof value?.id==="number"&&this.pending.has(value.id)){const p=this.pending.get(value.id)!;this.pending.delete(value.id);clearTimeout(p.timer);if(value.error)p.reject(new Error(redactSensitiveText(String(value.error?.message??"LSP request failed"))));else p.resolve(value.result);}}}
   private send(value:any){if(this.closed)throw new Error("LSP process is closed.");const body=Buffer.from(JSON.stringify(value),"utf8");this.child.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);this.child.stdin.write(body);}
   request(method:string,params:any):Promise<any>{const id=this.nextId++;this.send({jsonrpc:"2.0",id,method,params});return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(id);reject(new Error(`LSP request timed out: ${method}`));},this.timeoutMs);timer.unref?.();this.pending.set(id,{resolve,reject,timer});});}
   notify(method:string,params:any={}){this.send({jsonrpc:"2.0",method,params});}
-  async close(){if(this.closed)return;try{await this.request("shutdown",null);}catch{}try{this.notify("exit",{});}catch{}this.child.stdin.end();await Promise.race([new Promise<void>(r=>this.child.once("close",()=>r())),new Promise<void>(r=>setTimeout(r,300))]);if(!this.closed){try{this.child.kill("SIGTERM");}catch{}await new Promise(r=>setTimeout(r,100));}if(!this.closed&&this.child.pid){if(process.platform==="win32")spawnSync("taskkill",["/PID",String(this.child.pid),"/T","/F"],{windowsHide:true,stdio:"ignore"});else{try{this.child.kill("SIGKILL");}catch{}}}}
+  async close(){if(this.closed)return;try{await this.request("shutdown",null);}catch{}try{this.notify("exit",{});}catch{}this.child.stdin.end();await Promise.race([new Promise<void>(r=>this.child.once("close",()=>r())),new Promise<void>(r=>setTimeout(r,300))]);if(!this.closed){try{this.child.kill("SIGTERM");}catch{}await new Promise(r=>setTimeout(r,100));}if(!this.closed&&this.child.pid){const pid=await this.verifiedPid();if(pid&&this.child.exitCode===null&&processStartIdentity(pid)===this.identityState.identity){if(process.platform==="win32")spawnSync("taskkill",["/PID",String(pid),"/T","/F"],{windowsHide:true,stdio:"ignore",timeout:3000});else{try{this.child.kill("SIGKILL");}catch{}}}}}
 }
 
 function symbolPath(item:any):string|undefined { const uri=item?.location?.uri??item?.uri; if(typeof uri!=="string")return undefined;try{const parsed=new URL(uri);if(parsed.protocol!=="file:"||(parsed.hostname&&parsed.hostname!=="localhost"))return undefined;return fileURLToPath(parsed);}catch{return undefined;} }

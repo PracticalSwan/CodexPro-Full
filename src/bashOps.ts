@@ -620,8 +620,14 @@ export function decodeBashOutput(
   return decodeBashOutputDetailed(bytes, platform, allowTrailingIncompleteUtf8, detect).text;
 }
 
-export function terminateProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
-  terminateHostProcessTree(child, signal);
+/**
+ * Verified-success predicate shared by the verification execution routes
+ * (trusted checks, Goal tasks): success requires an observed exit, verified
+ * cleanup, exit code 0 and normal termination. Any unverified part of the
+ * outcome must fail the route rather than report success.
+ */
+export function verifiedNormalExit(result: { exitObserved: boolean; cleanupUnverified: boolean; exitCode: number | null; terminationReason?: string | null }): boolean {
+  return result.exitObserved && !result.cleanupUnverified && result.exitCode === 0 && result.terminationReason === "normal";
 }
 
 export async function runBash(
