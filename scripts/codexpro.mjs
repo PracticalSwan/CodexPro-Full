@@ -1366,8 +1366,16 @@ async function runStop(argv) {
   }
   // On Windows the launcher may exit before its owned MCP server finishes teardown.
   // Wait boundedly for that child (patient enough for slow hosted runners); never
-  // signal a PID whose ownership may have changed.
-  if (!stopped || (runtimePid !== null && !waitForRecordedProcessExit(runtimePid, runtime.runtimePidStartKey, 20000))) throw new Error('Refusing to clean runtime state: an owned process is still alive.');
+  // signal a PID whose ownership may have changed. If it is still alive after the
+  // bound, keep the recovery evidence reconcilable: the tunnel path already marks
+  // this phase, and without it a re-run could never reconcile (the launcher is
+  // gone, so the plain stopped state refuses ownership it cannot prove).
+  if (!stopped || (runtimePid !== null && !waitForRecordedProcessExit(runtimePid, runtime.runtimePidStartKey, 20000))) {
+    updateSettingsJson(filePath, current => current?.pid === launcherPid && current?.pidStartKey === runtime.pidStartKey &&
+      current?.runtimeGenerationId === runtime.runtimeGenerationId && current?.root === runtime.root
+      ? {...current,phase:'cleanup_unverified',transportState:'unknown'} : undefined);
+    throw new Error('Refusing to clean runtime state: an owned process is still alive. Re-run codexpro stop to reconcile; retained recovery evidence is cleared only after every recorded process is verified gone.');
+  }
   if (runtime.tunnel === 'openai' && runtime.tunnelPid != null) {
     // Settle the recorded tunnel client; the interrupted launcher can no
     // longer stop it. Signal only after the recorded identity still matches,
