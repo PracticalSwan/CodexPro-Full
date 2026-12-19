@@ -1268,7 +1268,26 @@ for (const headless of [false,true]) {
             // reconcile once. A second refusal carries both attempts' output.
             outcome=spawnSync(process.execPath,stopArgs,{env,cwd:process.cwd(),encoding:'utf8',timeout:30000,windowsHide:true});
           }
-          if(outcome.status!==0)throw new Error('Owned headless fixture stop failed; reconcile fixture state. first='+String(stopped.stdout??'').slice(0,300)+' err='+String(stopped.stderr??'').slice(0,400)+' retry='+String(outcome.stdout??'').slice(0,300)+' err='+String(outcome.stderr??'').slice(0,400));
+          if(outcome.status!==0){
+            // Split-probe evidence for the recorded server child: raw kill(0)
+            // liveness versus the ps-based start-identity probe, plus the
+            // durable runtime record, so a hosted stop failure is diagnosable
+            // from the CI log alone (the fixture is retained for the same
+            // reason).
+            let evidence='';
+            try{
+              const recordPath=path.join(home,'runtime',createHash('sha256').update(workspace).digest('hex').slice(0,24)+'.json');
+              const recordText=await fs.readFile(recordPath,'utf8');
+              evidence+=' record='+recordText.slice(0,500);
+              const record=JSON.parse(recordText);
+              if(record.runtimePid){
+                let killAlive; try{process.kill(record.runtimePid,0);killAlive='alive';}catch(error){killAlive=error.code==='EPERM'?'alive(eperm)':'gone('+error.code+')';}
+                const {processStartIdentity}=await import('../dist/processIdentity.js');
+                evidence+=` serverPid=${record.runtimePid} killAlive=${killAlive} psIdentity=${String(processStartIdentity(record.runtimePid)??'null')}`;
+              }
+            }catch(error){ evidence+=' evidence read failed: '+(error instanceof Error?error.message:String(error)).slice(0,200); }
+            throw new Error('Owned headless fixture stop failed; reconcile fixture state. first='+String(stopped.stdout??'').slice(0,300)+' err='+String(stopped.stderr??'').slice(0,400)+' retry='+String(outcome.stdout??'').slice(0,300)+' err='+String(outcome.stderr??'').slice(0,400)+evidence);
+          }
         }
         const result=await Promise.race([exited,delay(10000).then(()=>null)]);
         if(!result)throw new Error('Owned launcher exit not observed');

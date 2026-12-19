@@ -176,12 +176,16 @@ try {
     const sidMatch = /"(S-1-[^"]+)"/.exec(sidQuery.stdout ?? '');
     const userSid = sidMatch?.[1];
     assert(userSid, `whoami /user SID is required for the grant assertion: ${(sidQuery.stderr ?? '').slice(0, 200)}`);
-    // Read the security descriptor via PowerShell Get-Acl: its SDDL is stable
-    // across Windows images, while hosted icacls /save output was observed to
-    // contain no SDDL line at all.
+    // Read the security descriptor via PowerShell Get-Acl with a minimal
+    // environment: hosted CI environments were observed to break module
+    // autoload through an inherited PSModulePath, so the system module path
+    // is set explicitly and nothing else is inherited.
     const systemPowerShell = `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
     const readSddl = (target) => {
-      const query = spawnSync(systemPowerShell, ['-NoProfile', '-NonInteractive', '-Command', `(Get-Acl -LiteralPath '${target}').Sddl`], { encoding: 'utf8' });
+      const query = spawnSync(systemPowerShell, ['-NoProfile', '-NonInteractive', '-Command', `(Get-Acl -LiteralPath '${target}').Sddl`], {
+        encoding: 'utf8', timeout: 15000,
+        env: { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows', PATH: process.env.PATH ?? '', PSModulePath: `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\Modules` }
+      });
       assert.equal(query.status, 0, `Get-Acl must succeed for ${path.basename(target)}: ${(query.stderr ?? '').slice(0, 200)}`);
       const sddl = (query.stdout ?? '').trim();
       assert(sddl.includes('D:'), `unexpected Get-Acl SDDL for ${path.basename(target)}: ${sddl.slice(0, 160)}`);

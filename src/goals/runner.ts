@@ -81,26 +81,24 @@ function launchWorker(store:GoalStore,id:string):void{
   const child=spawn(process.execPath,[worker,"--goal-dir",store.baseDir,"--goal-id",id],{
     detached:true,stdio:"ignore",windowsHide:true,env:workerEnv()
   });
-  // A failed spawn is otherwise invisible (stdio is ignored and the worker
-  // never claims): record the startup failure durably beside the runtime
-  // record so reconciliation can see why nothing claimed. Best-effort; it
-  // never changes the spawn outcome.
-  child.on("error",(error)=>{
+  // A failed spawn or abnormal exit is otherwise invisible (stdio is ignored
+  // and the worker never claims): record the failure durably beside the
+  // runtime record so reconciliation can see why nothing claimed. The
+  // worker's own startup-failure record is preserved: the launcher only
+  // merges or fills in when the worker wrote nothing. Best-effort; it never
+  // changes the spawn outcome.
+  const recordWorkerFailure = (payload: Record<string, unknown>): void => {
     try{
-      fs.mkdirSync(path.join(store.baseDir,"runtime"),{recursive:true});
-      fs.writeFileSync(path.join(store.baseDir,"runtime",`${id}.worker-error.json`),
-        JSON.stringify({at:new Date().toISOString(),error:boundedGoalError(error)}),{encoding:"utf8",mode:0o600});
+      const target = path.join(store.baseDir,"runtime",`${id}.worker-error.json`);
+      let merged: Record<string, unknown> = { at: new Date().toISOString(), ...payload };
+      try{ merged = { ...merged, ...JSON.parse(fs.readFileSync(target, "utf8")) }; }catch{ /* no prior record */ }
+      fs.writeFileSync(target, JSON.stringify(merged), { encoding: "utf8", mode: 0o600 });
     }catch{ /* evidence is best-effort */ }
-  });
-  // A worker that exits abnormally before claiming leaves no other trace
-  // (stdio is ignored): record the abnormal exit for the same reason.
+  };
+  child.on("error",(error)=>recordWorkerFailure({ error: boundedGoalError(error) }));
   child.on("exit",(code,signal)=>{
     if(code===0&&!signal)return;
-    try{
-      fs.mkdirSync(path.join(store.baseDir,"runtime"),{recursive:true});
-      fs.writeFileSync(path.join(store.baseDir,"runtime",`${id}.worker-error.json`),
-        JSON.stringify({at:new Date().toISOString(),exitCode:code,signal:signal??undefined}),{encoding:"utf8",mode:0o600});
-    }catch{ /* evidence is best-effort */ }
+    recordWorkerFailure({ launcherObservedExit: code, signal: signal ?? undefined });
   });
   child.unref();
 }
