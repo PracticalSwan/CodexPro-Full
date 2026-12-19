@@ -20,6 +20,7 @@ import { resolveOpenAiRuntimeKey, runOpenAiKeyCommand } from './openai-key-store
 import { createLineBufferedRedactor, redactForLog } from './launcher-redact.mjs';
 import { autoUpdateEnabled, runAutoUpdate } from './auto-update.mjs';
 import { readSettingsJson, updateSettingsJson, SettingsConflictError } from './settings-storage.mjs';
+import { processStartIdentity, recordedProcessState, waitForRecordedProcessExit } from './process-identity.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const UNTRACKED_FILE_HASH_BYTES = 64 * 1024;
@@ -801,20 +802,6 @@ function runtimeProcessAlive(pid) {
   catch (error) { return error?.code === 'EPERM'; }
 }
 
-function processStartIdentity(pid) {
-  const numericPid = Number(pid);
-  if (!Number.isInteger(numericPid) || numericPid <= 0) return null;
-  if (process.platform === 'win32') {
-    const command = `$p=Get-Process -Id ${numericPid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().Ticks`;
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-    const value = String(result.stdout || '').trim();
-    return result.status === 0 && /^\d+$/.test(value) ? `win:${value}` : null;
-  }
-  const result = spawnSync('ps', ['-o', 'lstart=', '-p', String(numericPid)], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-  const value = String(result.stdout || '').trim();
-  return result.status === 0 && value ? `${process.platform}:${value}` : null;
-}
-
 let activeOpenAiTunnelLease;
 
 function openAiTunnelLeasePath(tunnelId) {
@@ -1039,14 +1026,6 @@ function saveWorkspaceProfile(root, profile, expected = loadWorkspaceProfile(roo
 }
 
 // One canonical profile owns one launcher generation, irrespective of port.
-function recordedProcessState(pid, startKey) {
-  if (!Number.isInteger(pid) || pid <= 0) return 'unknown';
-  try { process.kill(pid, 0); }
-  catch (error) { if (error?.code === 'ESRCH') return 'gone'; if (error?.code !== 'EPERM') return 'unknown'; }
-  if (typeof startKey !== 'string' || !startKey) return 'unknown';
-  const actual = processStartIdentity(pid);
-  return !actual ? 'unknown' : actual === startKey ? 'live' : 'gone';
-}
 function reserveRuntimeConnection(root, localBase, tunnel) {
   const generation = randomBytes(16).toString('hex');
   const pidStartKey = processStartIdentity(process.pid);
@@ -1282,26 +1261,12 @@ async function runStatus(argv) {
   printRuntimeStatus(runtimeStatusForRoot(root), Boolean(args.json));
 }
 
-function waitForRecordedProcessExit(pid, startKey, timeoutMs = 3000) {
-  // Poll the identity-verified state directly: a dead or PID-reused recorded
-  // process is 'gone' (a concrete start-key mismatch proves the recorded one
-  // exited), so raw liveness must not keep the wait spinning. The cooperative
-  // sleep is in-process — spawning a Node child per iteration created fork
-  // pressure that broke the identity probes themselves on hosted runners.
-  const started = Date.now();
-  let unknownStreak = 0;
-  const waitGate = new Int32Array(new SharedArrayBuffer(4));
-  while (Date.now() - started < timeoutMs) {
-    const state = recordedProcessState(pid, startKey);
-    if (state === 'gone') return true;
-    unknownStreak = state === 'unknown' ? unknownStreak + 1 : 0;
-    // Sustained identity unavailability is fail-closed; a transient probe
-    // failure retries within the bound.
-    if (unknownStreak >= 3) return false;
-    Atomics.wait(waitGate, 0, 0, 50);
-  }
-  return recordedProcessState(pid, startKey) === 'gone';
-}
+// Graceful-exit bound for `codexpro stop`, derived from the owned processes'
+// own teardown: the launcher waits up to 6 s for its children and then saves
+// the record and opener files (each may wait out a 5 s contended settings
+// lock), and the server's detached shutdown watchdog forces exit once its
+// 6 s deadline has passed and its identity check returns.
+const OWNED_EXIT_BOUND_MS = 16000;
 
 function runtimePortTarget(localBase) {
   try {
@@ -1370,10 +1335,7 @@ async function runStop(argv) {
   let stopped = launcherState !== 'live';
   if (!stopped) {
     try { process.kill(launcherPid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw new Error(`Graceful runtime stop failed: ${error.message}`); }
-    // The launcher's own shutdown performs bounded file operations (runtime
-    // record, opener record) whose lock windows can exceed tight bounds on
-    // slow hosted disks; grant it the same patient bound as the server child.
-    stopped = waitForRecordedProcessExit(launcherPid, runtime.pidStartKey, 20000);
+    stopped = waitForRecordedProcessExit(launcherPid, runtime.pidStartKey, OWNED_EXIT_BOUND_MS);
     if (!stopped && process.platform === 'win32') {
       if (recordedProcessState(launcherPid, runtime.pidStartKey) !== 'live') throw new Error('Refusing to force-stop: launcher identity changed or is unverified.');
       const result = spawnSync('taskkill.exe', ['/PID', String(launcherPid), '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
@@ -1381,13 +1343,13 @@ async function runStop(argv) {
       stopped = waitForRecordedProcessExit(launcherPid, runtime.pidStartKey, 3000);
     }
   }
-  // On Windows the launcher may exit before its owned MCP server finishes teardown.
-  // Wait boundedly for that child (patient enough for slow hosted runners); never
-  // signal a PID whose ownership may have changed. If it is still alive after the
-  // bound, keep the recovery evidence reconcilable: the tunnel path already marks
-  // this phase, and without it a re-run could never reconcile (the launcher is
-  // gone, so the plain stopped state refuses ownership it cannot prove).
-  if (!stopped || (runtimePid !== null && !waitForRecordedProcessExit(runtimePid, runtime.runtimePidStartKey, 20000))) {
+  // The launcher tears its server child down before it exits and verifies the
+  // exit itself, so this wait only matters when the launcher ended without a
+  // clean shutdown and the server is still closing on its own. If it is still
+  // alive after the bound, keep the recovery evidence reconcilable: without
+  // the mark a re-run could never reconcile (the launcher is gone, so the
+  // plain stopped state refuses ownership it cannot prove).
+  if (!stopped || (runtimePid !== null && !waitForRecordedProcessExit(runtimePid, runtime.runtimePidStartKey, OWNED_EXIT_BOUND_MS))) {
     updateSettingsJson(filePath, current => current?.pid === launcherPid && current?.pidStartKey === runtime.pidStartKey &&
       current?.runtimeGenerationId === runtime.runtimeGenerationId && current?.root === runtime.root
       ? {...current,phase:'cleanup_unverified',transportState:'unknown'} : undefined);
@@ -2246,9 +2208,10 @@ function killProcess(child) {
 async function cleanupChildren() {
   const children = [...spawnedChildren];
   for (const child of children) killProcess(child);
-  // killProcess escalates to SIGKILL after 1.5 seconds and the server's own
-  // shutdown watchdog force-exits at 6; the wait comfortably covers both.
-  const deadline = Date.now() + 10000;
+  // killProcess escalates to SIGKILL after 1.5 seconds, so a child is normally
+  // observed exited well inside this bound; it only bounds how long cleanup
+  // waits for an exit the OS never reports.
+  const deadline = Date.now() + 6000;
   const stillRunning = () => children.some(child => child.pid && child.exitCode === null && child.signalCode === null);
   while (stillRunning() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
   if (stillRunning()) return false;
@@ -5781,11 +5744,9 @@ async function main() {
   serverEnv.CODEXPRO_RUNTIME_GENERATION_ID = runtimeGenerationId;
   let cleanupTunnelCredentials = () => {};
   let closeLocalApprovalOpener = () => {};
-  // The tunnel:none default must still terminate the spawned server child:
-  // clearing the runtime record while the server lives (it shuts down only
-  // after losing its IPC parent) leaves an orphaned process and races this
-  // record deletion against the server's own state writes.
-  let cleanupAfterChildren = async () => await cleanupChildren();
+  // cleanup() already tears the spawned children down (verified exits) before
+  // this step runs; only the tunnel flows have further work here.
+  let cleanupAfterChildren = async () => true;
   let cleaning;
   let runtimeStopping = false;
   const cleanup = () => cleaning ??= (async () => {

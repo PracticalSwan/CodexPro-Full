@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { timingSafeEqual } from "node:crypto";
 import { SettingsConflictError } from "../scripts/settings-storage.mjs";
+import { spawnShutdownWatchdog } from "../scripts/shutdown-watchdog.mjs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
@@ -32,6 +32,7 @@ import { ActivityRegistry } from "./activity/registry.js";
 import { JobStore } from "./jobs/store.js";
 import { diagnosticsSnapshot } from "./diagnosticsOps.js";
 import { redactConfigPaths } from "./pathLabels.js";
+import { processStartIdentity } from "./processIdentity.js";
 import { WorkspaceManager, WorkspaceRegistry } from "./guard.js";
 import { WorkspacePolicyRegistry, toolRulesForPolicy, type PolicySnapshotStatus } from "./policyOps.js";
 import { evaluatePolicyRules } from "./policyRules.js";
@@ -3015,13 +3016,19 @@ async function main(): Promise<void> {
     await runtimeState.close();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
+  let shutdownRequested = false;
   const requestShutdown = (): void => {
+    // A signal, the IPC disconnect and the parent-loss poll can each report
+    // the same shutdown; they share one watchdog.
+    if (shutdownRequested) return;
+    shutdownRequested = true;
     // A close step can block the event loop (synchronous state flushing on a
     // slow disk), which would never fire an in-process force timer. The
-    // detached watchdog enforces the shutdown bound independently of this
-    // process's loop; killing an already-exited parent is harmless.
-    const watchdog = spawn(process.execPath, ["-e", `setTimeout(() => { try { process.kill(${process.pid}, 'SIGKILL'); } catch {} }, 6000).unref();`], { detached: true, stdio: "ignore", windowsHide: true });
-    watchdog.unref();
+    // detached watchdog enforces the shutdown bound from outside this process
+    // and signals only this exact instance. Probes cost real time (PowerShell
+    // on Windows), so the force can land a probe cycle past the deadline; it
+    // stays bounded and identity-verified, never earlier than the deadline.
+    spawnShutdownWatchdog({ pid: process.pid, startKey: processStartIdentity(process.pid), forceAfterMs: 6_000 });
     void shutdown().then(
       () => process.exit(0),
       (error) => { console.error(error instanceof Error ? error.stack ?? error.message : String(error)); process.exit(1); }
