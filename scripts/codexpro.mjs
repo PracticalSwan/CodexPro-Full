@@ -2246,7 +2246,9 @@ function killProcess(child) {
 async function cleanupChildren() {
   const children = [...spawnedChildren];
   for (const child of children) killProcess(child);
-  const deadline = Date.now() + 6000;
+  // killProcess escalates to SIGKILL after 1.5 seconds and the server's own
+  // shutdown watchdog force-exits at 6; the wait comfortably covers both.
+  const deadline = Date.now() + 10000;
   const stillRunning = () => children.some(child => child.pid && child.exitCode === null && child.signalCode === null);
   while (stillRunning() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
   if (stillRunning()) return false;
@@ -5779,7 +5781,11 @@ async function main() {
   serverEnv.CODEXPRO_RUNTIME_GENERATION_ID = runtimeGenerationId;
   let cleanupTunnelCredentials = () => {};
   let closeLocalApprovalOpener = () => {};
-  let cleanupAfterChildren = async () => true;
+  // The tunnel:none default must still terminate the spawned server child:
+  // clearing the runtime record while the server lives (it shuts down only
+  // after losing its IPC parent) leaves an orphaned process and races this
+  // record deletion against the server's own state writes.
+  let cleanupAfterChildren = async () => await cleanupChildren();
   let cleaning;
   let runtimeStopping = false;
   const cleanup = () => cleaning ??= (async () => {
