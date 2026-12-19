@@ -1283,11 +1283,22 @@ async function runStatus(argv) {
 }
 
 function waitForRecordedProcessExit(pid, startKey, timeoutMs = 3000) {
-  if (recordedProcessState(pid, startKey) === 'gone') return true;
+  // Poll the identity-verified state directly: a dead or PID-reused recorded
+  // process is 'gone' (a concrete start-key mismatch proves the recorded one
+  // exited), so raw liveness must not keep the wait spinning. The cooperative
+  // sleep is in-process — spawning a Node child per iteration created fork
+  // pressure that broke the identity probes themselves on hosted runners.
   const started = Date.now();
-  while (runtimeProcessAlive(pid) && Date.now() - started < timeoutMs) {
-    const wait = spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 50)'], { stdio: 'ignore', windowsHide: true, timeout: 200 });
-    if (wait.error) break;
+  let unknownStreak = 0;
+  const waitGate = new Int32Array(new SharedArrayBuffer(4));
+  while (Date.now() - started < timeoutMs) {
+    const state = recordedProcessState(pid, startKey);
+    if (state === 'gone') return true;
+    unknownStreak = state === 'unknown' ? unknownStreak + 1 : 0;
+    // Sustained identity unavailability is fail-closed; a transient probe
+    // failure retries within the bound.
+    if (unknownStreak >= 3) return false;
+    Atomics.wait(waitGate, 0, 0, 50);
   }
   return recordedProcessState(pid, startKey) === 'gone';
 }
