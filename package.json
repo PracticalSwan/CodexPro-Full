@@ -1,7 +1,7 @@
 {
   "name": "codexpro-full",
-  "version": "0.37.3",
-  "description": "CodexPro Full: PracticalSwan's local MCP bridge for full ChatGPT coding workflows on explicitly allowed repos.",
+  "version": "0.38.0",
+  "description": "CodexPro Full: PracticalSwan's local MCP bridge that connects ChatGPT, Claude Desktop and ZCode to explicitly allowed local development repos.",
   "type": "module",
   "license": "MIT",
   "repository": {

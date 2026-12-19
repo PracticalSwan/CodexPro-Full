@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased (0.38.0)
+## 0.38.0 (2026-12-20)
 
-Safety modernization, Batches 01–13:
+Safety modernization (Batches 01–13), the corrective audit round (AUD-01..09) and the provider-independent MCP modernization (PI-1..3):
 
 - Correct Git classification compatibility (standalone `git <command> -h` help, index-only restore advisories, ambiguous restore-location edge cases) and PowerShell operational compatibility (the bounded output-discard form, reviewed native previews) while retaining every hard denial and approval gate.
 - Harden receipt-owned scratch cleanup: retry identity retention, cumulative bounds, retained failed-removal previews, durable receipt diagnostics, and a bounded read-only recovery inspection helper.
