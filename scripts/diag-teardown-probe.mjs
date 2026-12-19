@@ -24,7 +24,9 @@ let launcherOutput = '';
 launcher.stdout.on('data', c => { launcherOutput = (launcherOutput + String(c)).slice(-8000); });
 launcher.stderr.on('data', c => { launcherOutput = (launcherOutput + String(c)).slice(-8000); });
 
-const profileId = createHash('sha256').update(workspace).digest('hex').slice(0, 24);
+// The launcher records under the canonicalized root: os.tmpdir() on macOS
+// resolves through the /private/var symlink, so the profileId must match.
+const profileId = createHash('sha256').update(fs.realpathSync(workspace)).digest('hex').slice(0, 24);
 const recordPath = path.join(home, 'runtime', `${profileId}.json`);
 
 let record = null;

@@ -9,6 +9,7 @@ permissions:
 jobs:
   diag:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
