@@ -1370,7 +1370,10 @@ async function runStop(argv) {
   let stopped = launcherState !== 'live';
   if (!stopped) {
     try { process.kill(launcherPid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw new Error(`Graceful runtime stop failed: ${error.message}`); }
-    stopped = waitForRecordedProcessExit(launcherPid, runtime.pidStartKey);
+    // The launcher's own shutdown performs bounded file operations (runtime
+    // record, opener record) whose lock windows can exceed tight bounds on
+    // slow hosted disks; grant it the same patient bound as the server child.
+    stopped = waitForRecordedProcessExit(launcherPid, runtime.pidStartKey, 20000);
     if (!stopped && process.platform === 'win32') {
       if (recordedProcessState(launcherPid, runtime.pidStartKey) !== 'live') throw new Error('Refusing to force-stop: launcher identity changed or is unverified.');
       const result = spawnSync('taskkill.exe', ['/PID', String(launcherPid), '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
