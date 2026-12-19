@@ -12,8 +12,8 @@ import { processStartIdentity, processIsGone } from '../dist/processIdentity.js'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codexpro-diag-teardown-'));
+fs.mkdirSync(path.join(home, 'workspace'), { recursive: true });
 const workspace = fs.realpathSync(path.join(home, 'workspace'));
-fs.mkdirSync(workspace, { recursive: true });
 fs.writeFileSync(path.join(workspace, 'approve-me-diag.txt'), 'fixture witness\n');
 const token = 'diag-token-0123456789abcdef';
 const port = 41000 + (process.pid % 20000);
