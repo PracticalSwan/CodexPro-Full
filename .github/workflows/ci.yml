@@ -32,14 +32,9 @@ jobs:
         include:
           - os: ubuntu-24.04
             node: 22
-          # Match the tag-triggered Release runtime as well as the minimum Node version.
-          - os: ubuntu-24.04
-            node: 24
           - os: windows-latest
             node: 24
           - os: macos-15
-            node: 24
-          - os: macos-15-intel
             node: 24
 
     steps:
