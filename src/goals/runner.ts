@@ -92,6 +92,16 @@ function launchWorker(store:GoalStore,id:string):void{
         JSON.stringify({at:new Date().toISOString(),error:boundedGoalError(error)}),{encoding:"utf8",mode:0o600});
     }catch{ /* evidence is best-effort */ }
   });
+  // A worker that exits abnormally before claiming leaves no other trace
+  // (stdio is ignored): record the abnormal exit for the same reason.
+  child.on("exit",(code,signal)=>{
+    if(code===0&&!signal)return;
+    try{
+      fs.mkdirSync(path.join(store.baseDir,"runtime"),{recursive:true});
+      fs.writeFileSync(path.join(store.baseDir,"runtime",`${id}.worker-error.json`),
+        JSON.stringify({at:new Date().toISOString(),exitCode:code,signal:signal??undefined}),{encoding:"utf8",mode:0o600});
+    }catch{ /* evidence is best-effort */ }
+  });
   child.unref();
 }
 

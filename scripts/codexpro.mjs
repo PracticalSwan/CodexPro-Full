@@ -1338,13 +1338,16 @@ async function runStop(argv) {
   try { runtime = readSettingsJson(filePath); } catch { throw new Error('Refusing to stop: runtime record is malformed.'); }
   // A cleanup_unverified record keeps recovery evidence from an interrupted
   // stop. Reconcile it by actual process identity: settle what remains, then
-  // clear the record or refuse with the recovery path.
+  // clear the record or refuse with the recovery path. A plain record whose
+  // launcher cannot be verified (dead PID with a start key that was never
+  // proven ours) is stale evidence, not authority: it stays preserved for
+  // review instead of being reconciled or cleared.
+  const launcherPid = runtime?.pid;
+  const runtimePid = runtime?.runtimePid ?? null;
+  const launcherState = runtime ? recordedProcessState(launcherPid, runtime.pidStartKey) : 'gone';
   const reconciling = Boolean(runtime) && runtime.version === 1 && runtime.root === root && runtime.phase === 'cleanup_unverified';
   const status = runtimeStatusForRoot(root);
   if (!reconciling && !['running', 'degraded'].includes(status.state)) throw new Error(`Refusing to stop: ${status.state} runtime cannot be proven owned (${status.reason || 'no active owned runtime'}).`);
-  const launcherPid = runtime?.pid;
-  const runtimePid = runtime?.runtimePid ?? null;
-  const launcherState = recordedProcessState(launcherPid, runtime.pidStartKey);
   if (!runtime || runtime.root !== root || runtime.version !== 1 ||
       (launcherState !== 'live' && !(reconciling && launcherState === 'gone'))) throw new Error('Refusing to stop: launcher process identity could not be verified.');
   if (runtimePid !== null && recordedProcessState(runtimePid, runtime.runtimePidStartKey) === 'unknown') throw new Error('Refusing to stop: server process identity could not be verified.');

@@ -176,21 +176,27 @@ try {
     const sidMatch = /"(S-1-[^"]+)"/.exec(sidQuery.stdout ?? '');
     const userSid = sidMatch?.[1];
     assert(userSid, `whoami /user SID is required for the grant assertion: ${(sidQuery.stderr ?? '').slice(0, 200)}`);
+    // Read the security descriptor via PowerShell Get-Acl: its SDDL is stable
+    // across Windows images, while hosted icacls /save output was observed to
+    // contain no SDDL line at all.
+    const systemPowerShell = `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+    const readSddl = (target) => {
+      const query = spawnSync(systemPowerShell, ['-NoProfile', '-NonInteractive', '-Command', `(Get-Acl -LiteralPath '${target}').Sddl`], { encoding: 'utf8' });
+      assert.equal(query.status, 0, `Get-Acl must succeed for ${path.basename(target)}: ${(query.stderr ?? '').slice(0, 200)}`);
+      const sddl = (query.stdout ?? '').trim();
+      assert(sddl.includes('D:'), `unexpected Get-Acl SDDL for ${path.basename(target)}: ${sddl.slice(0, 160)}`);
+      return sddl;
+    };
     for (const target of [keyFile, secretsDir]) {
-      const dump = path.join(home, `acl-${path.basename(target)}.txt`);
-      const saved = spawnSync('icacls', [target, '/save', dump], { encoding: 'utf8' });
-      assert.equal(saved.status, 0, `icacls /save must succeed for ${path.basename(target)}`);
-      // icacls /save writes UTF-16LE; the SDDL header carries P (protected =
-      // inheritance removed) together with auto-inherit flags such as AI.
-      const sddl = fs.readFileSync(dump, 'utf16le').trim();
-      assert(/D:[A-Z]*P/.test(sddl), `${path.basename(target)} descriptor must be protected (inheritance removed)`);
+      const sddl = readSddl(target);
+      assert(/D:[A-Z]*P/.test(sddl), `${path.basename(target)} descriptor must be protected (inheritance removed): ${sddl.slice(0, 200)}`);
       assert(/\(A;[A-Z;]*;FA;;;(BA|SY)\)/.test(sddl), `${path.basename(target)} must grant Full to Administrators/SYSTEM`);
-      // icacls /save renders the current user's ACE as the raw SID or, when
-      // the account name resolves locally, as the account name.
+      // The current user's ACE appears as its raw SID (SDDL always carries
+      // SIDs); the account-name fallback guards against renderer differences.
       const accountName = identity.includes('\\') ? identity.split('\\')[1] : identity;
       assert(sddl.includes(userSid) || sddl.toLowerCase().includes(accountName.toLowerCase()),
         `${path.basename(target)} must grant Full to the current user (${userSid} / ${accountName}); sddl=${sddl.slice(0, 400)}`);
-      assert(!/\(A;[A-Z;]*;FA;;;(WD|BU)\)/.test(sddl), `${path.basename(target)} must not grant Everyone/Users`);
+      assert(!/\(A;[A-Z;]*;FA;;;(WD|BU)\)/.test(sddl), `${path.basename(target)} must not grant Everyone/Users: ${sddl.slice(0, 200)}`);
     }
   }
 
