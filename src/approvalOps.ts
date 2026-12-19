@@ -91,6 +91,8 @@ export interface HookCommandApprovalRecord {
   accessProfile: string;
   /** Bound operation identity (derived from the idempotency key); the approval never serves a different operation. */
   operationId?: string;
+  /** Bound requesting connection; the approval never serves a different connection. */
+  connectionId?: string;
   category: string;
   reason: string;
   createdAt: string;
@@ -140,6 +142,8 @@ export interface CreateHookCommandApprovalInput {
   /** Effective access profile; stale authority cannot transfer across profile changes. */
   accessProfile: string;
   operationId?: string;
+  /** Requesting connection identity (server-minted); the approval never serves a different connection. */
+  connectionId?: string;
   /** 60_000-3_600_000 ms; default 600_000. */
   ttlMs?: number;
   category: string;
@@ -166,6 +170,8 @@ export interface AssertApprovalBinding {
   accessProfile: string;
   /** Presented operation identity; compared against the record inside the lock. */
   operationId?: string;
+  /** Presented requesting-connection identity; compared against the record inside the lock. */
+  connectionId?: string;
 }
 
 export interface ApprovalConfirmationServerHandle {
@@ -203,6 +209,7 @@ const APPROVAL_ID_PATTERN = /^appr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const HEX64_PATTERN = /^[a-f0-9]{64}$/;
 const TOKEN_PATTERN = /^[0-9a-f]{32}$/;
 const OPERATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const CONNECTION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function approvalError(message: string): Error {
   return new Error(`Approval refused: ${message}`);
@@ -476,6 +483,7 @@ function validateCreateInput(input: CreateHookCommandApprovalInput): {
   runtimeName: string;
   accessProfile: string;
   operationId?: string;
+  connectionId?: string;
   ttlMs: number;
   category: string;
   reason: string;
@@ -506,6 +514,9 @@ function validateCreateInput(input: CreateHookCommandApprovalInput): {
   if (input.operationId !== undefined && (typeof input.operationId !== "string" || !OPERATION_ID_PATTERN.test(input.operationId))) {
     throw approvalError("operation id must be a short identifier.");
   }
+  if (input.connectionId !== undefined && (typeof input.connectionId !== "string" || !CONNECTION_ID_PATTERN.test(input.connectionId))) {
+    throw approvalError("connection id must be a UUID.");
+  }
   const ttlMs = input.ttlMs === undefined ? DEFAULT_TTL_MS : input.ttlMs;
   if (!Number.isInteger(ttlMs) || ttlMs < MIN_TTL_MS || ttlMs > MAX_TTL_MS) {
     throw approvalError(`ttlMs must be an integer between ${MIN_TTL_MS} and ${MAX_TTL_MS} ms.`);
@@ -526,6 +537,7 @@ function validateCreateInput(input: CreateHookCommandApprovalInput): {
     runtimeName,
     accessProfile,
     ...(input.operationId !== undefined ? { operationId: input.operationId } : {}),
+    ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}),
     ttlMs,
     category: boundedText(input.category, MAX_CATEGORY_LENGTH, "consequence category"),
     reason: boundedText(input.reason, MAX_REASON_LENGTH, "classification reason")
@@ -559,6 +571,7 @@ function sanitizePendingRecord(raw: unknown, approvalId: string): HookCommandApp
     runtimeName: value.runtimeName as string,
     accessProfile: value.accessProfile as string,
     ...(value.operationId !== undefined ? { operationId: value.operationId as string } : {}),
+    ...(value.connectionId !== undefined ? { connectionId: value.connectionId as string } : {}),
     category: value.category as string,
     reason: value.reason as string
   });
@@ -570,6 +583,9 @@ function sanitizePendingRecord(raw: unknown, approvalId: string): HookCommandApp
   validateArgumentsSha256(value.argumentsSha256);
   if (value.operationId !== undefined && (typeof value.operationId !== "string" || !OPERATION_ID_PATTERN.test(value.operationId))) {
     throw approvalError("malformed approval operation id.");
+  }
+  if (value.connectionId !== undefined && (typeof value.connectionId !== "string" || !CONNECTION_ID_PATTERN.test(value.connectionId))) {
+    throw approvalError("malformed approval connection id.");
   }
   for (const key of ["createdAt", "expiresAt"] as const) {
     if (typeof value[key] !== "string" || !Number.isFinite(Date.parse(value[key] as string))) {
@@ -607,6 +623,7 @@ function sanitizePendingRecord(raw: unknown, approvalId: string): HookCommandApp
     runtimeName: base.runtimeName,
     accessProfile: base.accessProfile,
     ...(base.operationId !== undefined ? { operationId: base.operationId } : {}),
+    ...(base.connectionId !== undefined ? { connectionId: base.connectionId } : {}),
     category: base.category,
     reason: base.reason,
     createdAt: value.createdAt as string,
@@ -707,6 +724,7 @@ export async function createHookCommandApproval(input: CreateHookCommandApproval
     runtimeName: validated.runtimeName,
     accessProfile: validated.accessProfile,
     ...(validated.operationId !== undefined ? { operationId: validated.operationId } : {}),
+    ...(validated.connectionId !== undefined ? { connectionId: validated.connectionId } : {}),
     category: validated.category,
     reason: validated.reason,
     createdAt: new Date(now).toISOString(),
@@ -769,6 +787,11 @@ function assertBindingMatchesRecord(record: HookCommandApprovalRecord, binding: 
   if (record.operationId !== undefined || binding.operationId !== undefined) {
     if (record.operationId === undefined || binding.operationId === undefined || binding.operationId !== record.operationId) {
       throw approvalError("operation identity does not match the approved record.");
+    }
+  }
+  if (record.connectionId !== undefined || binding.connectionId !== undefined) {
+    if (record.connectionId === undefined || binding.connectionId === undefined || binding.connectionId !== record.connectionId) {
+      throw approvalError("requesting connection does not match the approved record.");
     }
   }
 }
@@ -919,6 +942,8 @@ export interface ApprovedUnconsumedLookup {
   runtimeName: string;
   accessProfile: string;
   operationId?: string;
+  /** Requesting connection identity; approvals never serve another connection. */
+  connectionId?: string;
 }
 
 function matchesApprovedBinding(record: HookCommandApprovalRecord, lookup: ApprovedUnconsumedLookup): boolean {
@@ -952,6 +977,9 @@ function matchesApprovedBinding(record: HookCommandApprovalRecord, lookup: Appro
   if (record.runtimeName !== lookup.runtimeName || record.accessProfile !== lookup.accessProfile) return false;
   if (record.operationId !== undefined || lookup.operationId !== undefined) {
     if (record.operationId === undefined || lookup.operationId === undefined || lookup.operationId !== record.operationId) return false;
+  }
+  if (record.connectionId !== undefined || lookup.connectionId !== undefined) {
+    if (record.connectionId === undefined || lookup.connectionId === undefined || lookup.connectionId !== record.connectionId) return false;
   }
   return true;
 }
@@ -1051,6 +1079,15 @@ export async function expireSweep(): Promise<ApprovalSweepResult> {
     }
   }
   return { scanned, expired };
+}
+
+// Expired pending records previously resolved only when a consumer touched
+// them; production servers and launchers start this bounded sweep so the
+// pending tree cannot accumulate stale authority unnoticed.
+export function startApprovalExpirySweep(intervalMs = 300_000): () => void {
+  const timer = setInterval(() => { void expireSweep().catch(() => { /* sweep retries on the next tick */ }); }, Math.max(60_000, intervalMs));
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 function escapeHtml(value: string): string {

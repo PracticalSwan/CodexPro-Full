@@ -1523,10 +1523,13 @@ export function createCodexProServer(
     sessionOccupancy?: () => import("./diagnosticsOps.js").SessionOccupancy;
     beginToolExecution?: () => () => void;
     maxSerializedToolResultBytes?: number;
+    /** Server-minted requesting-connection identity; approvals bind to it so one connection can never consume another's approval. */
+    sessionIdentity?: { connectionId: string; identitySource: "stdio" | "http-local" | "http-tunnel" };
     runtimeState?: CodexProRuntimeState;
   } = {}
 ): McpServer {
   const policyRegistry = options.policyRegistry ?? new WorkspacePolicyRegistry(globalConfig);
+  const sessionIdentity = options.sessionIdentity ?? null;
   const config = policyRegistry.effectiveConfig(globalConfig.defaultRoot);
   const configForWorkspace = (workspace: Workspace): CodexProConfig => policyRegistry.effectiveConfig(workspace.root);
   const workspaces = new WorkspaceManager(config, options.workspaceRegistry, (workspace) => policyRegistry.ensure(workspace.root));
@@ -4666,8 +4669,9 @@ export function createCodexProServer(
     // makes every outstanding approval stale.
     const runtimeName = String(resolveBashRuntime(workspaceConfig).runtime);
     const accessProfile = String(workspaceConfig.accessProfile ?? "unknown");
+    const connectionId = sessionIdentity?.connectionId;
     const bindingTargets = await commandApprovalTargets(commandCwdAbs, classification);
-    const binding = { command, root: workspace.root, identity, policySha256, toolName, cwd: commandCwdAbs, executionArguments, targets: bindingTargets, contextSha256, runtimeName, accessProfile, operationId };
+    const binding = { command, root: workspace.root, identity, policySha256, toolName, cwd: commandCwdAbs, executionArguments, targets: bindingTargets, contextSha256, runtimeName, accessProfile, operationId, connectionId };
     const approvedId = await findApprovedUnconsumedByBinding(binding);
     if (approvedId !== null) {
       try {
@@ -4701,6 +4705,7 @@ export function createCodexProServer(
       runtimeName,
       accessProfile,
       ...(operationId !== undefined ? { operationId } : {}),
+      ...(connectionId !== undefined ? { connectionId } : {}),
       category: classification.category,
       reason: classification.reason
     });

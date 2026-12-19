@@ -22,6 +22,8 @@ export interface CodexProConfig {
   port: number;
   widgetDomain: string;
   authToken?: string;
+  /** Per-run tunnel-scoped token; classifies OpenAI-tunnel sessions separately from local clients. */
+  tunnelToken?: string;
   requireHttpToken: boolean;
   accessProfile: AccessProfile;
   bashMode: BashMode;
@@ -532,6 +534,13 @@ export function loadConfig(argv = process.argv.slice(2)): CodexProConfig {
       "Use `codexpro start` to generate a strong token."
     );
   }
+  // Minted per launch by the launcher and handed only to the tunnel client,
+  // so a tunnel-presented credential classifies the session without trusting
+  // any caller-supplied client name.
+  const tunnelToken = process.env.CODEXPRO_TUNNEL_MCP_TOKEN;
+  if (tunnelToken && Buffer.byteLength(tunnelToken, "utf8") < MIN_HTTP_TOKEN_BYTES) {
+    throw new Error(`CODEXPRO_TUNNEL_MCP_TOKEN must be at least ${MIN_HTTP_TOKEN_BYTES} bytes.`);
+  }
   const allowNoToken = accessProfile !== "unrestricted" && boolFrom(process.env.CODEXPRO_ALLOW_NO_HTTP_TOKEN, false) && isLoopbackHost(host);
   const requireHttpToken =
     accessProfile === "unrestricted" ||
@@ -560,6 +569,7 @@ export function loadConfig(argv = process.argv.slice(2)): CodexProConfig {
     port: numberFrom(portArg ?? process.env.CODEXPRO_PORT ?? process.env.PORT, 8787, 1, 65535),
     widgetDomain: widgetDomainFrom(widgetDomainArg ?? process.env.CODEXPRO_WIDGET_DOMAIN),
     authToken,
+    tunnelToken,
     requireHttpToken,
     accessProfile,
     bashMode,

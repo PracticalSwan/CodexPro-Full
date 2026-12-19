@@ -20,6 +20,7 @@ import {
   createHookCommandApproval,
   denyApproval,
   expireSweep,
+  findApprovedUnconsumedByBinding,
   MAX_ACTIVE_APPROVAL_CONFIRMATIONS,
   startApprovalConfirmationServer
 } from "../dist/approvalOps.js";
@@ -153,6 +154,33 @@ try {
   await assertApprovalConsumable(second.approvalId, binding);
   await consumeApproval(second.approvalId, binding);
   await assert.rejects(() => consumeApproval(second.approvalId, binding), /already approved/);
+
+  console.log("[approvals] approvals bind to the requesting connection");
+  // Two server-minted connection identities; the same exact command from the
+  // second connection must never find or consume the first connection's
+  // approval (PI-2 cross-connection isolation).
+  const CONN_A = randomUUID();
+  const CONN_B = randomUUID();
+  await assert.rejects(() => createHookCommandApproval({ ...createInput, connectionId: "not-a-uuid" }), /connection id/);
+  const boundA = await createHookCommandApproval({ ...createInput, connectionId: CONN_A });
+  const boundB = await createHookCommandApproval({ ...createInput, connectionId: CONN_B });
+  await pageApprove(boundA.approvalId);
+  await pageApprove(boundB.approvalId);
+  const otherLookup = await findApprovedUnconsumedByBinding({ ...binding, connectionId: CONN_B });
+  assert.notEqual(otherLookup, boundA.approvalId, "another connection must not find the first connection's approval");
+  const ownLookup = await findApprovedUnconsumedByBinding({ ...binding, connectionId: CONN_A });
+  assert.equal(ownLookup, boundA.approvalId, "the approved retry must be found for its own connection");
+  await assert.rejects(() => consumeApproval(boundA.approvalId, binding), /requesting connection/, "a binding without the connection identity must be refused");
+  await assert.rejects(() => consumeApproval(boundA.approvalId, { ...binding, connectionId: CONN_B }), /requesting connection/, "another connection's binding must be refused");
+  await consumeApproval(boundA.approvalId, { ...binding, connectionId: CONN_A });
+  // A legacy record created before connection binding stays consumable only
+  // by a binding that also presents no connection identity.
+  const legacy = await createHookCommandApproval(createInput);
+  await pageApprove(legacy.approvalId);
+  await assert.rejects(() => consumeApproval(legacy.approvalId, { ...binding, connectionId: CONN_A }), /requesting connection/, "a connection-tagged binding must not consume a legacy record");
+  await consumeApproval(legacy.approvalId, binding);
+  await consumeApproval(boundB.approvalId, { ...binding, connectionId: CONN_B });
+  await assert.rejects(() => consumeApproval(boundB.approvalId, { ...binding, connectionId: CONN_B }), /already approved/, "replay stays refused after connection-bound consumption");
 
   console.log("[approvals] expiry is enforced and swept");
   await assert.rejects(() => createHookCommandApproval({ ...createInput, ttlMs: 50 }), /ttlMs/);

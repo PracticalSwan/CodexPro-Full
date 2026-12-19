@@ -5727,6 +5727,11 @@ async function main() {
   if (args.logRequests || process.env.CODEXPRO_LOG_REQUESTS === '1') serverEnv.CODEXPRO_LOG_REQUESTS = '1';
   if (token) serverEnv.CODEXPRO_HTTP_TOKEN = token;
   else delete serverEnv.CODEXPRO_HTTP_TOKEN;
+  // Per-run tunnel-scoped credential: the tunnel client presents it, so the
+  // server can classify tunnel sessions without trusting client names. It is
+  // never written to the saved profile or the connector URL contract.
+  const tunnelMcpToken = randomBytes(32).toString('hex');
+  serverEnv.CODEXPRO_TUNNEL_MCP_TOKEN = tunnelMcpToken;
 
   if (args.printEnv) {
     console.log(JSON.stringify(redactEnvObject(serverEnv), null, 2));
@@ -5955,7 +5960,7 @@ async function main() {
         '--health.listen-addr', '127.0.0.1:0',
         '--health.url-file', healthUrlFile
       ];
-      const tunnelEnv = { ...process.env, CODEXPRO_TUNNEL_MCP_AUTH_HEADER: `Bearer ${token}` };
+      const tunnelEnv = { ...process.env, CODEXPRO_TUNNEL_MCP_AUTH_HEADER: `Bearer ${tunnelMcpToken}` };
       delete tunnelEnv.CODEXPRO_HTTP_TOKEN;
       delete tunnelEnv.CODEBASE_BRIDGE_HTTP_TOKEN;
       try {

@@ -400,7 +400,12 @@ try {
     if (!joinedArgs.includes(expected)) throw new Error(`tunnel-client argv missing ${expected}: ${JSON.stringify(tunnelArgs)}`);
   }
   if (joinedArgs.includes(token)) throw new Error(`raw CodexPro token leaked into tunnel-client argv: ${joinedArgs}`);
-  if (tunnelEnv.auth !== `Bearer ${token}` || tunnelEnv.runtimeKeyPresent !== false) {
+  // PI-2 credential separation: the tunnel presents its own per-run 256-bit
+  // token, distinct from the saved CODEXPRO_HTTP_TOKEN. The server accepts it
+  // as the tunnel-scoped credential class — proven by the authenticated MCP
+  // calls below succeeding through the fake tunnel-client.
+  if (typeof tunnelEnv.auth !== 'string' || !/^Bearer [0-9a-f]{64}$/.test(tunnelEnv.auth) ||
+      tunnelEnv.auth === `Bearer ${token}` || tunnelEnv.runtimeKeyPresent !== false) {
     throw new Error(`tunnel-client environment contract mismatch: ${JSON.stringify(tunnelEnv)}`);
   }
 

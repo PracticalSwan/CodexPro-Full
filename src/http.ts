@@ -23,6 +23,7 @@ import {
   type WorkspaceProfile
 } from "./profileStore.js";
 import { redactSensitiveText, redactStructured } from "./redact.js";
+import { startApprovalExpirySweep } from "./approvalOps.js";
 import { createCodexProServer, registeredToolNames, toolNamesForMode } from "./server.js";
 import { CodexProRuntimeState } from "./runtimeState.js";
 import { TelemetryRegistry } from "./telemetry.js";
@@ -2297,6 +2298,15 @@ async function main(): Promise<void> {
     return expected.length === actual.length && timingSafeEqual(expected, actual);
   }
 
+  // The tunnel-scoped per-run token classifies a session as arriving through
+  // the OpenAI tunnel without trusting any caller-supplied client name.
+  function tunnelTokenMatches(value: unknown): boolean {
+    if (!config.tunnelToken || typeof value !== "string") return false;
+    const expected = Buffer.from(config.tunnelToken);
+    const actual = Buffer.from(value);
+    return expected.length === actual.length && timingSafeEqual(expected, actual);
+  }
+
   const adminRateWindow = new HttpRateWindow(30);
 
   function adminRateLimit(req: Request, res: Response, next: NextFunction): void {
@@ -2468,7 +2478,10 @@ async function main(): Promise<void> {
     // The local setup/status browser flow still uses query authentication.
     // Header-only mode applies to the MCP endpoint (including Express route aliases).
     const mcpRequest = /^\/mcp\/?$/i.test(req.path);
-    if (tokenMatches(bearer) || ((!mcpRequest || allowMcpQueryToken) && tokenMatches(queryToken))) {
+    const localMatch = tokenMatches(bearer) || ((!mcpRequest || allowMcpQueryToken) && tokenMatches(queryToken));
+    const tunnelMatch = localMatch ? false : tunnelTokenMatches(bearer) || ((!mcpRequest || allowMcpQueryToken) && tunnelTokenMatches(queryToken));
+    if (localMatch || tunnelMatch) {
+      (req as { codexproAuthClass?: "http-local" | "http-tunnel" }).codexproAuthClass = localMatch ? "http-local" : "http-tunnel";
       next();
       return;
     }
@@ -2491,6 +2504,10 @@ async function main(): Promise<void> {
 
   type TransportRecord = {
     transport: NodeStreamableHTTPServerTransport;
+    /** Server-minted requesting-connection identity; approvals bind to it. */
+    connectionId: string;
+    /** Credential-derived class, never a caller-supplied client name. */
+    identitySource: "http-local" | "http-tunnel";
     createdAt: number;
     lastSeenAt: number;
     activeRequests: number;
@@ -2690,6 +2707,10 @@ async function main(): Promise<void> {
 
   const pruneTimer = setInterval(pruneTransports, Math.min(config.httpSessionTtlMs, 60_000));
   pruneTimer.unref();
+  // Expired pending approvals resolve without waiting for a consumer to
+  // touch them; the sweep is bounded and never deletes a record it cannot
+  // verify (see approvalOps.expireSweep).
+  const stopApprovalSweep = startApprovalExpirySweep();
 
   // Settings report the configured default workspace, not another MCP session's selection.
   // Use the same provider and policy checks as the status tool; never initialize or sync here.
@@ -2865,7 +2886,12 @@ async function main(): Promise<void> {
           }
         } as any);
 
-        newRecord = { transport, createdAt: Date.now(), lastSeenAt: Date.now(), activeRequests: 0, activeTools: 0, requestIds: new Set() };
+        // The requesting-connection identity is minted here and bound into
+        // this session's approvals; the class comes from which credential
+        // matched the middleware, never from a caller-supplied client name.
+        const connectionId = randomUUID();
+        const identitySource = (req as { codexproAuthClass?: "http-local" | "http-tunnel" }).codexproAuthClass ?? "http-local";
+        newRecord = { transport, connectionId, identitySource, createdAt: Date.now(), lastSeenAt: Date.now(), activeRequests: 0, activeTools: 0, requestIds: new Set() };
         if (!admitRequestIds(newRecord, req.body, res)) return;
         settleRequest = protectRequest(newRecord, res);
         (transport as any).onclose = () => {
@@ -2882,6 +2908,7 @@ async function main(): Promise<void> {
           activeSessionCount: () => transports.size,
           sessionOccupancy,
           beginToolExecution: () => protectTool(newRecord!),
+          sessionIdentity: { connectionId, identitySource },
           // OpenAI Secure MCP Tunnel caps the whole serialized envelope at
           // 10 MiB. Reserve 1 MiB for protocol/transport metadata; not a delivery guarantee.
           ...(process.env.CODEXPRO_TUNNEL === "openai" ? { maxSerializedToolResultBytes: 9 * 1024 * 1024 } : {}),
@@ -3011,6 +3038,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(pruneTimer);
+    stopApprovalSweep();
     for (const record of transports.values()) closeTransport(record);
     transports.clear();
     await runtimeState.close();

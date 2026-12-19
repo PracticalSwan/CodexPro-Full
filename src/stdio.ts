@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
 import { createStdioTransportCompat } from "./mcpCompat.js";
 import { loadConfig } from "./config.js";
 import { createCodexProServer } from "./server.js";
+import { startApprovalExpirySweep } from "./approvalOps.js";
 import { CODEXPRO_VERSION } from "./packageIdentity.js";
 import { assertNoPackageUpdate } from "./updateGuard.js";
 
@@ -30,8 +32,13 @@ async function main(): Promise<void> {
   assertNoPackageUpdate();
   process.env.CODEXPRO_ALLOW_NO_HTTP_TOKEN ??= "1";
   const config = loadConfig();
-  const server = createCodexProServer(config);
+  const server = createCodexProServer(config, {
+    // One process is one local stdio client; its minted connection identity
+    // keeps approval bindings connection-scoped like every other transport.
+    sessionIdentity: { connectionId: randomUUID(), identitySource: "stdio" }
+  });
   const transport = createStdioTransportCompat();
+  startApprovalExpirySweep();
   await server.connect(transport);
 }
 
