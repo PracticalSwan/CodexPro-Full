@@ -195,10 +195,12 @@ try {
       const sddl = readSddl(target);
       assert(/D:[A-Z]*P/.test(sddl), `${path.basename(target)} descriptor must be protected (inheritance removed): ${sddl.slice(0, 200)}`);
       assert(/\(A;[A-Z;]*;FA;;;(BA|SY)\)/.test(sddl), `${path.basename(target)} must grant Full to Administrators/SYSTEM`);
-      // The current user's ACE appears as its raw SID (SDDL always carries
-      // SIDs); the account-name fallback guards against renderer differences.
+      // The current user's ACE appears as its raw SID, its account name, or —
+      // when the account is the local RID-500 administrator on a hosted image
+      // — the SDDL `LA` (Local Administrator) abbreviation.
       const accountName = identity.includes('\\') ? identity.split('\\')[1] : identity;
-      assert(sddl.includes(userSid) || sddl.toLowerCase().includes(accountName.toLowerCase()),
+      const localAdminAbbrev = userSid.endsWith('-500') && /\(A;[A-Z;]*;FA;;;LA\)/.test(sddl);
+      assert(sddl.includes(userSid) || sddl.toLowerCase().includes(accountName.toLowerCase()) || localAdminAbbrev,
         `${path.basename(target)} must grant Full to the current user (${userSid} / ${accountName}); sddl=${sddl.slice(0, 400)}`);
       assert(!/\(A;[A-Z;]*;FA;;;(WD|BU)\)/.test(sddl), `${path.basename(target)} must not grant Everyone/Users: ${sddl.slice(0, 200)}`);
     }

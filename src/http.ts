@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { timingSafeEqual } from "node:crypto";
 import { SettingsConflictError } from "../scripts/settings-storage.mjs";
@@ -3015,19 +3016,27 @@ async function main(): Promise<void> {
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
   const requestShutdown = (): void => {
-    const forceTimer = setTimeout(() => process.exit(1), 6000);
-    forceTimer.unref();
+    // A close step can block the event loop (synchronous state flushing on a
+    // slow disk), which would never fire an in-process force timer. The
+    // detached watchdog enforces the shutdown bound independently of this
+    // process's loop; killing an already-exited parent is harmless.
+    const watchdog = spawn(process.execPath, ["-e", `setTimeout(() => { try { process.kill(${process.pid}, 'SIGKILL'); } catch {} }, 6000).unref();`], { detached: true, stdio: "ignore", windowsHide: true });
+    watchdog.unref();
     void shutdown().then(
-      () => { clearTimeout(forceTimer); process.exit(0); },
-      (error) => { clearTimeout(forceTimer); console.error(error instanceof Error ? error.stack ?? error.message : String(error)); process.exit(1); }
+      () => process.exit(0),
+      (error) => { console.error(error instanceof Error ? error.stack ?? error.message : String(error)); process.exit(1); }
     );
   };
   process.once("SIGINT", requestShutdown);
   process.once("SIGTERM", requestShutdown);
   // Only launcher-spawned HTTP children have an IPC channel. Parent loss
   // closes that channel without requiring PID scans or inferred ownership.
+  // The bounded poll is a belt to the disconnect event's suspenders: a lost
+  // parent-loss notification must not leave an orphaned server behind.
   if (typeof process.send === "function") {
     process.once("disconnect", requestShutdown);
+    const parentLossPoll = setInterval(() => { if (!process.connected) requestShutdown(); }, 1_000);
+    parentLossPoll.unref();
     if (!process.connected) requestShutdown();
   }
 }

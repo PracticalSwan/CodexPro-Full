@@ -32,9 +32,14 @@ export function processStartIdentity(pid: number): string | null {
 }
 
 function probeProcessStartIdentity(pid: number): string | null {
+  // 10 seconds matches the established hosted-Windows PowerShell bound: cold
+  // PowerShell starts on GitHub runners were observed to exceed tighter
+  // timeouts (historical CIM/process-inventory findings), and every probe
+  // remains bounded and fail-closed.
+  const probeTimeoutMs = 10_000;
   if (process.platform === "win32") {
     const command = "$p=Get-Process -Id " + pid + " -ErrorAction Stop; $p.StartTime.ToUniversalTime().Ticks";
-    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8", timeout: 3_000, windowsHide: true });
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8", timeout: probeTimeoutMs, windowsHide: true });
     const value = String(result.stdout ?? "").trim();
     return result.status === 0 && /^\d+$/.test(value) ? `win:${value}` : null;
   }
@@ -47,7 +52,7 @@ function probeProcessStartIdentity(pid: number): string | null {
       return startTicks && /^\d+$/.test(startTicks) ? `linux:${startTicks}` : null;
     } catch { return null; }
   }
-  const result = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 3_000 });
+  const result = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: probeTimeoutMs });
   const value = String(result.stdout ?? "").trim();
   return result.status === 0 && value ? `${process.platform}:${value}` : null;
 }

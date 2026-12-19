@@ -9,5 +9,13 @@ export function restrictedWorkerEnvironment(seed: NodeJS.ProcessEnv): NodeJS.Pro
   const allow = new Set(WORKER_ENV_KEYS.map(normalize));
   const env: NodeJS.ProcessEnv = { ...seed };
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined && allow.has(normalize(key))) env[key] = value;
+  // Windows identity probing spawns PowerShell, whose module autoload breaks
+  // when PSModulePath is absent or points at a stale location (observed on
+  // hosted runners). Set the system module path deterministically instead of
+  // inheriting one.
+  if (process.platform === "win32") {
+    const systemRoot = env.SystemRoot ?? "C:\\Windows";
+    env.PSModulePath = `${systemRoot}\\System32\\WindowsPowerShell\\v1.0\Modules`;
+  }
   return env;
 }
