@@ -2,11 +2,14 @@
 // is read, written, rotated or transmitted: every value below is locally
 // generated fixture data, and every filesystem path is inside the owned
 // fixture. Covers launcher output chunk-boundary redaction and the synthetic
-// key-store lifecycle: ACL hardening, linked/non-regular refusal, concurrent
-// rotation, interrupted persistence, OS permission failure and exposure
-// surfaces (logs, command output, process arguments).
+// key-store lifecycle: ACL hardening verified by exact DACL trustee
+// comparison, POSIX 0600/0700 modes with broad-permission refusal, linked or
+// non-regular refusal at the key file and the secrets-directory level,
+// genuinely concurrent rotation with concurrent readers, interrupted
+// persistence, OS permission failure and exposure surfaces (logs, command
+// output, process arguments).
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -128,12 +131,6 @@ const VALUE_B = 'synthetic-key-VALUE_B-fedcba9876543210';
 const VALUE_C = 'synthetic-key-VALUE_C-0000000000000000';
 const childrenExit = [];
 
-function runChild(script, args) {
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, ...args], { encoding: 'utf8', timeout: 60000 });
-  childrenExit.push(result);
-  return result;
-}
-
 function listSecretsDir() {
   return fs.existsSync(secretsDir) ? fs.readdirSync(secretsDir) : [];
 }
@@ -191,35 +188,104 @@ try {
       assert(sddl.includes('D:'), `unexpected Get-Acl SDDL for ${path.basename(target)}: ${sddl.slice(0, 160)}`);
       return sddl;
     };
+    // Effective access is verified by parsing the DACL into ACE tuples and
+    // comparing the trustee set exactly: substring checks would still accept
+    // an extra principal (Authenticated Users, another user's SID) or a
+    // non-Full grant hidden behind the expected ACEs.
+    const accountName = identity.includes('\\') ? identity.split('\\')[1] : identity;
+    // The current user's ACE appears as its raw SID, its account name, or —
+    // when the account is the local RID-500 administrator on a hosted image
+    // — the SDDL `LA` (Local Administrator) abbreviation.
+    const isExpectedTrustee = (trustee) =>
+      trustee === userSid ||
+      trustee.toLowerCase() === accountName.toLowerCase() ||
+      (userSid.endsWith('-500') && trustee === 'LA');
+    const ALLOW_TYPES = new Set(['A', 'OA', 'CA']); // grant families; deny/audit ACEs never grant
     for (const target of [keyFile, secretsDir]) {
       const sddl = readSddl(target);
       assert(/D:[A-Z]*P/.test(sddl), `${path.basename(target)} descriptor must be protected (inheritance removed): ${sddl.slice(0, 200)}`);
-      assert(/\(A;[A-Z;]*;FA;;;(BA|SY)\)/.test(sddl), `${path.basename(target)} must grant Full to Administrators/SYSTEM`);
-      // The current user's ACE appears as its raw SID, its account name, or —
-      // when the account is the local RID-500 administrator on a hosted image
-      // — the SDDL `LA` (Local Administrator) abbreviation.
-      const accountName = identity.includes('\\') ? identity.split('\\')[1] : identity;
-      const localAdminAbbrev = userSid.endsWith('-500') && /\(A;[A-Z;]*;FA;;;LA\)/.test(sddl);
-      assert(sddl.includes(userSid) || sddl.toLowerCase().includes(accountName.toLowerCase()) || localAdminAbbrev,
+      // Only the DACL section defines effective access; an S: audit section
+      // must not contribute trustees.
+      const daclStart = sddl.indexOf('D:');
+      assert(daclStart >= 0, `${path.basename(target)} must contain a DACL: ${sddl.slice(0, 200)}`);
+      const saclStart = sddl.indexOf('S:', daclStart + 2);
+      const dacl = saclStart >= 0 ? sddl.slice(daclStart, saclStart) : sddl.slice(daclStart);
+      const aceParts = (dacl.match(/\(([A-Z]{1,2});[^;]*;[^;]*;[^;]*;[^;]*;[^)]*\)/g) ?? [])
+        .map(ace => ace.slice(1, -1).split(';'));
+      assert(aceParts.length > 0, `${path.basename(target)} DACL must contain parseable ACEs: ${sddl.slice(0, 300)}`);
+      const allowAces = aceParts.filter(([type]) => ALLOW_TYPES.has(type));
+      assert(allowAces.length > 0, `${path.basename(target)} must contain allow ACEs: ${sddl.slice(0, 300)}`);
+      const hasFull = (match) => allowAces.some(parts => match(parts[5]) && parts[2] === 'FA');
+      for (const parts of allowAces) {
+        assert(isExpectedTrustee(parts[5]) || ['BA', 'SY'].includes(parts[5]),
+          `${path.basename(target)} must not grant access to unexpected principal ${parts[5]}: ${sddl.slice(0, 400)}`);
+      }
+      assert(hasFull(trustee => trustee === 'BA'), `${path.basename(target)} must grant Full to Administrators: ${sddl.slice(0, 300)}`);
+      assert(hasFull(trustee => trustee === 'SY'), `${path.basename(target)} must grant Full to SYSTEM: ${sddl.slice(0, 300)}`);
+      assert(hasFull(isExpectedTrustee),
         `${path.basename(target)} must grant Full to the current user (${userSid} / ${accountName}); sddl=${sddl.slice(0, 400)}`);
-      assert(!/\(A;[A-Z;]*;FA;;;(WD|BU)\)/.test(sddl), `${path.basename(target)} must not grant Everyone/Users: ${sddl.slice(0, 200)}`);
+      console.log(`[credential] ${path.basename(target)} DACL verified: ${allowAces.length} allow ACE(s), trustees exactly BA/SYSTEM/current user`);
     }
   }
 
+  // 2b-posix. POSIX permissions: the key file is 0600 and the secrets
+  // directory 0700 after a save, and a too-broad key file is refused at
+  // resolution instead of being read.
+  if (process.platform !== 'win32') {
+    const fileMode = fs.statSync(keyFile).mode & 0o777;
+    assert.equal(fileMode, 0o600, `key file must be 0600 on POSIX, got ${fileMode.toString(8)}`);
+    const dirMode = fs.statSync(secretsDir).mode & 0o777;
+    assert.equal(dirMode, 0o700, `secrets directory must be 0700 on POSIX, got ${dirMode.toString(8)}`);
+    fs.chmodSync(keyFile, 0o644);
+    const refused = resolveOpenAiRuntimeKey(home, {});
+    assert.equal(refused.reference, '', 'a too-broad key file must not resolve');
+    assert(refused.description.includes('too broad'), `refusal must name the breadth: ${refused.description}`);
+    fs.chmodSync(keyFile, 0o600);
+    const restored = resolveOpenAiRuntimeKey(home, {});
+    assert.equal(restored.reference, `file:${keyFile}`, 'restored permissions resolve again');
+    console.log('[credential] POSIX 0600/0700 hardening and broad-permission refusal verified');
+  }
+
   // 2c. Concurrent rotation: two independent processes save different values
-  // simultaneously; the final file is exactly one of them and no tmp debris.
+  // genuinely simultaneously (overlapping spawns, not sequential runs) while
+  // concurrent readers resolve the key. Every observation must be a
+  // resolvable reference or a complete initial/old/new value — never empty,
+  // partial or refused — the final file is exactly one of the saved values and
+  // no tmp debris remains.
   {
     const script = `import { saveOpenAiRuntimeKey } from ${JSON.stringify(moduleUrl)};\nsaveOpenAiRuntimeKey(process.argv[1], process.argv[2]);\n`;
-    const results = [
-      runChild(script, [home, VALUE_B]),
-      runChild(script, [home, VALUE_C])
-    ];
-    for (const [index, result] of results.entries()) {
-      assert.equal(result.status, 0, `rotation child ${index} must exit cleanly: ${result.stderr ?? ''}`);
+    const reading = { value: true };
+    const observations = [];
+    const readers = Array.from({ length: 4 }, () => (async () => {
+      while (reading.value) {
+        const duringRotation = resolveOpenAiRuntimeKey(home, {});
+        observations.push(duringRotation.reference);
+        if (duringRotation.reference.startsWith('file:')) {
+          try { observations.push(fs.readFileSync(keyFile, 'utf8')); }
+          catch (error) { observations.push(`read-error:${error?.code ?? 'unknown'}`); }
+        }
+        await new Promise(resolve => setTimeout(resolve, 2));
+      }
+    })());
+    const rotations = [VALUE_B, VALUE_C].map(value => new Promise(resolve => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script, home, value], { stdio: 'ignore' });
+      child.on('exit', (code, signal) => { childrenExit.push({ status: code, signal, error: null }); resolve(code); });
+      child.on('error', () => { childrenExit.push({ status: null, signal: null, error: new Error('rotation child failed to start') }); resolve(null); });
+    }));
+    const rotationCodes = await Promise.all(rotations);
+    reading.value = false;
+    await Promise.all(readers);
+    assert(rotationCodes.every(code => code === 0), 'both rotation children must exit cleanly');
+    assert(observations.length > 0, 'concurrent readers must have observed the key during rotation');
+    for (const observed of observations) {
+      if (observed.startsWith('file:')) continue;
+      assert([`${VALUE_A}\n`, `${VALUE_B}\n`, `${VALUE_C}\n`].includes(observed),
+        `every rotation-time observation must be a resolvable reference or a complete saved value, got ${String(observed).slice(0, 40)}`);
     }
     const final = fs.readFileSync(keyFile, 'utf8').trim();
     assert([VALUE_B, VALUE_C].includes(final), `concurrent rotation must land on one saved value, got ${final.slice(0, 30)}...`);
     assert(!listSecretsDir().some(name => name.endsWith('.tmp')), 'no tmp file may survive a completed rotation');
+    console.log(`[credential] rotation observed ${observations.length} concurrent reads without a torn state`);
   }
 
   // 2d. Interrupted persistence: a stale tmp file without the rename leaves
@@ -255,6 +321,35 @@ try {
     fs.writeFileSync(keyFile, '');
     const empty = resolveOpenAiRuntimeKey(home);
     assert.equal(empty.reference, '', 'empty key file must not resolve');
+  }
+
+  // 2e2. The secrets directory itself must not be a reparse point: a link at
+  // that level would redirect the whole protected location, so resolution
+  // refuses and saving refuses to write through it, leaving the target empty.
+  {
+    const escapeTarget = path.join(home, 'outside-target');
+    fs.mkdirSync(escapeTarget, { recursive: true });
+    const realDir = `${secretsDir}.real`;
+    fs.renameSync(secretsDir, realDir);
+    let linked = false;
+    try {
+      fs.symlinkSync(escapeTarget, secretsDir, process.platform === 'win32' ? 'junction' : 'dir');
+      linked = true;
+      const refused = resolveOpenAiRuntimeKey(home, {});
+      assert.equal(refused.reference, '', 'a reparse-point secrets directory must not resolve');
+      assert(refused.description.includes('refusing non-regular secrets directory'),
+        `refusal must name the linked directory: ${refused.description}`);
+      let saveError = null;
+      try { saveOpenAiRuntimeKey(home, VALUE_A); } catch (error) { saveError = error; }
+      assert(saveError && saveError.message.includes('non-regular secrets directory'),
+        `save must refuse a reparse-point secrets directory, got: ${saveError?.message ?? 'no error'}`);
+      assert(fs.readdirSync(escapeTarget).length === 0, 'nothing may be written through the refused link');
+    } finally {
+      if (linked) await unlinkOwnedJunction(secretsDir, escapeTarget);
+      fs.renameSync(realDir, secretsDir);
+      fs.rmSync(escapeTarget, { recursive: true, force: true });
+    }
+    console.log('[credential] reparse-point secrets-directory refusal verified');
   }
 
   // 2f. Real OS permission interference: deny-DELETE on the current key file
