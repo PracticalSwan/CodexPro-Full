@@ -6,7 +6,7 @@ CodexPro Full exposes MCP tools according to the running configuration and works
 
 ## Architecture and scope
 
-CodexPro Full is a local MCP server and launcher. See [Getting started](GETTING_STARTED.md) for installation and requirements. ChatGPT discovers the advertised tools, submits structured arguments, and receives bounded results. The server resolves the workspace, applies capability and path policy, executes the operation locally, and returns evidence. With the default OpenAI transport, the official tunnel-client forwards requests to the loopback HTTP server; no public project listener is needed. Alternative HTTP transports and local stdio use the same underlying tool implementations.
+CodexPro Full is a local MCP server and launcher. See [Getting started](GETTING_STARTED.md) for installation and requirements. MCP clients (ChatGPT, Claude Desktop and ZCode) discover the advertised tools, submit structured arguments, and receive bounded results. The server resolves the workspace, applies capability and path policy, executes the operation locally, and returns evidence. With the default OpenAI transport, the official tunnel-client forwards requests to the loopback HTTP server; no public project listener is needed. Alternative HTTP transports and local stdio use the same underlying tool implementations.
 
 | Layer | Responsibility |
 | --- | --- |
