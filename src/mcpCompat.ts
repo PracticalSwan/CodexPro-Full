@@ -65,3 +65,61 @@ export function createHttpTransportCompat(
 export function isInitializeRequestCompat(value: unknown): boolean {
   return isInitializeRequest(value);
 }
+
+// Provider-neutral tool presentation metadata. The generic `ui` key follows
+// the MCP Apps UI extension; the `openai/*` keys are the Apps-SDK aliases
+// ChatGPT renders. One builder owns the mapping so client-specific keys are
+// never hand-written in core tool registration, and one strip helper removes
+// them when a client presentation wants the neutral form only. Aliases stay
+// emitted by default to preserve the shipped ChatGPT connector; per-client
+// gating is decided by the caller once client identity is established.
+export const TOOL_UI_META_KEY = "ui";
+export const OPENAI_TOOL_META_KEYS = [
+  "openai/outputTemplate",
+  "openai/toolInvocation/invoking",
+  "openai/toolInvocation/invoked"
+] as const;
+export const PROVIDER_PRESENTATION_META_KEYS = [TOOL_UI_META_KEY, ...OPENAI_TOOL_META_KEYS] as const;
+
+export function buildToolCardMeta(
+  toolCardUri: string,
+  presentation: { invoking?: string; invoked?: string } = {}
+): Record<string, unknown> {
+  const meta: Record<string, unknown> = {
+    [TOOL_UI_META_KEY]: { resourceUri: toolCardUri },
+    "openai/outputTemplate": toolCardUri
+  };
+  if (presentation.invoking) meta["openai/toolInvocation/invoking"] = presentation.invoking;
+  if (presentation.invoked) meta["openai/toolInvocation/invoked"] = presentation.invoked;
+  return meta;
+}
+
+export function stripProviderPresentationMeta(meta: Record<string, unknown> | undefined): Record<string, unknown> {
+  const stripped = { ...(meta ?? {}) };
+  for (const key of PROVIDER_PRESENTATION_META_KEYS) delete stripped[key];
+  return stripped;
+}
+
+// Widget resources carry the same dual shape: neutral `ui` keys plus the
+// OpenAI Apps-SDK aliases. One builder keeps the two spellings from
+// diverging (note the alias CSP keys use snake_case while the `ui` CSP uses
+// camelCase — preserved exactly as the SDK documents them).
+export function buildWidgetResourceMeta(presentation: {
+  description: string;
+  prefersBorder: boolean;
+  domain: string;
+  clipboardWrite?: boolean;
+}): Record<string, unknown> {
+  return {
+    [TOOL_UI_META_KEY]: {
+      prefersBorder: presentation.prefersBorder,
+      ...(presentation.clipboardWrite ? { permissions: { clipboardWrite: {} } } : {}),
+      domain: presentation.domain,
+      csp: { connectDomains: [], resourceDomains: [] }
+    },
+    "openai/widgetDescription": presentation.description,
+    "openai/widgetPrefersBorder": presentation.prefersBorder,
+    "openai/widgetDomain": presentation.domain,
+    "openai/widgetCSP": { connect_domains: [], resource_domains: [] }
+  };
+}

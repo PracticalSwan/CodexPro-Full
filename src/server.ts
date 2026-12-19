@@ -5,7 +5,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/server";
-import { mcpRuntimeCapabilities, registerToolCompat } from "./mcpCompat.js";
+import { buildToolCardMeta, buildWidgetResourceMeta, mcpRuntimeCapabilities, PROVIDER_PRESENTATION_META_KEYS, registerToolCompat, stripProviderPresentationMeta } from "./mcpCompat.js";
 import { executionBackendStatus } from "./execution/index.js";
 import { projectTrustStatus } from "./projectTrust.js";
 import { readWorkspaceProfile } from "./profileStore.js";
@@ -253,11 +253,10 @@ function tagToolResult(result: any, name: string, options: Record<string, unknow
   return result;
 }
 
-function toolCardMeta(): Record<string, unknown> {
-  return {
-    ui: { resourceUri: TOOL_CARD_URI },
-    "openai/outputTemplate": TOOL_CARD_URI
-  };
+// The one tool-card metadata builder: provider-neutral `ui` keys plus the
+// documented OpenAI Apps-SDK aliases, owned by the mcpCompat seam.
+function toolCardMeta(presentation: { invoking?: string; invoked?: string } = {}): Record<string, unknown> {
+  return buildToolCardMeta(TOOL_CARD_URI, presentation);
 }
 
 const TOOL_CARD_RENDER_TOOL_NAMES = new Set<string>([
@@ -287,13 +286,6 @@ const TOOL_CARD_RENDER_TOOL_NAMES = new Set<string>([
   "read_codex_session_around"
 ]);
 
-const OPTIONAL_TOOL_CARD_META = [
-  "ui",
-  "openai/outputTemplate",
-  "openai/toolInvocation/invoking",
-  "openai/toolInvocation/invoked"
-] as const;
-
 function usesToolCard(config: CodexProConfig, name: string): boolean {
   return config.toolCards && TOOL_CARD_RENDER_TOOL_NAMES.has(name);
 }
@@ -304,16 +296,13 @@ function descriptorOptionsForConfig(config: CodexProConfig, name: string, option
     return {
       ...options,
       _meta: {
-        "openai/toolInvocation/invoking": title + "...",
-        "openai/toolInvocation/invoked": title + " ready",
+        ...toolCardMeta({ invoking: title + "...", invoked: title + " ready" }),
         ...((options._meta as Record<string, unknown> | undefined) ?? {}),
         ...toolCardMeta()
       }
     };
   }
-  const meta = { ...((options._meta as Record<string, unknown> | undefined) ?? {}) };
-  for (const key of OPTIONAL_TOOL_CARD_META) delete meta[key];
-  return { ...options, _meta: meta };
+  return { ...options, _meta: stripProviderPresentationMeta(options._meta as Record<string, unknown> | undefined) };
 }
 
 function toolCallLoggingEnabled(): boolean {
@@ -347,24 +336,12 @@ function registerToolCardResource(server: McpServer, config: CodexProConfig): vo
             uri,
             mimeType: TOOL_CARD_MIME_TYPE,
             text: toolCardWidgetHtml,
-            _meta: {
-              ui: {
-                prefersBorder: true,
-                permissions: { clipboardWrite: {} },
-                domain: config.widgetDomain,
-                csp: {
-                  connectDomains: [],
-                  resourceDomains: []
-                }
-              },
-              "openai/widgetDescription": "Renders CodexPro Full workspace orientation, diagnostics, changes, verification, handoff plans and explicitly enabled session transcript pages. Routine Bash calls return ordinary MCP transcripts.",
-              "openai/widgetPrefersBorder": true,
-              "openai/widgetDomain": config.widgetDomain,
-              "openai/widgetCSP": {
-                connect_domains: [],
-                resource_domains: []
-              }
-            }
+            _meta: buildWidgetResourceMeta({
+              description: "Renders CodexPro Full workspace orientation, diagnostics, changes, verification, handoff plans and explicitly enabled session transcript pages. Routine Bash calls return ordinary MCP transcripts.",
+              prefersBorder: true,
+              domain: config.widgetDomain,
+              clipboardWrite: true
+            })
           }
         ]
       })
@@ -1936,11 +1913,7 @@ export function createCodexProServer(
         action: z.string().optional().describe("Action or registered tool name. Use list_actions to see what this server mode allows."),
         args: z.record(z.string(), z.any()).optional().describe("Arguments for the selected action. Same shape as the wrapped CodexPro Full tool.")
       },
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Running CodexPro Full supertool action...",
-        "openai/toolInvocation/invoked": "CodexPro Full supertool action complete"
-      }
+      _meta: toolCardMeta({ invoking: "Running CodexPro Full supertool action...", invoked: "CodexPro Full supertool action complete" })
     },
     async (args) => {
       const action = normalizeSupertoolAction(args.action);
@@ -2016,11 +1989,7 @@ export function createCodexProServer(
       description: "Show CodexPro Full server configuration, safety modes, limits, and blocked paths. Does not reveal auth tokens.",
       inputSchema: {},
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading CodexPro Full server config...",
-        "openai/toolInvocation/invoked": "CodexPro Full server config ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading CodexPro Full server config...", invoked: "CodexPro Full server config ready" })
     },
     async () => {
       const execution = executionBackendStatus(config);
@@ -2711,11 +2680,7 @@ export function createCodexProServer(
         max_skills: z.number().int().min(1).max(120).optional().describe("Maximum skills to inspect during the inventory check. Default: 40.")
       },
       annotations: HANDOFF_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Running CodexPro Full self-test...",
-        "openai/toolInvocation/invoked": "CodexPro Full self-test complete"
-      }
+      _meta: toolCardMeta({ invoking: "Running CodexPro Full self-test...", invoked: "CodexPro Full self-test complete" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3079,11 +3044,7 @@ export function createCodexProServer(
         max_skills: z.number().int().min(1).max(500).optional().describe("Maximum skills to list. Default: 120.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading CodexPro Full inventory...",
-        "openai/toolInvocation/invoked": "CodexPro Full inventory ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading CodexPro Full inventory...", invoked: "CodexPro Full inventory ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3129,11 +3090,7 @@ export function createCodexProServer(
         max_bytes: z.number().int().min(1000).max(100000).optional().describe("Maximum bytes to return from SKILL.md. Default: 40000.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Loading skill instructions...",
-        "openai/toolInvocation/invoked": "Skill instructions loaded"
-      }
+      _meta: toolCardMeta({ invoking: "Loading skill instructions...", invoked: "Skill instructions loaded" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3175,11 +3132,7 @@ export function createCodexProServer(
       description: "List currently authorized roots, directory availability, saved next-launch project preferences, opened session workspaces and the selected workspace.",
       inputSchema: {},
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Listing CodexPro Full workspaces...",
-        "openai/toolInvocation/invoked": "CodexPro Full workspaces listed"
-      }
+      _meta: toolCardMeta({ invoking: "Listing CodexPro Full workspaces...", invoked: "CodexPro Full workspaces listed" })
     },
     async () => {
       const selectedWorkspaceId = workspaces.currentSelectionId();
@@ -3244,11 +3197,7 @@ export function createCodexProServer(
         include_global_skills: z.boolean().optional().describe("Also scan installed user/plugin skills when include_skills=true. Default: false.")
       },
       annotations: SESSION_READ_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Opening current CodexPro Full workspace...",
-        "openai/toolInvocation/invoked": "Current CodexPro Full workspace opened"
-      }
+      _meta: toolCardMeta({ invoking: "Opening current CodexPro Full workspace...", invoked: "Current CodexPro Full workspace opened" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3305,11 +3254,7 @@ export function createCodexProServer(
         bootstrap_context: z.boolean().optional().describe("Deprecated and ignored. Use handoff_to_agent to create .ai-bridge files.")
       },
       annotations: SESSION_READ_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Opening CodexPro Full workspace...",
-        "openai/toolInvocation/invoked": "CodexPro Full workspace opened"
-      }
+      _meta: toolCardMeta({ invoking: "Opening CodexPro Full workspace...", invoked: "CodexPro Full workspace opened" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3363,11 +3308,7 @@ export function createCodexProServer(
         include_global_skills: z.boolean().optional().describe("Also scan home-level skill folders when include_skills=true. Default: false.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Collecting workspace snapshot...",
-        "openai/toolInvocation/invoked": "Workspace snapshot ready"
-      }
+      _meta: toolCardMeta({ invoking: "Collecting workspace snapshot...", invoked: "Workspace snapshot ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3474,11 +3415,7 @@ export function createCodexProServer(
         continuation_token: z.string().regex(/^batch_[A-Za-z0-9-]{1,80}$/).optional().describe("Opaque continuation token from an incomplete inspect_workspace call; repeat the same request arguments.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Inspecting workspace analysis...",
-        "openai/toolInvocation/invoked": "Workspace analysis ready"
-      }
+      _meta: toolCardMeta({ invoking: "Inspecting workspace analysis...", invoked: "Workspace analysis ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3564,11 +3501,7 @@ export function createCodexProServer(
         max_entries: z.number().int().min(1).max(3000).optional().describe("Maximum entries. Default: 800.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Listing workspace files...",
-        "openai/toolInvocation/invoked": "Workspace files listed"
-      }
+      _meta: toolCardMeta({ invoking: "Listing workspace files...", invoked: "Workspace files listed" })
     },
     async (args) => {
       const workspace = workspaceForPath(args.workspace_id, args.path ?? ".");
@@ -3602,11 +3535,7 @@ export function createCodexProServer(
         include_tests: z.boolean().optional().describe("Include related tests in structured results. Default: false.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Searching workspace...",
-        "openai/toolInvocation/invoked": "Workspace search complete"
-      }
+      _meta: toolCardMeta({ invoking: "Searching workspace...", invoked: "Workspace search complete" })
     },
     async (args) => {
       const workspace = workspaceForPath(args.workspace_id, args.path ?? ".");
@@ -3648,11 +3577,7 @@ export function createCodexProServer(
         max_bytes: z.number().int().min(1000).max(2000000).optional().describe("Maximum file bytes. Capped by server config.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading file...",
-        "openai/toolInvocation/invoked": "File read"
-      }
+      _meta: toolCardMeta({ invoking: "Reading file...", invoked: "File read" })
     },
     async (args) => {
       const workspace = workspaceForPath(args.workspace_id, args.path);
@@ -3678,11 +3603,7 @@ export function createCodexProServer(
         path: z.string().describe("Workspace-relative path, or an absolute native path when the Unrestricted profile authorizes its host scope.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Inspecting file metadata...",
-        "openai/toolInvocation/invoked": "File metadata inspected"
-      }
+      _meta: toolCardMeta({ invoking: "Inspecting file metadata...", invoked: "File metadata inspected" })
     },
     async (args) => {
       const workspace = workspaceForPath(args.workspace_id, args.path);
@@ -3704,11 +3625,7 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key; reuse returns the existing operation instead of repeating the mutation.")
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Creating directory...",
-        "openai/toolInvocation/invoked": "Directory created"
-      }
+      _meta: toolCardMeta({ invoking: "Creating directory...", invoked: "Directory created" })
     },
     async (args) => {
       const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.path);
@@ -3732,11 +3649,7 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key; reuse returns the existing operation instead of repeating the mutation.")
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Moving path...",
-        "openai/toolInvocation/invoked": "Path moved"
-      }
+      _meta: toolCardMeta({ invoking: "Moving path...", invoked: "Path moved" })
     },
     async (args) => {
       const scope = toolScopes.get(args) ?? effectScope(workspaces.getWorkspace(args.workspace_id), "move_path", args);
@@ -3766,11 +3679,7 @@ export function createCodexProServer(
         sort: z.enum(["cpu", "memory", "pid"]).optional().describe("Sort order. Default: cpu descending.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Listing host processes...",
-        "openai/toolInvocation/invoked": "Host processes listed"
-      }
+      _meta: toolCardMeta({ invoking: "Listing host processes...", invoked: "Host processes listed" })
     },
     async (args) => {
       const snapshot = listHostProcesses(config, {
@@ -3972,11 +3881,7 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing durable operation instead of repeating the mutation."),
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Writing file...",
-        "openai/toolInvocation/invoked": "File written"
-      }
+      _meta: toolCardMeta({ invoking: "Writing file...", invoked: "File written" })
     },
     async (args) => {
       const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.path);
@@ -4028,11 +3933,7 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing durable operation instead of repeating the mutation."),
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Editing file...",
-        "openai/toolInvocation/invoked": "File edited"
-      }
+      _meta: toolCardMeta({ invoking: "Editing file...", invoked: "File edited" })
     },
     async (args) => {
       const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.path);
@@ -4080,11 +3981,7 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing durable operation instead of repeating the mutation."),
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Applying patch...",
-        "openai/toolInvocation/invoked": "Patch applied"
-      }
+      _meta: toolCardMeta({ invoking: "Applying patch...", invoked: "Patch applied" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -4151,10 +4048,8 @@ export function createCodexProServer(
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
       _meta: {
-        ...toolCardMeta(),
-        "openai/fileParams": ["file"],
-        "openai/toolInvocation/invoking": "Importing attachment...",
-        "openai/toolInvocation/invoked": "Attachment imported"
+        ...toolCardMeta({ invoking: "Importing attachment...", invoked: "Attachment imported" }),
+        "openai/fileParams": ["file"]
       }
     },
     async (args) => {
@@ -4999,11 +4894,7 @@ export function createCodexProServer(
         path: z.string().optional().describe("Optional file path relative to workspace root.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading git status...",
-        "openai/toolInvocation/invoked": "Git status ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading git status...", invoked: "Git status ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5037,11 +4928,7 @@ export function createCodexProServer(
         include_diff: z.boolean().optional().describe("Include the raw unified diff in the response. Default: true. Set false for stats-only checks.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading git diff...",
-        "openai/toolInvocation/invoked": "Git diff ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading git diff...", invoked: "Git diff ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5104,11 +4991,7 @@ export function createCodexProServer(
         mark_reviewed: z.boolean().optional().describe("Update the last-shown review checkpoint after this call. Default: true.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Summarizing workspace changes...",
-        "openai/toolInvocation/invoked": "Workspace changes summarized"
-      }
+      _meta: toolCardMeta({ invoking: "Summarizing workspace changes...", invoked: "Workspace changes summarized" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5224,11 +5107,7 @@ export function createCodexProServer(
         workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading agent handoff context...",
-        "openai/toolInvocation/invoked": "Agent handoff context ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading agent handoff context...", invoked: "Agent handoff context ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5262,11 +5141,7 @@ export function createCodexProServer(
         include_tests: z.boolean().optional().describe("Include the loop-tests.txt excerpt when completed. Default: true.")
       },
       annotations: { ...READ_ONLY_ANNOTATIONS, idempotentHint: false },
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Waiting for local handoff result...",
-        "openai/toolInvocation/invoked": "Local handoff state ready"
-      }
+      _meta: toolCardMeta({ invoking: "Waiting for local handoff result...", invoked: "Local handoff state ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5473,11 +5348,7 @@ export function createCodexProServer(
         max_agent_bytes: z.number().int().min(1000).max(200000).optional().describe("Maximum combined instruction bytes (capped at 80000). Default: 80000.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Loading Codex context...",
-        "openai/toolInvocation/invoked": "Codex context ready"
-      }
+      _meta: toolCardMeta({ invoking: "Loading Codex context...", invoked: "Codex context ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5529,11 +5400,7 @@ export function createCodexProServer(
         max_total_bytes: z.number().int().min(20000).max(2000000).optional().describe("Maximum bytes in the generated bundle.")
       },
       annotations: HANDOFF_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Exporting Pro context...",
-        "openai/toolInvocation/invoked": "Pro context exported"
-      }
+      _meta: toolCardMeta({ invoking: "Exporting Pro context...", invoked: "Pro context exported" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5577,11 +5444,7 @@ export function createCodexProServer(
           query: z.string().optional().describe("Optional case-insensitive search over session id, title, cwd, and source path.")
         },
         annotations: READ_ONLY_ANNOTATIONS,
-        _meta: {
-          ...toolCardMeta(),
-          "openai/toolInvocation/invoking": "Listing local Codex sessions...",
-          "openai/toolInvocation/invoked": "Codex sessions ready"
-        }
+        _meta: toolCardMeta({ invoking: "Listing local Codex sessions...", invoked: "Codex sessions ready" })
       },
       async (args) => {
         const result = await listCodexSessions(config, {
@@ -5629,11 +5492,7 @@ export function createCodexProServer(
             max_tool_output_bytes: z.number().int().min(0).max(400000).optional().describe("Maximum bytes retained per tool output before it is truncated. Default: 20000.")
           },
           annotations: READ_ONLY_ANNOTATIONS,
-          _meta: {
-            ...toolCardMeta(),
-            "openai/toolInvocation/invoking": "Reading local Codex session...",
-            "openai/toolInvocation/invoked": "Codex session read"
-          }
+          _meta: toolCardMeta({ invoking: "Reading local Codex session...", invoked: "Codex session read" })
         },
         async (args) => {
           const result = await readCodexSession(config, {
@@ -5686,11 +5545,7 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing operation instead of rewriting handoff files.")
       },
       annotations: HANDOFF_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Writing agent handoff plan...",
-        "openai/toolInvocation/invoked": "Agent handoff plan written"
-      }
+      _meta: toolCardMeta({ invoking: "Writing agent handoff plan...", invoked: "Agent handoff plan written" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5755,11 +5610,7 @@ ${result.prompt}
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing operation instead of rewriting handoff files.")
       },
       annotations: HANDOFF_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Writing Codex handoff plan...",
-        "openai/toolInvocation/invoked": "Codex handoff plan written"
-      }
+      _meta: toolCardMeta({ invoking: "Writing Codex handoff plan...", invoked: "Codex handoff plan written" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);

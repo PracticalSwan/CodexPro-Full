@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -115,8 +114,8 @@ Options:
   --allow-home              Allow opening any workspace under your home directory.
   --mode <agent|handoff|pro>
                              Default: agent.
-                             agent = ChatGPT can read, write/edit/apply_patch files, search, and run safe bash.
-                             handoff = ChatGPT writes .ai-bridge plans for a local implementation agent.
+                             agent = the connected client can read, write/edit/apply_patch files, search, and run safe bash.
+                             handoff = the connected client writes .ai-bridge plans for a local implementation agent.
                              pro = export context for models that cannot call MCP tools.
   --agent                   Shortcut for --mode agent.
   --handoff                 Shortcut for --mode handoff.
@@ -133,7 +132,7 @@ Options:
   --bash-executable <path>  Explicit bash.exe/wsl.exe path for the selected runtime.
   --git-executable <path>   Explicit Git executable; otherwise native Git follows Git for Windows Bash when available.
   --full-bash-transcript    Shortcut for --bash-transcript full.
-  --bash-session <id>       Local bash session label exposed to ChatGPT.
+  --bash-session <id>       Local bash session label exposed to the connected client.
   --require-bash-session    Require bash calls to include matching session_id.
   --codex-sessions <off|metadata|read>
                              Opt in to read local ~/.codex session history.
@@ -144,12 +143,12 @@ Options:
                              Write mode. Default: workspace in agent mode, handoff otherwise.
                              handoff = no generic write/edit/apply_patch tools; handoff tools write bounded .ai-bridge files.
   --tool-mode <minimal|standard|full>
-                             Tool surface exposed to ChatGPT. Default: standard.
+                             Tool surface exposed to the connected client. Default: standard.
                              minimal = config/self-test plus open/read/write/edit/apply_patch/bash/show_changes.
                              full = expose every compatibility and advanced tool.
-  --widget-domain <origin>   Dedicated HTTPS origin for ChatGPT widget iframes.
+  --widget-domain <origin>   Dedicated HTTPS origin for connector widget iframes.
                              Required for app submission. Default: https://practicalswan.github.io.
-  --tool-cards <on|off>      ChatGPT tool cards for selected results. Default: on.
+  --tool-cards <on|off>      Rich tool cards for the OpenAI connector. Default: on.
   --auto-update <on|off>     Skip startup updates for this launch with off. Default: user preference (on).
   --analysis <on|off>        Enable built-in repository analysis. Default: on.
   --artifact-export <on|off> Enable export_file. Default: off unless saved.
@@ -161,7 +160,7 @@ Options:
   --allow-git-push <on|off>  Expose guarded git_push. Default: off.
   --inherit-env <on|off>     Allow unrestricted parent env inheritance. Default: off.
   --tunnel <openai|none|cloudflare|cloudflare-named|ngrok|tailscale>
-                             Connect ChatGPT to local MCP. Default: openai.
+                             Connect an MCP client to local MCP. Default: openai (OpenAI Secure MCP Tunnel).
                              openai = OpenAI Secure MCP Tunnel using the official tunnel-client.
                              cloudflare = quick tunnel with a new URL each restart.
                              cloudflare-named = stable hostname using a named tunnel.
@@ -189,7 +188,7 @@ Options:
   --yes                     Confirm settings delete/reset without prompting.
   --install-cloudflared     Install/reinstall cloudflared into ~/.codexpro/bin.
   --no-install-cloudflared  Do not auto-install cloudflared when missing.
-  --copy-url                Copy the ChatGPT Server URL to clipboard. Default for public HTTPS URLs.
+  --copy-url                Copy the MCP server URL to clipboard. Default for public HTTPS URLs.
   --no-copy-url             Do not copy the Server URL.
   --open-chatgpt            Open ChatGPT connector settings after the URL is ready.
   --headless                Run without prompts, clipboard, browser opening, or the control panel.
@@ -2779,7 +2778,7 @@ function loadHandoffExecution(args) {
   const maxOutputBytes = numberOption(args.maxOutputBytes ?? process.env.CODEXPRO_MAX_OUTPUT_BYTES, 120_000, 4_000, 2_000_000);
   const timeoutMs = numberOption(args.timeoutMs ?? args.timeout, 600_000, 1_000, 24 * 60 * 60_000);
   if (!fs.existsSync(planPath)) {
-    throw new Error(`No handoff plan found at ${path.relative(root, planPath)}. Ask ChatGPT to call handoff_to_agent first.`);
+    throw new Error(`No handoff plan found at ${path.relative(root, planPath)}. Ask the connected client to call handoff_to_agent first.`);
   }
   const planText = readTextFileBounded(planPath, maxReadBytes);
   const commandInfo = buildExecutorCommand(args, root, planPath, planText);
@@ -3816,9 +3815,9 @@ function createConnectorDetails(endpoint, token, localBase = '') {
 
 function printCreateAppFields(details) {
   if (details.connectionType === 'local') {
-    console.log('Local MCP client settings (not a public ChatGPT endpoint):');
+    console.log('Local MCP client settings (not a public tunnel endpoint):');
     console.log(`  Server URL: ${details.serverUrl}`);
-    console.log('  Configure a tunnel for ChatGPT access.');
+    console.log('  Configure a tunnel for public client access.');
     return;
   }
   console.log('Create App fields:');
@@ -3961,7 +3960,7 @@ function printModeHelp() {
   console.log('');
   console.log('Modes');
   console.log('  codexpro start                 agent mode: read/write/edit/apply_patch/search/bash');
-  console.log('  codexpro start --no-bash       agent mode without ChatGPT-triggered shell commands');
+  console.log('  codexpro start --no-bash       agent mode without client-triggered shell commands');
   console.log('  codexpro start --bash-session main --require-bash-session');
   console.log('  codexpro start --mode handoff  planning-only .ai-bridge handoff');
   console.log('  codexpro start --mode pro      export context for models without MCP tools');
@@ -3974,7 +3973,7 @@ function printStableUrlHelp() {
   console.log('');
   console.log('Stable URL setup');
   console.log('');
-  console.log('Quick tunnels change every restart. ChatGPT apps should use a stable URL.');
+  console.log('Quick tunnels change every restart. Public clients should use a stable URL.');
   console.log('');
   console.log('One-time Cloudflare setup with your domain:');
   console.log('  codexpro install-cloudflared');
@@ -4406,7 +4405,7 @@ async function runSetupWizard(argv) {
   const defaultRoot = path.resolve(expandHome(defaults.root ?? process.env.CODEXPRO_ROOT ?? process.cwd()));
 
   printBox('CodexPro Full setup', [
-    'This wizard prepares a ChatGPT connector for the folder you choose.',
+    'This wizard prepares your MCP connection for the folder you choose.',
     'Press Enter to accept defaults. Stable tunnel choices are saved per workspace under ~/.codexpro.'
   ]);
 
@@ -4442,7 +4441,7 @@ async function runSetupWizard(argv) {
     const modeAnswer = await ask(rl, 'Mode: agent, handoff, or pro?', defaultMode);
     const mode = normalizeSetupChoice(modeAnswer, ['agent', 'handoff', 'pro'], defaultMode);
 
-    printBox('ChatGPT connection', [
+    printBox('Client connection', [
       'OpenAI Secure MCP Tunnel is the recommended default and does not expose a public inbound MCP URL.',
       'openai = use OpenAI Secure MCP Tunnel with a Platform tunnel ID.',
       'quick  = CodexPro Full creates a Cloudflare quick tunnel for demos and local work.',

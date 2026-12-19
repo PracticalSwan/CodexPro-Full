@@ -465,7 +465,7 @@ function profileForm(config: CodexProConfig, currentConfig = config): { settings
           <legend>Optional features</legend>
           <p>Saved preferences for the next launch. See Status for effective availability and prerequisites.</p>
           <div class="feature-grid">
-            <label class="check-row"><input name="toolCards" type="checkbox" value="true"${values.toolCards ? " checked" : ""}><span>ChatGPT tool cards</span></label>
+            <label class="check-row"><input name="toolCards" type="checkbox" value="true"${values.toolCards ? " checked" : ""}><span>Tool cards</span></label>
           <label class="check-row"><input name="analysisEnabled" type="checkbox" value="true"${values.analysisEnabled ? " checked" : ""}><span>Built-in repository analysis</span></label>
           <label class="check-row"><input name="artifactExportEnabled" type="checkbox" value="true"${values.artifactExportEnabled ? " checked" : ""}><span>Artifact export</span></label>
           <label class="check-row"><input name="localServiceProbeEnabled" type="checkbox" value="true"${values.localServiceProbeEnabled ? " checked" : ""}><span>Local service probe <small>Full mode, loopback HTTP GET/HEAD only</small></span></label>
@@ -737,7 +737,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
   const capabilityRow = (name: string, state: string, reason: string) =>
     `<div class="capability-row"><span class="feature-name">${escapeHtml(name)}</span><span class="pill ${state === "available" ? "" : state === "disabled" ? "neutral" : "warn"}">${escapeHtml(state === "degraded" ? "Unverified" : state.charAt(0).toUpperCase() + state.slice(1))}</span><span class="feature-reason">${escapeHtml(reason)}</span></div>`;
   const capabilityRows = capabilities.map(c => capabilityRow(capabilityNames[c.id] ?? c.id, c.state, c.reason)).concat([
-    capabilityRow("ChatGPT tool cards", config.toolCards ? "available" : "disabled", config.toolCards ? "Rich cards enabled for selected results; Bash returns ordinary transcripts. Rendering depends on the connected MCP client." : "Disabled for this runtime."),
+    capabilityRow("Tool cards", config.toolCards ? "available" : "disabled", config.toolCards ? "Rich cards enabled for selected results; Bash returns ordinary transcripts. Rendering depends on the connected MCP client." : "Disabled for this runtime."),
     capabilityRow("Counterfactual Test Lab", registeredTools.includes("challenge_tests") ? "available" : "unavailable", registeredTools.includes("challenge_tests") ? "Run trusted tests in disposable source snapshots." : "Requires Full mode, workspace writes and host Bash."),
     capabilityRow("Offline Contract Lab", registeredTools.includes("simulate_contract") ? "available" : "unavailable", registeredTools.includes("simulate_contract") ? "Generate deterministic offline API response fixtures." : "Requires Full mode.")
   ]).join("");
@@ -749,8 +749,8 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
   const chatgptUrl = "https://chatgpt.com/#settings/Connectors";
   const controls = [
     copyCommand("Re-run setup wizard", "Use the CLI for broader profile edits that are intentionally not exposed here.", "codexpro setup"),
-    copyCommand("Copy local MCP URL", "Useful for a local MCP client. ChatGPT usually needs the public tunnel URL copied by the terminal.", localMcp, localMcpDisplay, "local-mcp"),
-    copyCommand("Start without bash", "Restart with file tools but no ChatGPT-triggered bash tool.", `codexpro start --root ${rootArg} --no-bash`),
+    copyCommand("Copy local MCP URL", "Useful for a local MCP client. ChatGPT connects through the tunnel URL instead.", localMcp, localMcpDisplay, "local-mcp"),
+    copyCommand("Start without bash", "Restart with file tools but no client-triggered bash tool.", `codexpro start --root ${rootArg} --no-bash`),
     copyCommand("Require explicit bash target", "Restart so bash calls must include this matching session_id.", `codexpro start --root ${rootArg} --bash-session ${sessionArg} --require-bash-session`),
     copyCommand("Show Codex session list", "Restart with read-only local Codex session metadata in full tool mode.", `codexpro start --root ${rootArg} --tool-mode full --codex-sessions metadata`),
     copyCommand("Read Codex transcripts", "Restart with bounded local transcript reads from Codex JSONL history.", `codexpro start --root ${rootArg} --tool-mode full --codex-sessions read`),
@@ -762,7 +762,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="/favicon.ico">
-  <title>CodexPro Full Local Control - ChatGPT Workspace Agent</title>
+  <title>CodexPro Full Local Control - MCP Workspace Agent</title>
   <script nonce="${nonce}">
     try {
       const savedAppearance = localStorage.getItem("codexpro-appearance");
@@ -1775,13 +1775,13 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     <section class="panel" id="connect" data-view="connect">
         <div class="section-head">
           <div>
-          <h2>Connect ChatGPT</h2>
+          <h2>Connect a client</h2>
             <p>Connect using a Tunnel ID for OpenAI, or a Server URL for HTTP tunnel providers.</p>
           </div>
         </div>
         ${profileMarkup.connection}
         <p class="note">To change your provider, open <a href="#profile">Settings</a> and save for the next launch.</p>
-        ${connectionProvider === "none" ? `<p class="note">Local-only access does not provide a public ChatGPT endpoint. Use a local MCP client, or configure a tunnel in Settings and start it manually.</p>` : connectionProvider === "openai" ? `<ol class="steps">
+        ${connectionProvider === "none" ? `<p class="note">Local-only access does not provide a public endpoint. Use a local MCP client (Claude Desktop, ZCode), or configure a tunnel in Settings and start it manually.</p>` : connectionProvider === "openai" ? `<ol class="steps">
           <li><span class="num">1</span><span>Open ChatGPT settings and create an app connection.</span></li>
           <li><span class="num">2</span><span>Choose <code>Tunnel</code> as the connection type.</span></li>
           <li><span class="num">3</span><span>Use the saved OpenAI Tunnel ID shown in your connection profile or terminal.</span></li>
@@ -2134,7 +2134,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
       } else if (tunnel === "tailscale") {
         hostnameHelp.textContent = preview ? "Next Server URL preview: " + preview : "Enter the Tailscale Funnel hostname for this device.";
       } else {
-        hostnameHelp.textContent = "Local-only mode does not expose a public ChatGPT Server URL.";
+        hostnameHelp.textContent = "Local-only mode does not expose a public Server URL.";
       }
       updateVisibleTunnelFields();
       updateProfileDirty();
