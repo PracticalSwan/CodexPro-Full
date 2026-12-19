@@ -165,9 +165,17 @@ try {
   // is protected (no inherited ACEs), grants Full to Administrators and
   // SYSTEM, and never grants Everyone. Applies to the key file and directory.
   if (process.platform === 'win32') {
-    const whoami = spawnSync('whoami', [], { encoding: 'utf8' });
+    // The native system executable: the PATH may resolve a POSIX whoami first
+    // (Git Bash), which neither takes /user nor yields the domain identity.
+    const systemWhoami = `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\whoami.exe`;
+    const whoami = spawnSync(systemWhoami, [], { encoding: 'utf8' });
     const identity = (whoami.stdout ?? '').trim();
     assert(identity, 'whoami identity needed for deny ACE case');
+    // The current user's real SID (locale-independent); the ACL must grant it.
+    const sidQuery = spawnSync(systemWhoami, ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' });
+    const sidMatch = /"(S-1-[^"]+)"/.exec(sidQuery.stdout ?? '');
+    const userSid = sidMatch?.[1];
+    assert(userSid, `whoami /user SID is required for the grant assertion: ${(sidQuery.stderr ?? '').slice(0, 200)}`);
     for (const target of [keyFile, secretsDir]) {
       const dump = path.join(home, `acl-${path.basename(target)}.txt`);
       const saved = spawnSync('icacls', [target, '/save', dump], { encoding: 'utf8' });
@@ -177,7 +185,7 @@ try {
       const sddl = fs.readFileSync(dump, 'utf16le').trim();
       assert(/D:[A-Z]*P/.test(sddl), `${path.basename(target)} descriptor must be protected (inheritance removed)`);
       assert(/\(A;[A-Z;]*;FA;;;(BA|SY)\)/.test(sddl), `${path.basename(target)} must grant Full to Administrators/SYSTEM`);
-      assert(/\(A;[A-Z;]*;FA;;;S-1-5-21-/.test(sddl), `${path.basename(target)} must grant Full to the current user`);
+      assert(sddl.includes(userSid), `${path.basename(target)} must grant Full to the current user (${userSid})`);
       assert(!/\(A;[A-Z;]*;FA;;;(WD|BU)\)/.test(sddl), `${path.basename(target)} must not grant Everyone/Users`);
     }
   }
@@ -313,9 +321,18 @@ try {
     });
     childrenExit.push(probe);
     assert.equal(probe.status, 0, `exposure probe child must exit cleanly: ${probe.stderr ?? ''}`);
-    const spawnedArgv = fs.readFileSync(record, 'utf8');
-    assert(!spawnedArgv.includes('synthetic-argv-secret'), 'the secret value must never appear in process arguments');
-    assert(spawnedArgv.includes('icacls'), 'ACL hardening must be observed on the record path');
+    if (process.platform === 'win32') {
+      const spawnedArgv = fs.readFileSync(record, 'utf8');
+      assert(!spawnedArgv.includes('synthetic-argv-secret'), 'the secret value must never appear in process arguments');
+      assert(spawnedArgv.includes('icacls'), 'ACL hardening must be observed on the record path');
+    } else {
+      // POSIX key storage hardens permissions with chmod, never a spawned
+      // process, so there is no argv surface at all: the record stays absent
+      // (or empty) and the value must not appear anywhere if a spawn occurred.
+      const spawnedArgv = fs.existsSync(record) ? fs.readFileSync(record, 'utf8') : '[]';
+      assert(!spawnedArgv.includes('synthetic-argv-secret'), 'the secret value must never appear in process arguments');
+      assert(JSON.parse(spawnedArgv).length === 0, 'POSIX key storage must not spawn processes during save');
+    }
   }
 
   // 2h. Final state: resolvable, no unexpected tmp debris (the documented

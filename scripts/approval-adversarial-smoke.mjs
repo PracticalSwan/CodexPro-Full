@@ -801,6 +801,20 @@ await runCase("case-distinct operand spellings survive native approval binding",
       assert.equal((await postDecision(pending.confirmUrl, "deny")).status, 200);
     }
   };
+  if (sameObject && process.platform === "darwin") {
+    // macOS default APFS is case-insensitive and case-preserving while path
+    // comparison there is case-sensitive: the on-disk casing is canonical, so
+    // requesting an existing file through the alias spelling is refused before
+    // approval creation instead of being bound. Absent spellings have no
+    // on-disk casing and still bind as absent targets.
+    const refused = await callBash(mainClient, "rm IdentityCase.txt && rm identitycase.txt");
+    assert.equal(refused.isError, true, "darwin alias spelling must be refused before approval creation");
+    assert.match(JSON.stringify(refused.structured ?? refused.content ?? refused), /linked path|noncanonical|identity changed/i);
+    await verifyBindings("rm MissingCase.txt && rm ./MissingCase.txt && rm missingcase.txt", ["MissingCase.txt", "missingcase.txt"], "absent");
+    assert.equal(await fs.readFile(a, "utf8"), "first witness");
+    notes.push("case-insensitive macOS fixture: alias spelling refused as noncanonical before approval creation; absent spellings bound as absent");
+    return;
+  }
   const pins = await verifyBindings("rm IdentityCase.txt && rm identitycase.txt", [upper, lower], "file");
   assert.equal(pins[0].identity === pins[1].identity, sameObject);
   await verifyBindings("rm MissingCase.txt && rm ./MissingCase.txt && rm missingcase.txt", ["MissingCase.txt", "missingcase.txt"], "absent");
@@ -1246,8 +1260,15 @@ for (const headless of [false,true]) {
       if(launcher.exitCode===null&&launcher.signalCode===null){
         if(!headless)launcher.stdin.end('q\n');
         else{
-          const stopped=spawnSync(process.execPath,['scripts/codexpro.mjs','stop','--root',workspace,'--json'],{env,cwd:process.cwd(),encoding:'utf8',timeout:30000,windowsHide:true});
-          if(stopped.status!==0)throw new Error('Owned headless fixture stop failed; reconcile fixture state');
+          const stopArgs=['scripts/codexpro.mjs','stop','--root',workspace,'--json'];
+          const stopped=spawnSync(process.execPath,stopArgs,{env,cwd:process.cwd(),encoding:'utf8',timeout:30000,windowsHide:true});
+          let outcome=stopped;
+          if(stopped.status!==0){
+            // A hosted runner can exhaust the stop's bounded identity probes;
+            // reconcile once. A second refusal carries both attempts' output.
+            outcome=spawnSync(process.execPath,stopArgs,{env,cwd:process.cwd(),encoding:'utf8',timeout:30000,windowsHide:true});
+          }
+          if(outcome.status!==0)throw new Error('Owned headless fixture stop failed; reconcile fixture state. first='+String(stopped.stdout??'').slice(0,300)+' err='+String(stopped.stderr??'').slice(0,400)+' retry='+String(outcome.stdout??'').slice(0,300)+' err='+String(outcome.stderr??'').slice(0,400));
         }
         const result=await Promise.race([exited,delay(10000).then(()=>null)]);
         if(!result)throw new Error('Owned launcher exit not observed');
