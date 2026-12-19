@@ -35,6 +35,8 @@ async function awaitReviewBoundary(store,id,label) {
     let evidence="";
     try{ evidence+=` schedulerClaim=${(await fs.readFile(path.join(goalBase,"locks",`${id}.scheduler.lock`),"utf8")).slice(0,600)}`; }
     catch(error){ evidence+=` schedulerClaim read failed: ${error.code??error.message}`; }
+    try{ evidence+=` workerError=${(await fs.readFile(path.join(goalBase,"runtime",`${id}.worker-error.json`),"utf8")).slice(0,500)}`; }
+    catch{ /* no startup failure recorded */ }
     try{ evidence+=` runtime=${(await fs.readFile(path.join(goalBase,"runtime",`${id}.json`),"utf8")).slice(0,600)}`; }
     catch(error){ evidence+=` runtime read failed: ${error.code??error.message}`; }
     try{ evidence+=` locks=[${(await fs.readdir(path.join(goalBase,"locks"))).join(",")}]`; }

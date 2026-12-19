@@ -1365,8 +1365,9 @@ async function runStop(argv) {
     }
   }
   // On Windows the launcher may exit before its owned MCP server finishes teardown.
-  // Wait boundedly for that child; never signal a PID whose ownership may have changed.
-  if (!stopped || (runtimePid !== null && !waitForRecordedProcessExit(runtimePid, runtime.runtimePidStartKey, 8000))) throw new Error('Refusing to clean runtime state: an owned process is still alive.');
+  // Wait boundedly for that child (patient enough for slow hosted runners); never
+  // signal a PID whose ownership may have changed.
+  if (!stopped || (runtimePid !== null && !waitForRecordedProcessExit(runtimePid, runtime.runtimePidStartKey, 20000))) throw new Error('Refusing to clean runtime state: an owned process is still alive.');
   if (runtime.tunnel === 'openai' && runtime.tunnelPid != null) {
     // Settle the recorded tunnel client; the interrupted launcher can no
     // longer stop it. Signal only after the recorded identity still matches,

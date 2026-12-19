@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { hasExpandedNativeAccess, type CodexProConfig } from "../config.js";
@@ -79,6 +80,17 @@ function launchWorker(store:GoalStore,id:string):void{
   const worker=fileURLToPath(new URL("./worker.js",import.meta.url));
   const child=spawn(process.execPath,[worker,"--goal-dir",store.baseDir,"--goal-id",id],{
     detached:true,stdio:"ignore",windowsHide:true,env:workerEnv()
+  });
+  // A failed spawn is otherwise invisible (stdio is ignored and the worker
+  // never claims): record the startup failure durably beside the runtime
+  // record so reconciliation can see why nothing claimed. Best-effort; it
+  // never changes the spawn outcome.
+  child.on("error",(error)=>{
+    try{
+      fs.mkdirSync(path.join(store.baseDir,"runtime"),{recursive:true});
+      fs.writeFileSync(path.join(store.baseDir,"runtime",`${id}.worker-error.json`),
+        JSON.stringify({at:new Date().toISOString(),error:boundedGoalError(error)}),{encoding:"utf8",mode:0o600});
+    }catch{ /* evidence is best-effort */ }
   });
   child.unref();
 }

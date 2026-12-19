@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { GoalStore } from "./store.js";
 import { GoalScheduler, type GoalTaskExecutor } from "./scheduler.js";
 import { createGoalTaskExecutor } from "./runner.js";
@@ -23,7 +25,19 @@ async function main():Promise<void>{
 }
 
 main().catch(error=>{
-  // Only the owning scheduler may write a failure to the Goal record.
+  // Only the owning scheduler may write a failure to the Goal record, so a
+  // startup failure (before any claim) is recorded durably beside the runtime
+  // record instead: an invisible detached-worker death would otherwise leave
+  // the Goal running forever with no evidence.
+  const goalDir=process.argv[process.argv.indexOf("--goal-dir")+1];
+  const goalId=process.argv[process.argv.indexOf("--goal-id")+1];
+  if(goalDir&&goalId){
+    try{
+      fs.mkdirSync(path.join(goalDir,"runtime"),{recursive:true});
+      fs.writeFileSync(path.join(goalDir,"runtime",`${goalId}.worker-error.json`),
+        JSON.stringify({at:new Date().toISOString(),error:boundedGoalError(error)}),{encoding:"utf8",mode:0o600});
+    }catch{ /* evidence is best-effort; the exit code still signals failure */ }
+  }
   console.error(boundedGoalError(error));
   process.exitCode=1;
 });

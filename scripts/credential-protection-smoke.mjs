@@ -185,7 +185,11 @@ try {
       const sddl = fs.readFileSync(dump, 'utf16le').trim();
       assert(/D:[A-Z]*P/.test(sddl), `${path.basename(target)} descriptor must be protected (inheritance removed)`);
       assert(/\(A;[A-Z;]*;FA;;;(BA|SY)\)/.test(sddl), `${path.basename(target)} must grant Full to Administrators/SYSTEM`);
-      assert(sddl.includes(userSid), `${path.basename(target)} must grant Full to the current user (${userSid})`);
+      // icacls /save renders the current user's ACE as the raw SID or, when
+      // the account name resolves locally, as the account name.
+      const accountName = identity.includes('\\') ? identity.split('\\')[1] : identity;
+      assert(sddl.includes(userSid) || sddl.toLowerCase().includes(accountName.toLowerCase()),
+        `${path.basename(target)} must grant Full to the current user (${userSid} / ${accountName}); sddl=${sddl.slice(0, 400)}`);
       assert(!/\(A;[A-Z;]*;FA;;;(WD|BU)\)/.test(sddl), `${path.basename(target)} must not grant Everyone/Users`);
     }
   }
