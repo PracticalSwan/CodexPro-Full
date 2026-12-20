@@ -495,7 +495,7 @@ function registerWrappedToolCompat(
     const sdkSignal = extra?.signal instanceof AbortSignal
       ? extra.signal
       : extra?.mcpReq?.signal instanceof AbortSignal ? extra.mcpReq.signal : undefined;
-    if (process.env.CODEXPRO_TRACE_CANCEL) console.error(`[trace-tool] ${name} requestId=${String(requestId)} extraKeys=[${extra ? Object.keys(extra).join(",") : "none"}] signal=${extra?.signal instanceof AbortSignal ? "abortsignal" : String(extra?.signal ?? "none")} mcpReqSignal=${extra?.mcpReq?.signal instanceof AbortSignal ? "abortsignal" : String(extra?.mcpReq?.signal ?? "none")}`);
+    if (process.env.CODEXPRO_TRACE_CANCEL) console.error(`[trace-tool] ${name} requestId=${String(requestId)} extraKeys=[${extra ? Object.keys(extra).join(",") : "none"}] signal=${extra?.signal instanceof AbortSignal ? "abortsignal" : String(extra?.signal ?? "none")} mcpReqSignal=${extra?.mcpReq?.signal instanceof AbortSignal ? "abortsignal" : String(extra?.mcpReq?.signal ?? "none")} mcpReqId=${String(extra?.mcpReq?.id ?? "none")}`);
     const abortController = new AbortController();
     const controllers = toolAbortControllersByServer.get(server as object);
     if (typeof requestId !== "undefined" && controllers && !sdkSignal) controllers.set(String(requestId), abortController);
