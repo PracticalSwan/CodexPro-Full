@@ -1265,8 +1265,10 @@ async function runStatus(argv) {
 // own teardown: the launcher waits up to 6 s for its children and then saves
 // the record and opener files (each may wait out a 5 s contended settings
 // lock), and the server's detached shutdown watchdog forces exit once its
-// 6 s deadline has passed and its identity check returns.
-const OWNED_EXIT_BOUND_MS = 16000;
+// 6 s deadline has passed and its identity check returns. 20 s leaves slack
+// for the record writes and process exit that follow those bounds on slow
+// disks; the sum of the named bounds alone (16 s) is a zero-slack worst case.
+const OWNED_EXIT_BOUND_MS = 20000;
 
 function runtimePortTarget(localBase) {
   try {

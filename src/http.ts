@@ -24,7 +24,7 @@ import {
 } from "./profileStore.js";
 import { redactSensitiveText, redactStructured } from "./redact.js";
 import { startApprovalExpirySweep } from "./approvalOps.js";
-import { createCodexProServer, registeredToolNames, toolNamesForMode } from "./server.js";
+import { createCodexProServer, registeredToolNames, toolNamesForMode, wireToolCancellation } from "./server.js";
 import { CodexProRuntimeState } from "./runtimeState.js";
 import { TelemetryRegistry } from "./telemetry.js";
 import { HttpRateWindow } from "./httpRateLimit.js";
@@ -2256,6 +2256,16 @@ async function main(): Promise<void> {
 
   assertNoPackageUpdate();
   const config = loadConfig();
+  // Capture the own start identity at boot so requestShutdown arms the
+  // watchdog from the cached key: probing PowerShell on the shutdown path
+  // could block the event loop for up to ~30 s (three 10 s retries) before
+  // teardown even starts, and a null key would leave a hung shutdown without
+  // a force bound. A boot-time capture failure is logged once; the watchdog
+  // then fails safe by refusing to arm instead of probing.
+  const selfStartKey = processStartIdentity(process.pid);
+  if (!selfStartKey) {
+    console.error("[CodexPro Full] own process start identity is unavailable; the detached shutdown watchdog will stay unarmed until the identity can be read.");
+  }
   if (config.requireHttpToken && !config.authToken) {
     throw new Error(
       "CODEXPRO_HTTP_TOKEN is required for this HTTP binding. " +
@@ -2915,6 +2925,7 @@ async function main(): Promise<void> {
           runtimeState,
         });
         await server.connect(transport);
+        wireToolCancellation(server, transport);
       } else {
         sendSessionError(res, sessionId,
           sessionId === undefined && isEraNegotiationProbeRequest(req.body) ? "sessionless_discovery_probe"
@@ -3053,10 +3064,12 @@ async function main(): Promise<void> {
     // A close step can block the event loop (synchronous state flushing on a
     // slow disk), which would never fire an in-process force timer. The
     // detached watchdog enforces the shutdown bound from outside this process
-    // and signals only this exact instance. Probes cost real time (PowerShell
-    // on Windows), so the force can land a probe cycle past the deadline; it
-    // stays bounded and identity-verified, never earlier than the deadline.
-    spawnShutdownWatchdog({ pid: process.pid, startKey: processStartIdentity(process.pid), forceAfterMs: 6_000 });
+    // and signals only this exact instance, armed from the boot-captured self
+    // identity so shutdown never stalls on an identity probe. Probes in the
+    // watchdog process cost real time (PowerShell on Windows), so the force
+    // can land a probe cycle past the deadline; it stays bounded and
+    // identity-verified, never earlier than the deadline.
+    spawnShutdownWatchdog({ pid: process.pid, startKey: selfStartKey, forceAfterMs: 6_000 });
     void shutdown().then(
       () => process.exit(0),
       (error) => { console.error(error instanceof Error ? error.stack ?? error.message : String(error)); process.exit(1); }

@@ -72,7 +72,8 @@ export function isInitializeRequestCompat(value: unknown): boolean {
 // never hand-written in core tool registration, and one strip helper removes
 // them when a client presentation wants the neutral form only. Aliases stay
 // emitted by default to preserve the shipped ChatGPT connector; per-client
-// gating is decided by the caller once client identity is established.
+// gating is designed for via the recorded session identity but not yet
+// applied by any caller.
 export const TOOL_UI_META_KEY = "ui";
 export const OPENAI_TOOL_META_KEYS = [
   "openai/outputTemplate",
@@ -103,7 +104,10 @@ export function stripProviderPresentationMeta(meta: Record<string, unknown> | un
 // Widget resources carry the same dual shape: neutral `ui` keys plus the
 // OpenAI Apps-SDK aliases. One builder keeps the two spellings from
 // diverging (note the alias CSP keys use snake_case while the `ui` CSP uses
-// camelCase — preserved exactly as the SDK documents them).
+// camelCase — preserved exactly as the SDK documents them). The neutral
+// `ui` block deliberately omits `domain`: for local stdio servers no domain
+// applies (Anthropic's MCP Apps guidance), and a wrong one makes Claude
+// Desktop refuse to mount the widget; ChatGPT reads the OpenAI alias.
 export function buildWidgetResourceMeta(presentation: {
   description: string;
   prefersBorder: boolean;
@@ -114,7 +118,6 @@ export function buildWidgetResourceMeta(presentation: {
     [TOOL_UI_META_KEY]: {
       prefersBorder: presentation.prefersBorder,
       ...(presentation.clipboardWrite ? { permissions: { clipboardWrite: {} } } : {}),
-      domain: presentation.domain,
       csp: { connectDomains: [], resourceDomains: [] }
     },
     "openai/widgetDescription": presentation.description,

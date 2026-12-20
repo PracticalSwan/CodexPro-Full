@@ -980,8 +980,10 @@ try {
     if (!widgetMeta.ui?.csp || !widgetMeta['openai/widgetCSP']) {
       throw new Error('HTTP tool-card widget resource did not expose standard and ChatGPT CSP metadata');
     }
-    if (widgetMeta.ui?.domain !== 'https://widgets.codexpro.test' || widgetMeta['openai/widgetDomain'] !== 'https://widgets.codexpro.test') {
-      throw new Error('HTTP tool-card widget resource did not expose standard and ChatGPT widget domain metadata');
+    // The neutral ui block must NOT carry a domain: for local stdio servers
+    // no domain applies (Anthropic MCP Apps guidance); ChatGPT reads the alias.
+    if (widgetMeta.ui?.domain !== undefined || widgetMeta['openai/widgetDomain'] !== 'https://widgets.codexpro.test') {
+      throw new Error('HTTP tool-card widget resource domain metadata must be alias-only (no neutral ui.domain)');
     }
     for (const legacyToolCardUri of legacyToolCardUris) {
       const legacyWidget = await client.readResource({ uri: legacyToolCardUri });

@@ -855,14 +855,19 @@ export const toolCardWidgetHtml = String.raw`<!doctype html>
         applyHostTheme(globals);
         renderFromHost(globals);
       });
+      let handshakeFallback = 0;
       window.addEventListener("message", (event) => {
         if (!host || event.source !== host) return;
         const message = event.data || {};
-        if (message.jsonrpc === "2.0" && message.id === 1 && message.result?.protocolVersion && !initialized) {
+        // Accept any id form and either a result or an error: hosts have been
+        // observed answering with string ids and rejecting the negotiated
+        // protocolVersion while still requiring the initialized notification.
+        if (message.jsonrpc === "2.0" && message.id !== undefined && message.id !== null && String(message.id) === "1" && !initialized) {
           initialized = true;
-          try { applyHostTheme(message.result.hostContext || {}); } catch { /* a theme failure must not skip the handshake */ }
-          host.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" }, "*");
+          try { applyHostTheme(message.result?.hostContext || {}); } catch { /* a theme failure must not skip the handshake */ }
+          try { host.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" }, "*"); } catch { /* a failed post must not break rendering */ }
           reportHeight();
+          if (handshakeFallback) { window.clearTimeout(handshakeFallback); handshakeFallback = 0; }
           return;
         }
         if (message.jsonrpc === "2.0" && initialized && message.method === "ui/notifications/host-context-changed") {
@@ -879,6 +884,17 @@ export const toolCardWidgetHtml = String.raw`<!doctype html>
         host.postMessage({ jsonrpc: "2.0", id: 1, method: "ui/initialize",
           params: { appInfo: { name: "CodexPro Full Tool Card", version: "14.0.0" },
             appCapabilities: {}, protocolVersion: "2026-01-26" } }, "*");
+        // Hosts have been observed never answering ui/initialize while keeping
+        // the iframe hidden until ui/notifications/initialized arrives (the
+        // ext-apps #671 deadlock). Never gate rendering on the response: send
+        // it unconditionally after a short grace period.
+        handshakeFallback = window.setTimeout(() => {
+          handshakeFallback = 0;
+          if (initialized) return;
+          initialized = true;
+          try { host.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" }, "*"); } catch { /* ignore */ }
+          reportHeight();
+        }, 1500);
       }
       } catch (error) {
         renderFatal(error && error.message);

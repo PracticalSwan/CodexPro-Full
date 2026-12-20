@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { createStdioTransportCompat } from "./mcpCompat.js";
 import { loadConfig } from "./config.js";
-import { createCodexProServer } from "./server.js";
+import { createCodexProServer, wireToolCancellation } from "./server.js";
 import { startApprovalExpirySweep } from "./approvalOps.js";
 import { CODEXPRO_VERSION } from "./packageIdentity.js";
 import { assertNoPackageUpdate } from "./updateGuard.js";
@@ -40,6 +40,7 @@ async function main(): Promise<void> {
   const transport = createStdioTransportCompat();
   startApprovalExpirySweep();
   await server.connect(transport);
+  wireToolCancellation(server, transport);
 }
 
 main().catch((error) => {

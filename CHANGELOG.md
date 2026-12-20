@@ -3,6 +3,10 @@
 ## 0.38.1 (2026-12-20)
 
 - Fix the Windows `codexpro` bin shim: npm's cmd-shim generates node-invoking shims only for JavaScript targets it recognizes, so the `.mjs` launcher entry produced a shim that executed the file directly — Windows resolved it through the default `.mjs` file association and `codexpro start` opened an editor instead of running the CLI. The launcher entry now carries the `#!/usr/bin/env node` shebang, and the install smoke asserts every generated Windows shim invokes node.
+- Propagate MCP cancellation to running commands: `notifications/cancelled` now terminates the running bash child (escalating termination) and records a truthful `cancelled` receipt reason. The SDK v2 tool handler exposes no abort signal and no automatic cancellation, so the server tracks in-flight executions per request id and aborts them from a transport-level cancellation interceptor on both stdio and Streamable HTTP.
+- Fix Claude Desktop tool-card mounting per the MCP Apps specification: the neutral `ui` resource block no longer carries a `domain` (none applies to a local stdio server; a wrong one makes Claude Desktop refuse to mount the card — ChatGPT keeps the OpenAI alias), and the widget's `ui/initialize` handshake sends `ui/notifications/initialized` on a bounded fallback so a host that never answers cannot leave the card hidden behind the #671 deadlock.
+- Fix the stdio server lingering after an approval-classified request: the loopback confirmation page and its expiry timer no longer hold the event loop, so the child exits promptly when its host closes the transport instead of lingering for the remaining approval TTL.
+- Capture the server's own process start identity at boot so shutdown arms its watchdog instantly (no shutdown-path identity probing), and give `codexpro stop` bounds slack for slow disks.
 
 ## 0.38.0 (2026-12-20)
 

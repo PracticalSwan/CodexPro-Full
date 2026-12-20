@@ -5,7 +5,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/server";
-import { buildToolCardMeta, buildWidgetResourceMeta, mcpRuntimeCapabilities, PROVIDER_PRESENTATION_META_KEYS, registerToolCompat, stripProviderPresentationMeta } from "./mcpCompat.js";
+import { buildToolCardMeta, buildWidgetResourceMeta, mcpRuntimeCapabilities, registerToolCompat, stripProviderPresentationMeta } from "./mcpCompat.js";
 import { executionBackendStatus } from "./execution/index.js";
 import { projectTrustStatus } from "./projectTrust.js";
 import { readWorkspaceProfile } from "./profileStore.js";
@@ -354,7 +354,7 @@ function registerToolCardResource(server: McpServer, config: CodexProConfig): vo
   }
 }
 
-type CodexToolHandler = (args: any) => Promise<any> | any;
+type CodexToolHandler = (args: any, extra?: { signal?: AbortSignal }) => Promise<any> | any;
 
 const SUPERTOOL_NAME = "codexpro";
 const SUPERTOOL_ACTION_ALIASES: Record<string, string> = {
@@ -372,6 +372,12 @@ const SUPERTOOL_ACTION_ALIASES: Record<string, string> = {
 };
 
 const registeredToolHandlersByServer = new WeakMap<object, Map<string, CodexToolHandler>>();
+// Per-server in-flight tool executions keyed by the JSON-RPC request id
+// (extra.mcpReq.id): the SDK v2 tool handler receives no abort signal and no
+// automatic cancellation, so the transport-level notifications/cancelled
+// interceptor aborts the matching controller and long-running tools observe
+// it (the bash child terminates by signal with a truthful receipt).
+const toolAbortControllersByServer = new WeakMap<object, Map<string, AbortController>>();
 const workspaceToolPolicyByServer = new WeakMap<object, (name: string, args: any, bindWorkspace: boolean) => void | ((result: any) => any)>();
 const telemetryByServer = new WeakMap<object, TelemetryRegistry>();
 const activeToolByServer = new WeakMap<object, () => () => void>();
@@ -468,16 +474,22 @@ function registerWrappedToolCompat(
   server: McpServer,
   name: string,
   options: Record<string, unknown>,
-  handler: (args: any) => Promise<any> | any
+  handler: (args: any, extra?: { signal?: AbortSignal }) => Promise<any> | any
 ): void {
-  const wrapped = async (args: any) => {
+  const wrapped = async (args: any, extra?: { signal?: AbortSignal; mcpReq?: { id?: string | number } }) => {
     const started = Date.now();
     const releaseTool = activeToolByServer.get(server as object)?.();
     const telemetry = telemetryByServer.get(server as object);
     telemetry?.record({ stage: "request_arrival", status: "ok", tool: name, backend: "mcp_tool" });
     telemetry?.record({ stage: "dispatch", status: "ok", tool: name, backend: "mcp_tool" });
+    // Own abort controller keyed by the JSON-RPC request id: the transport
+    // interceptor for notifications/cancelled aborts it (see wireToolCancellation).
+    const requestId = extra?.mcpReq?.id;
+    const abortController = new AbortController();
+    const controllers = toolAbortControllersByServer.get(server as object);
+    if (typeof requestId !== "undefined" && controllers) controllers.set(String(requestId), abortController);
     try {
-      const original = tagToolResult(await handler(args ?? {}), name, options);
+      const original = tagToolResult(await handler(args ?? {}, { signal: abortController.signal }), name, options);
       const originalBytes = Buffer.byteLength(JSON.stringify(original ?? {}), "utf8");
       const budget = resultBudgetByServer.get(server as object);
       const result = budget ? boundSerializedResult(original, name, options, budget, originalBytes) : original;
@@ -504,6 +516,7 @@ function registerWrappedToolCompat(
       return result;
     } finally {
       releaseTool?.();
+      if (typeof requestId !== "undefined" && controllers) controllers.delete(String(requestId));
     }
   };
   registerToolCompat(server, name, options, wrapped);
@@ -851,7 +864,7 @@ function registerCodexTool(
   handler: CodexToolHandler
 ): void {
   if (!shouldRegisterTool(config, name)) return;
-  const validatedHandler: CodexToolHandler = async (args) => {
+  const validatedHandler: CodexToolHandler = async (args, extra) => {
     const validatedArgs = validateToolArgs(name, options, args);
     const bindWorkspace = Boolean((options.inputSchema as Record<string, unknown> | undefined)?.workspace_id);
     const finalize = workspaceToolPolicyByServer.get(server as object)?.(name, validatedArgs, bindWorkspace);
@@ -859,7 +872,7 @@ function registerCodexTool(
     await lifecycle?.before(name, validatedArgs);
     let result: any;
     try {
-      result = await handler(validatedArgs);
+      result = await handler(validatedArgs, extra);
     } catch (error) {
       try { await lifecycle?.after(name, validatedArgs, undefined, error); } catch { /* Preserve the primary tool failure. */ }
       throw error;
@@ -870,6 +883,29 @@ function registerCodexTool(
   registerWrappedToolCompat(config, server, name, descriptorOptionsForConfig(config, name, options), validatedHandler);
   rememberRegisteredTool(server, name);
   rememberRegisteredToolHandler(server, name, validatedHandler);
+}
+
+/**
+ * Chains the transport's inbound-message handler so `notifications/cancelled`
+ * aborts the matching in-flight tool execution's abort controller. Call after
+ * `server.connect(transport)`: the SDK sets `onmessage` during connect, and
+ * this wrapper forwards every message unchanged after the interception.
+ */
+export function wireToolCancellation(server: McpServer, transport: unknown): void {
+  const controllers = toolAbortControllersByServer.get(server as object);
+  if (!controllers) return;
+  const channel = transport as { onmessage?: (message: unknown) => void };
+  const inner = channel.onmessage;
+  channel.onmessage = (message: unknown) => {
+    if (message && typeof message === "object" && (message as { method?: string }).method === "notifications/cancelled") {
+      const params = (message as { params?: { requestId?: string | number; reason?: string } }).params;
+      if (params && typeof params.requestId !== "undefined") {
+        const controller = controllers.get(String(params.requestId));
+        if (controller && !controller.signal.aborted) controller.abort(params.reason ?? "cancelled");
+      }
+    }
+    inner?.(message);
+  };
 }
 
 export function serverInstructions(config: CodexProConfig): string {
@@ -1631,6 +1667,7 @@ export function createCodexProServer(
     return runtimeState.processManagerOwning(processId) ?? manager;
   };
   const server = new McpServer({ name: "CodexPro Full", version: CODEXPRO_VERSION }, { instructions: serverInstructions(config) });
+  toolAbortControllersByServer.set(server as object, new Map());
   const originalServerClose = server.close.bind(server);
   let serverClosing = false;
   (server as any).close = async () => {
@@ -4763,7 +4800,7 @@ export function createCodexProServer(
       },
       annotations: BASH_ANNOTATIONS
     },
-    async (args) => {
+    async (args, extra) => {
       const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.cwd);
       const workspaceConfig = configForWorkspace(workspace);
       // Verdict-path commands that need an operator decision are routed through
@@ -4813,7 +4850,7 @@ export function createCodexProServer(
         { kind: "bash", idempotencyKey: args.idempotency_key, intent: { command: args.command, cwd: guard.resolve(workspace, args.cwd ?? ".").relPath, timeoutMs: Math.max(1000, Math.min(args.timeout_ms ?? 30000, workspaceConfig.maxBashTimeoutMs)), sessionId: args.session_id } },
         () => {
           assertWorkspaceToolPolicy(workspace, "bash", args);
-          return runBash(workspaceConfig, guard, workspace, String(args.command ?? ""), { cwd: args.cwd, timeoutMs: args.timeout_ms, sessionId: args.session_id, approvedCommand: approvedCommand });
+          return runBash(workspaceConfig, guard, workspace, String(args.command ?? ""), { cwd: args.cwd, timeoutMs: args.timeout_ms, sessionId: args.session_id, approvedCommand: approvedCommand, abortSignal: extra?.signal });
         },
         (value) => ({ durationMs: value.durationMs, exitCode: value.exitCode, terminationReason: value.terminationReason, signal: value.signal, exitObserved: value.exitObserved, cleanupUnverified: value.cleanupUnverified })
       );

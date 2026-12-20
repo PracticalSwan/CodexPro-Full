@@ -119,7 +119,10 @@ assert.match(delayed.root.innerHTML, /Connected workspace/);
 assert.equal(delayed.document.documentElement.dataset.theme, "dark");
 
 const unavailable = mount();
-assert.equal(unavailable.timers.length, 1);
+// Two fallback timers now: the 10 s "result unavailable" renderer and the
+// 1.5 s ui/initialize handshake fallback that keeps Claude's hidden iframe
+// from deadlocking (ext-apps #671).
+assert.equal(unavailable.timers.length, 2);
 unavailable.timers[0].callback();
 assert.match(unavailable.root.innerHTML, /Result unavailable/);
 assert.match(unavailable.root.innerHTML, /Outcome unknown/);

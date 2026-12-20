@@ -26,6 +26,7 @@
 // deliberately not part of the protocol matrix.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -224,16 +225,37 @@ const main = async () => {
     });
 
     await conformanceCase("cancellation", async () => {
-      const callPromise = stdio.request("tools/call", { name: "bash", arguments: { command: "sleep 4", timeout_ms: 30000 } });
+      // The MCP contract lets a server answer a cancelled request or not, so
+      // the client-visible settlement proves nothing. The verifiable truth is
+      // server-side: the running child must terminate by signal (recorded in
+      // its durable receipt) well before the command's own 20 s timeout — a
+      // server that ignores notifications/cancelled never produces it.
+      const callStarted = Date.now();
+      const callPromise = stdio.request("tools/call", { name: "bash", arguments: { command: "sleep 20", timeout_ms: 30000 } });
+      callPromise.catch(() => { /* a cancelled request may or may not answer */ });
       await delay(300);
       stdio.notify("notifications/cancelled", { requestId: stdio.lastId, reason: "conformance cancellation" });
-      const settled = await callPromise.then(
-        (message) => ({ settled: true, isError: message.result?.isError === true }),
-        (error) => ({ settled: true, cancelledError: String(error) })
-      );
+      const receiptDeadline = Date.now() + 10000;
+      let receiptFile = null;
+      const walk = (dir) => {
+        for (const entry of fsSync.readdirSync(dir, { withFileTypes: true })) {
+          const p = path.join(dir, entry.name);
+          if (entry.isDirectory()) walk(p);
+          else if (receiptFile === null) {
+            let text = "";
+            try { text = fsSync.readFileSync(p, "utf8"); } catch { continue; }
+            if (text.includes('"terminationReason":"cancelled"')) receiptFile = p;
+          }
+        }
+      };
+      while (Date.now() < receiptDeadline && receiptFile === null) {
+        await delay(250);
+        walk(path.join(root, "operation"));
+      }
+      assert.ok(receiptFile, `a cancelled bash command must record a cancelled termination within 10 s`);
       const healthy = await stdio.request("tools/list", {});
       assert.ok(Array.isArray(healthy.result?.tools), "server stays healthy after cancellation traffic");
-      record("stdio", "cancellation", `notification accepted, call settled (${settled.cancelledError ? "aborted" : settled.isError ? "error result" : "completed"}); deep abort semantics covered by process suites`);
+      record("stdio", "cancellation", `child terminated with a cancelled receipt after ${Date.now() - callStarted}ms (receipt ${path.basename(receiptFile)}); the cancelled request itself is answered per host policy`);
     });
   } finally {
     stdio.child.stdin.end();
@@ -254,7 +276,7 @@ const main = async () => {
   try {
     const url = `http://127.0.0.1:${port}`;
     let announced = false;
-    for (let i = 0; i < 50 && !announced; i++) {
+    for (let i = 0; i < 150 && !announced; i++) {
       announced = /HTTP MCP listening on /.test(httpStderr);
       if (!announced) await delay(100);
     }

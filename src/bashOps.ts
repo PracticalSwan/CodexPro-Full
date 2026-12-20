@@ -35,7 +35,7 @@ export interface BashToolchainInfo {
   tools: Record<"node" | "npm" | "npx" | "git" | "rg", BashToolInfo>;
 }
 
-export type BashTerminationReason = "normal" | "timeout" | "output_limit" | "signal";
+export type BashTerminationReason = "normal" | "timeout" | "output_limit" | "signal" | "cancelled";
 
 export interface BashResult {
   command: string;
@@ -635,7 +635,7 @@ export async function runBash(
   guard: PathGuard,
   workspace: Workspace,
   command: string,
-  options: { cwd?: string; timeoutMs?: number; sessionId?: string; approvedCommand?: { advisories: SafetyAdvisory[] } } = {}
+  options: { cwd?: string; timeoutMs?: number; sessionId?: string; approvedCommand?: { advisories: SafetyAdvisory[] }; abortSignal?: AbortSignal } = {}
 ): Promise<BashResult> {
   if (!command?.trim()) throw new CodexProError("command is required.");
   const bashSessionId = assertBashSession(config, options.sessionId);
@@ -674,6 +674,7 @@ export async function runBash(
     const stderrChunks: Buffer[] = [];
     let killedByTimeout = false;
     let killedByOutputLimit = false;
+    let killedByCancellation = false;
     let closed = false;
     let terminationStarted = false;
     let killTimer: NodeJS.Timeout | undefined;
@@ -729,6 +730,19 @@ export async function runBash(
       terminateWithEscalation();
     }, timeoutMs);
     timer.unref();
+    // MCP cancellation: the client's notifications/cancelled aborts the
+    // request, so the child must die too — otherwise it runs to its own
+    // timeout while the caller has already moved on. The receipt stays
+    // truthful with a dedicated "cancelled" reason (on Windows the child
+    // close reports an exit code and no signal, so "signal" never appears).
+    if (options.abortSignal) {
+      const onAbort = () => {
+        killedByCancellation = true;
+        terminateWithEscalation();
+      };
+      if (options.abortSignal.aborted) onAbort();
+      else options.abortSignal.addEventListener("abort", onAbort, { once: true });
+    }
 
     child.stdout.on("data", (chunk) => {
       appendBounded("stdout", stdoutChunks, Buffer.from(chunk));
@@ -764,6 +778,8 @@ export async function runBash(
         stderr += `\n[codexpro] Command timed out after ${timeoutMs} ms.`;
       } else if (killedByOutputLimit) {
         stderr += `\n[codexpro] Command exceeded ${observedOutputLimit} observed output bytes; termination requested.`;
+      } else if (killedByCancellation) {
+        stderr += `\n[codexpro] Command cancelled by the requesting client.`;
       }
       if (!exitObserved) stderr += `\n[codexpro] Exit unverified after bounded termination attempts. The command may still be running; reconcile before retrying.`;
       if (backendHandle.cleanupError) stderr += `\n[codexpro] Execution backend reported: ${redactSensitiveText(backendHandle.cleanupError).slice(0, 320)}`;
@@ -781,9 +797,11 @@ export async function runBash(
         ? "output_limit"
         : killedByTimeout
           ? "timeout"
-          : signal
-            ? "signal"
-            : "normal";
+          : killedByCancellation
+            ? "cancelled"
+            : signal
+              ? "signal"
+              : "normal";
       resolve({
         command,
         cwd: path.relative(workspace.root, cwd) || ".",

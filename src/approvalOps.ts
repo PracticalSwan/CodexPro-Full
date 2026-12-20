@@ -1307,6 +1307,13 @@ export async function startApprovalConfirmationServer(approvalId: string): Promi
   }
   port = (server!.address() as { port: number }).port;
   base = `http://127.0.0.1:${port}`;
+  // Neither the loopback listener nor the expiry timer may hold the event
+  // loop: MCP hosts expect a stdio server to exit when its transport closes,
+  // and a lingering confirmation child kept hosts (Claude Desktop, ZCode)
+  // holding a node process for up to TTL+60 s after every approval-classified
+  // request. While the host stays alive the page and the expiry sweep keep
+  // working; once the transport closes the loop empties and the process exits.
+  server!.unref();
   expiryTimer = setTimeout(() => {
     void withStateRecordLock(lockFilePath(approvalId), assertOwned => resolveIfExpiredLocked(approvalId, assertOwned))
       .catch(() => {})
@@ -1315,6 +1322,7 @@ export async function startApprovalConfirmationServer(approvalId: string): Promi
         close();
       });
   }, Math.max(0, expiresAtMs + CONFIRMATION_GRACE_MS - Date.now()));
+  expiryTimer.unref();
   return {
     approvalId,
     url: `${base}${record.confirmPath}`,

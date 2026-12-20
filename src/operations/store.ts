@@ -59,7 +59,7 @@ export function sanitizeOperationSummary(summary: OperationSummary | undefined):
     ...(Number.isFinite(summary.deletions) ? { deletions: Math.max(0, Math.floor(summary.deletions!)) } : {}),
     ...(Number.isFinite(summary.durationMs) ? { durationMs: Math.max(0, Math.floor(summary.durationMs!)) } : {}),
     ...(summary.exitCode === null || Number.isInteger(summary.exitCode) ? { exitCode: summary.exitCode } : {}),
-    ...(["normal", "timeout", "output_limit", "signal", "exit", "stopped", "shutdown", "spawn_error"].includes(summary.terminationReason ?? "") ? { terminationReason: summary.terminationReason } : {}),
+    ...(["normal", "timeout", "output_limit", "signal", "cancelled", "exit", "stopped", "shutdown", "spawn_error"].includes(summary.terminationReason ?? "") ? { terminationReason: summary.terminationReason } : {}),
     ...(summary.signal === null || (typeof summary.signal === "string" && /^SIG[A-Z0-9]{1,20}$/.test(summary.signal)) ? { signal: summary.signal } : {}),
     ...(typeof summary.exitObserved === "boolean" ? { exitObserved: summary.exitObserved } : {}),
     ...(typeof summary.cleanupUnverified === "boolean" ? { cleanupUnverified: summary.cleanupUnverified } : {}),
