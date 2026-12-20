@@ -59,6 +59,10 @@ export function sanitizeOperationSummary(summary: OperationSummary | undefined):
     ...(Number.isFinite(summary.deletions) ? { deletions: Math.max(0, Math.floor(summary.deletions!)) } : {}),
     ...(Number.isFinite(summary.durationMs) ? { durationMs: Math.max(0, Math.floor(summary.durationMs!)) } : {}),
     ...(summary.exitCode === null || Number.isInteger(summary.exitCode) ? { exitCode: summary.exitCode } : {}),
+    ...(["normal", "timeout", "output_limit", "signal", "exit", "stopped", "shutdown", "spawn_error"].includes(summary.terminationReason ?? "") ? { terminationReason: summary.terminationReason } : {}),
+    ...(summary.signal === null || (typeof summary.signal === "string" && /^SIG[A-Z0-9]{1,20}$/.test(summary.signal)) ? { signal: summary.signal } : {}),
+    ...(typeof summary.exitObserved === "boolean" ? { exitObserved: summary.exitObserved } : {}),
+    ...(typeof summary.cleanupUnverified === "boolean" ? { cleanupUnverified: summary.cleanupUnverified } : {}),
     ...(safeHashes(summary.beforeHashes) ? { beforeHashes: safeHashes(summary.beforeHashes) } : {}),
     ...(safeHashes(summary.afterHashes) ? { afterHashes: safeHashes(summary.afterHashes) } : {}),
     ...(summary.note ? { note: safeText(summary.note) } : {}),
@@ -191,6 +195,18 @@ export class OperationStore {
   }
 
   private async prune(workspaceId: string, savedId: string, assertOwned: () => Promise<void>): Promise<void> {
+    // Cheap pre-check: eviction is only possible when the workspace holds
+    // more receipts than the cap, so skip the full inventory (a readdir plus
+    // a read/parse of every receipt) while at or under it. Terminal receipts
+    // can never exceed the total file count, so the outcome is identical.
+    const dir = this.workspaceDir(workspaceId);
+    let names: string[];
+    try { names = await fsp.readdir(dir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    if (names.filter(name => name.endsWith(".json")).length <= this.maxReceipts) return;
     // Never evict unfinished evidence. The terminal limit is independent of
     // started receipts (which may represent interrupted, uncertain mutations).
     const receipts = (await this.list(workspaceId)).filter(receipt => receipt.state !== "started");

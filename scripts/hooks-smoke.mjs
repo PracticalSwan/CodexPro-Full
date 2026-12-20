@@ -99,6 +99,178 @@ assert.equal(policyBlocked.isError, true);
 assert.match(JSON.stringify(policyBlocked), /denied by workspace policy/i);
 await assert.rejects(fs.access(policyMarker));
 await policyClient.close();
+// A trusted hook can change policy while a tool call is awaiting it.
+// The handler must still honor the newly effective rule.
+await fs.unlink(path.join(root,'.codexpro-policy.json'));
+const policyFile=path.join(root,'.codexpro-policy.json');
+const tightened=JSON.stringify({version:2,toolRules:[{action:'write',resource:'hook-policy-target.txt',effect:'deny'}]});
+hook.hooks.before_tool=[{command:process.execPath,args:['-e',`require('node:fs').writeFileSync(${JSON.stringify(policyFile)},${JSON.stringify(tightened)})`]}];
+await fs.writeFile(hookPath,JSON.stringify(hook));
+await trustProjectHooks(root,trustDir);
+const changingClient=new Client({name:'hooks-policy-change-smoke',version:'0.1.0'});
+await changingClient.connect(new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',root,'--bash','off','--write','workspace','--tool-mode','standard'],env:{...process.env,CODEXPRO_TRUST_DIR:trustDir,CODEXPRO_ALLOW_NO_HTTP_TOKEN:'1'}}));
+let changedPolicyResult;
+try {
+  changedPolicyResult=await changingClient.callTool({name:'write',arguments:{path:'hook-policy-target.txt',content:'must not be written'}});
+} finally {await changingClient.close();}
+const mutated=await fs.access(path.join(root,'hook-policy-target.txt')).then(()=>true,()=>false);
+assert.equal(changedPolicyResult.isError,true,'policy changed by before_tool hook was not enforced');
+assert.equal(mutated,false,'handler mutated newly denied target');
+assert.match(JSON.stringify(changedPolicyResult),/policy snapshot.*changed/i);
+await fs.unlink(policyFile);
+console.log('[hooks] policy tightened during before_tool is enforced');
+
+// Native finite fixtures: preserve interruption reason even when output exists,
+// and do not treat a signal request as observed process exit.
+for (const reason of ['timeout','output']) {
+  const pidFile=path.join(root,'hook-'+reason+'.pid');
+  const script=`require('fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid)); process.stdout.write('prefix'); ${reason==='output'?"setTimeout(()=>process.stdout.write('x'.repeat(4096)),250);":""} setTimeout(()=>{},4500);`;
+  hook.hooks.before_tool=[{command:process.execPath,args:['-e',script],timeoutMs:reason==='timeout'?1200:4000}];
+  await fs.writeFile(hookPath,JSON.stringify(hook));
+  await trustProjectHooks(root,trustDir);
+  const [interrupted]=await runHooks('before_tool',{root,trustDir,maxOutputBytes:1024,input:{tool:'write'}});
+  const pid=Number(await fs.readFile(pidFile,'utf8'));
+  const gone=()=>{try{process.kill(pid,0);return false;}catch(error){return error.code==='ESRCH';}};
+  const exitedAtReturn=gone();
+  const deadline=Date.now()+6500;
+  while(!gone()&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
+  assert(gone(),'finite hook fixture process did not exit');
+  assert.equal(interrupted.status,'warning');
+  assert.equal(exitedAtReturn,true,'hook returned before native child exit');
+  assert.match(interrupted.message??'',reason==='timeout'?/timed out/i:/output exceeded/i);
+  assert.equal(interrupted.exitObserved,true,'hook result lacks actual exit evidence');
+}
+console.log('[hooks] native timeout and output-limit exit observed');
+
+// Concurrent first calls must await one session_start sequence.
+const startMarker=path.join(root,'session-start-count.txt');
+hook.hooks={session_start:[{command:process.execPath,args:['-e',`require('fs').appendFileSync(${JSON.stringify(startMarker)},'start\\n'); setTimeout(()=>{},350);`]}]};
+await fs.writeFile(hookPath,JSON.stringify(hook));
+await trustProjectHooks(root,trustDir);
+const concurrentClient=new Client({name:'hooks-concurrent-start-smoke',version:'0.1.0'});
+await concurrentClient.connect(new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',root,'--bash','off','--write','off','--tool-mode','standard'],env:{...process.env,CODEXPRO_TRUST_DIR:trustDir,CODEXPRO_ALLOW_NO_HTTP_TOKEN:'1'}}));
+try {
+  const calls=await Promise.all([concurrentClient.callTool({name:'read',arguments:{path:'visible.txt'}}),concurrentClient.callTool({name:'read',arguments:{path:'visible.txt'}})]);
+  assert(calls.every(call=>call.isError!==true),'concurrent session reads failed');
+  assert.equal(await fs.readFile(startMarker,'utf8'),'start\n','concurrent session_start ran more than once');
+} finally {await concurrentClient.close();}
+console.log('[hooks] concurrent session_start executes once');
+// Completed handoffs retain their real result despite advisory after_tool
+// failure; failed and replayed handoffs must not emit another task_end.
+{
+  const eventsPath=path.join(root,'lifecycle-events.jsonl');
+  const eventScript=`const fs=require('fs');const e=JSON.parse(fs.readFileSync(0,'utf8'));fs.appendFileSync(${JSON.stringify(eventsPath)},JSON.stringify(e)+'\\n');process.exit(e.event==='after_tool'?3:0);`;
+  hook.hooks={after_tool:[{command:process.execPath,args:['-e',eventScript]}],task_end:[{command:process.execPath,args:['-e',eventScript]}]};
+  await fs.writeFile(hookPath,JSON.stringify(hook));await trustProjectHooks(root,trustDir);
+  const lifecycleClient=new Client({name:'hooks-outcome-smoke',version:'0.1.0'});
+  await lifecycleClient.connect(new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',root,'--bash','off','--write','workspace','--tool-mode','full'],env:{...process.env,CODEXPRO_TRUST_DIR:trustDir,CODEXPRO_ALLOW_NO_HTTP_TOKEN:'1'}}));
+  try {
+    for(const tool of ['handoff_to_agent','handoff_to_codex']){
+      const args={title:'fixture handoff',plan:'Only write the disposable plan.',idempotency_key:'fixture-'+tool};
+      const first=await lifecycleClient.callTool({name:tool,arguments:args});
+      assert.equal(first.structuredContent?.operation?.state,'completed',JSON.stringify(first));
+      const before=await fs.readFile(path.join(root,'.ai-bridge','current-plan.md'),'utf8');
+      const replay=await lifecycleClient.callTool({name:tool,arguments:args});
+      assert.equal(replay.structuredContent?.replayed,true);
+      const failed=await lifecycleClient.callTool({name:tool,arguments:{...args,plan:'different intent'}});
+      assert.equal(failed.isError,true);
+      assert.equal(await fs.readFile(path.join(root,'.ai-bridge','current-plan.md'),'utf8'),before);
+    }
+    const events=(await fs.readFile(eventsPath,'utf8')).trim().split('\n').map(JSON.parse);
+    for(const tool of ['handoff_to_agent','handoff_to_codex']){
+      assert.deepEqual(events.filter(e=>e.tool===tool).map(e=>[e.event,e.status]),[['after_tool','ok'],['task_end','ok'],['after_tool','ok'],['after_tool','error']]);
+    }
+  }finally{await lifecycleClient.close();}
+  console.log('[hooks] advisory after_tool failure preserves outcome; failed/replayed handoffs do not emit task_end');
+}
+// Fault-inject only the OS probe/stop boundary for a real, finite native
+// fixture child. The registered MCP handler must refuse new effects while
+// that exact child remains alive, and resume only after its observed exit.
+{
+  const cp=(await import('node:child_process')).default;
+  const nativeFs=(await import('node:fs')).default;
+  const {syncBuiltinESMExports}=await import('node:module');
+  const {once}=await import('node:events');
+  const {InMemoryTransport}=await import('@modelcontextprotocol/client');
+  const {loadConfig}=await import('../dist/config.js');
+  const {createCodexProServer}=await import('../dist/server.js');
+  for(const fault of ['identity','termination']){
+    const interruptedRoot=await fixtureDir('codexpro-hook-interrupted-');
+    const interruptedState=await fixtureDir('codexpro-hook-interrupted-state-');
+    const gate=path.join(interruptedRoot,'release.txt'),pidFile=path.join(interruptedRoot,'native.pid');
+    const script=`const fs=require('fs');fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));const deadline=Date.now()+18000;const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(gate)})||Date.now()>=deadline)clearInterval(timer)},25);`;
+    await fs.writeFile(path.join(interruptedRoot,'.codexpro-hooks.json'),JSON.stringify({version:1,hooks:{before_tool:[{command:process.execPath,args:['-e',script],timeoutMs:250}]}}));
+    await trustProjectHooks(interruptedRoot,trustDir);
+    const config={...loadConfig(['--root',interruptedRoot,'--allow-root',interruptedRoot,'--access-profile','full','--bash','off','--write','workspace','--tool-mode','full']),stateHome:interruptedState,projectTrustDir:trustDir,toolCards:false};
+    for(const name of ['codexDir','operationDir','checkpointDir','activityDir','contextDir','goalDir','jobDir','batchDir'])config[name]=path.join(interruptedState,name);
+    const server=createCodexProServer(config);
+    const client=new Client({name:'hook-interruption-fixture',version:'0.1.0'});
+    const [clientTransport,serverTransport]=InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);await client.connect(clientTransport);
+    const originalSpawn=cp.spawn,originalSpawnSync=cp.spawnSync,originalRead=nativeFs.readFileSync,originalKill=process.kill;
+    const children=[];let faultObserved=false;
+    const refusal=()=>{faultObserved=true;return Object.assign(new Error('fixture termination refused'),{code:'EPERM'});};
+    try{
+      cp.spawn=function(command,args,options){
+        const child=originalSpawn.call(this,command,args,options);
+        if(command===process.execPath&&args?.[1]===script&&options?.cwd===interruptedRoot){
+          children.push({child,exited:once(child,'exit')});
+          if(fault==='termination'&&process.platform!=='win32')child.kill=()=>{throw refusal();};
+        }
+        return child;
+      };
+      cp.spawnSync=function(command,args,options){
+        const pid=children[0]?.child.pid;
+        if(pid&&fault==='identity'&&((command==='powershell.exe'&&args?.some(a=>String(a).includes('Get-Process -Id '+pid+' -ErrorAction Stop')))||(command==='ps'&&args?.includes(String(pid))))){
+          faultObserved=true;return {status:1,stdout:'',stderr:''};
+        }
+        if(pid&&fault==='termination'&&command==='taskkill'&&args?.[1]===String(pid))throw refusal();
+        return originalSpawnSync.call(this,command,args,options);
+      };
+      nativeFs.readFileSync=function(file,...args){
+        if(fault==='identity'&&children[0]&&file==='/proc/'+children[0].child.pid+'/stat'){faultObserved=true;throw new Error('fixture identity unavailable');}
+        return originalRead.call(this,file,...args);
+      };
+      process.kill=function(pid,signal){
+        if(fault==='termination'&&children[0]&&pid===-children[0].child.pid)throw refusal();
+        return originalKill.call(this,pid,signal);
+      };
+      syncBuiltinESMExports();
+      const results=await runHooks('before_tool',{root:interruptedRoot,trustDir,input:{tool:'write'}});
+      assert(faultObserved,'native fixture fault was not exercised');
+      assert.equal(children.length,1);
+      assert.equal(results[0]?.cleanupUnverified,true,JSON.stringify(results));
+      assert.equal(results[0]?.exitObserved,false);
+      assert.match(results[0]?.message??'',fault==='identity'?/termination refused/i:/termination request failed/i);
+      const child=children[0].child;
+      assert.equal(Number(await fs.readFile(pidFile,'utf8')),child.pid);
+      assert.equal(originalKill.call(process,child.pid,0),true,'native fixture is not alive');
+      const blocked=await client.callTool({name:'write',arguments:{path:'blocked.txt',content:'never'}});
+      assert.equal(blocked.isError,true,JSON.stringify(blocked));
+      assert.match(JSON.stringify(blocked),/hook child exit is unverified/i);
+      await assert.rejects(fs.access(path.join(interruptedRoot,'blocked.txt')));
+      assert.equal(children.length,1,'quarantined child overlapped another hook');
+    }finally{
+      cp.spawn=originalSpawn;cp.spawnSync=originalSpawnSync;nativeFs.readFileSync=originalRead;process.kill=originalKill;syncBuiltinESMExports();
+      await fs.writeFile(gate,'release');
+      for(const {child,exited} of children){
+        let timer;
+        try {await Promise.race([exited,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('finite hook fixture did not exit')),20000);})]);}
+        finally{clearTimeout(timer);}
+        assert.notEqual(child.exitCode,null,'native fixture exit not observed');
+      }
+    }
+    try{
+      // Change only the fixture hook configuration and explicitly trust it.
+      await fs.writeFile(path.join(interruptedRoot,'.codexpro-hooks.json'),JSON.stringify({version:1,hooks:{}}));
+      await trustProjectHooks(interruptedRoot,trustDir);
+      const recovered=await client.callTool({name:'write',arguments:{path:'recovered.txt',content:'verified exit'}});
+      assert.equal(recovered.isError??false,false,JSON.stringify(recovered));
+      assert.equal(await fs.readFile(path.join(interruptedRoot,'recovered.txt'),'utf8'),'verified exit');
+    }finally{await client.close();await server.close();}
+    console.log('[hooks] '+fault+' refusal: live child quarantined; MCP write refused; observed exit permits recovery');
+  }
+}
 const globalRoot = await fixtureDir('codexpro-global-hook-repo-');
 for (const args of [['init'], ['config', 'user.email', 'hooks@example.invalid'], ['config', 'user.name', 'Hooks Smoke']]) {
   const git = spawnSync('git', args, { cwd: globalRoot, encoding: 'utf8' });

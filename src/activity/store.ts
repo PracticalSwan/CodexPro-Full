@@ -69,7 +69,13 @@ export class ActivityStore {
       if (!line.trim()) continue;
       try { records.push(JSON.parse(line) as ActivityRecord); } catch { /* tolerate truncated final line */ }
     }
-    return records.sort((a, b) => a.sequence - b.sequence);
+    // Ledgers are written in ascending sequence order; sorting is only needed
+    // for out-of-order historical files. Ties keep insertion order either way.
+    let ordered = true;
+    for (let index = 1; index < records.length; index++) {
+      if (records[index - 1].sequence > records[index].sequence) { ordered = false; break; }
+    }
+    return ordered ? records : records.sort((a, b) => a.sequence - b.sequence);
   }
 
   async lastSequence(workspaceId: string): Promise<number> {
@@ -82,6 +88,37 @@ export class ActivityStore {
     const target = this.logPath(safe.workspaceId);
     await fsp.appendFile(target, `${JSON.stringify(safe)}\n`, { encoding: "utf8", mode: 0o600 });
     await this.rotate(safe.workspaceId);
+    return safe;
+  }
+
+  // Single ledger pass for the registry's serialized append path: sequence
+  // assignment and rotation both need the same ledger, so reading it once
+  // removes the second full read/parse that rotate() performed on every append.
+  async appendNext(workspaceId: string, record: Omit<ActivityRecord, "sequence" | "timestamp">): Promise<ActivityRecord> {
+    let raw = "";
+    try { raw = await fsp.readFile(this.logPath(workspaceId), "utf8"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") raw = ""; else throw error; }
+    const records: ActivityRecord[] = [];
+    const lineBytes: number[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        records.push(JSON.parse(line) as ActivityRecord);
+        // Ledgers are self-written with LF endings, so the on-disk line size
+        // equals the re-serialized size the rotation accounting always used.
+        lineBytes.push(Buffer.byteLength(line, "utf8") + 1);
+      } catch { /* tolerate truncated final line */ }
+    }
+    const safe = sanitizeActivityRecord({ ...record, sequence: (records.at(-1)?.sequence ?? 0) + 1, timestamp: new Date().toISOString() });
+    const dir = this.workspaceDir(safe.workspaceId);
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    const target = this.logPath(safe.workspaceId);
+    await fsp.appendFile(target, `${JSON.stringify(safe)}\n`, { encoding: "utf8", mode: 0o600 });
+    const all = [...records, safe];
+    const totalBytes = lineBytes.reduce((sum, size) => sum + size, 0) + Buffer.byteLength(`${JSON.stringify(safe)}\n`, "utf8");
+    if (all.length > this.maxRecords || totalBytes > this.maxBytes) {
+      await this.rotateLedger(workspaceId, all, target);
+    }
     return safe;
   }
 
@@ -106,6 +143,20 @@ export class ActivityStore {
     }
     const target = this.logPath(workspaceId);
     if (kept.length === records.length && Buffer.byteLength(text, "utf8") <= this.maxBytes) return;
+    const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    await fsp.writeFile(temp, text, { encoding: "utf8", mode: 0o600 });
+    await fsp.rename(temp, target);
+  }
+
+  // Rare path: only reached when the ledger exceeds the record or byte cap.
+  // Same eviction order and accounting as the historical rotate().
+  private async rotateLedger(workspaceId: string, records: ActivityRecord[], target: string): Promise<void> {
+    let kept = records.slice(-this.maxRecords);
+    let text = kept.map((item) => `${JSON.stringify(item)}\n`).join("");
+    while (kept.length > 1 && Buffer.byteLength(text, "utf8") > this.maxBytes) {
+      kept = kept.slice(1);
+      text = kept.map((item) => `${JSON.stringify(item)}\n`).join("");
+    }
     const temp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     await fsp.writeFile(temp, text, { encoding: "utf8", mode: 0o600 });
     await fsp.rename(temp, target);

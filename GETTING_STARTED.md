@@ -1,6 +1,6 @@
 # Getting started
 
-Install CodexPro Full, connect ChatGPT to a local project and verify the connection. For advanced configuration, see [Features](FEATURES.md).
+Install CodexPro Full, connect a supported client (ChatGPT, Claude Desktop or ZCode) to a local project and verify the connection. For advanced configuration, see [Features](FEATURES.md).
 
 [Prerequisites](#prerequisites) · [Install](#1-install) · [Connect](#2-set-up-openai-secure-mcp-tunnel) · [First use](#3-open-your-project) · [Daily use](#daily-operation) · [Updates](#updates-and-uninstallation)
 
@@ -11,8 +11,8 @@ Install CodexPro Full, connect ChatGPT to a local project and verify the connect
 | Node.js and npm | **Node.js 22+ required**; maintained LTS recommended (Node.js 24 LTS preferred) |
 | Git | Required for repository workflows; [Git for Windows](https://git-scm.com/download/win) also supplies native Bash |
 | Bash | Required for shell-backed operations; on Windows, explicit WSL, PowerShell and CMD runtimes are alternatives |
-| ChatGPT | Custom MCP access and permission to connect apps |
-| OpenAI Platform | Permission to create/use a Secure MCP Tunnel and a restricted runtime API key |
+| ChatGPT | Custom MCP access and permission to connect apps (tunnel path); Claude Desktop and ZCode connect via local stdio with no tunnel prerequisites |
+| OpenAI Platform | Permission to create/use a Secure MCP Tunnel and a restricted runtime API key (ChatGPT tunnel path only) |
 
 Check your terminal with:
 
@@ -69,6 +69,8 @@ codexpro start --write off --bash off
 ```
 
 In setup, choose OpenAI tunnel mode, enter the Tunnel ID and save the project profile. The launch above disables writes and Bash for your first connection. Keep CodexPro Full running.
+
+Claude Desktop and ZCode connect without a tunnel: add a local stdio server to `%APPDATA%\Claude\claude_desktop_config.json` or `~/.zcode/cli/config.json` (`mcp.servers.codexpro`) that launches the installed `dist/stdio.js` with `--root` set to your project.
 
 ### Connect in ChatGPT
 

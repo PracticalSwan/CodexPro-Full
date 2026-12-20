@@ -2,13 +2,13 @@
 
 # CodexPro Full
 
-Connect ChatGPT to your local development projects through MCP.
+Connect ChatGPT, Claude Desktop or ZCode to your local development projects through MCP.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/PracticalSwan/CodexPro-Full/ci.yml?branch=main)](https://github.com/PracticalSwan/CodexPro-Full/actions) [![Release](https://img.shields.io/github/v/release/PracticalSwan/CodexPro-Full)](https://github.com/PracticalSwan/CodexPro-Full/releases)
 
 [中文](README_ZH.md) · [Website](https://practicalswan.github.io/CodexPro-Full/) · [MIT License](LICENSE)
 
-CodexPro Full runs on your computer, giving a compatible ChatGPT session access to the projects you explicitly allow. Requests travel through OpenAI Secure MCP Tunnel by default; file operations and commands run locally.
+CodexPro Full runs on your computer, giving compatible MCP clients (ChatGPT, Claude Desktop, ZCode) access to the projects you explicitly allow. Requests travel through OpenAI Secure MCP Tunnel by default; file operations and commands run locally.
 
 ## What you can do
 
@@ -19,7 +19,7 @@ CodexPro Full runs on your computer, giving a compatible ChatGPT session access 
 
 ## Quick start
 
-**Requires Node.js 22+**, npm, Git for repository workflows, and a ChatGPT account with custom MCP access. Windows, Linux and macOS are supported; see the setup guide for the tested scope.
+**Requires Node.js 22+**, npm, and Git for repository workflows. Windows, Linux and macOS are supported; see the setup guide for the tested scope. ChatGPT needs custom MCP access; Claude Desktop and ZCode connect via local stdio.
 
 1. Follow [Getting started](GETTING_STARTED.md) to install the [latest release](https://github.com/PracticalSwan/CodexPro-Full/releases/latest) and configure the OpenAI tunnel.
 2. Run `codexpro start` in your project directory.

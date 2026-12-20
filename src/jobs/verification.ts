@@ -31,6 +31,11 @@ function asPayload(value: Record<string, unknown>): VerificationJobPayload {
   if (value.mode !== "checks" && value.mode !== "verify") throw new Error("Invalid verification job mode.");
   if (!Array.isArray(value.selectedChecks)) throw new Error("Verification job selected checks are missing.");
   const selectedChecks = value.selectedChecks as TrustedCheck[];
+  if (selectedChecks.length > 16 || (value.mode === "checks" && !selectedChecks.length) ||
+      selectedChecks.some(check => !check || typeof check.id !== "string" || !/^check_[a-f0-9]{16}$/.test(check.id) ||
+        typeof check.source !== "string" || typeof check.command !== "string" || typeof check.framework !== "string") ||
+      new Set(selectedChecks.map(check => check.id)).size !== selectedChecks.length)
+    throw new Error("Invalid saved verification check selection.");
   const timeoutMs = value.timeoutMs === undefined ? undefined : Number(value.timeoutMs);
   if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1_000)) throw new Error("Verification job timeout is invalid.");
   const changedPaths = Array.isArray(value.changedPaths) ? value.changedPaths.map(String) : undefined;
@@ -39,9 +44,38 @@ function asPayload(value: Record<string, unknown>): VerificationJobPayload {
   return { mode: value.mode, selectedChecks, ...(timeoutMs ? { timeoutMs } : {}), ...(changedPaths ? { changedPaths } : {}), ...(analysis ? { analysis } : {}) };
 }
 
-function previousResults(record: JobRecord): CheckExecutionResult[] {
+function sameCheck(expected: TrustedCheck, actual: TrustedCheck): boolean {
+  return Boolean(actual && expected.id === actual.id && expected.command === actual.command &&
+    expected.source === actual.source && expected.framework === actual.framework);
+}
+
+function previousResults(record: JobRecord, payload: VerificationJobPayload): CheckExecutionResult[] {
   const raw = record.result?.results;
-  return Array.isArray(raw) ? raw as unknown as CheckExecutionResult[] : [];
+  if (raw === undefined && record.progress.completed === 0) return [];
+  if (!Array.isArray(raw) || raw.length !== record.progress.completed || raw.length > payload.selectedChecks.length)
+    throw new Error("Saved verification results do not match the selected checks; reconcile before resuming.");
+  for (const [index, item] of raw.entries()) {
+    const result = item as CheckExecutionResult;
+    if (!result || !sameCheck(payload.selectedChecks[index], result.check) ||
+        typeof result.ok !== "boolean" || result.exitObserved !== true || result.cleanupUnverified !== false ||
+        (result.exitCode !== null && !Number.isInteger(result.exitCode)) ||
+        !["normal","timeout","output_limit","signal"].includes(result.terminationReason) ||
+        result.ok !== (result.exitCode === 0 && result.terminationReason === "normal") ||
+        !result.structured || !Array.isArray(result.structured.failures))
+      throw new Error("Saved verification result is inconsistent or exit unverified; reconcile before resuming.");
+  }
+  return raw as unknown as CheckExecutionResult[];
+}
+
+/** Re-discover exact selected descriptors before authorizing a saved job. */
+export async function validateSavedVerificationChecks(config: CodexProConfig, guard: PathGuard, workspace: Workspace, value: Record<string, unknown>, record?: JobRecord): Promise<TrustedCheck[]> {
+  const payload = asPayload(value);
+  if (record) previousResults(record, payload);
+  if (!payload.selectedChecks.length) return [];
+  const current = selectTrustedChecks(await discoverTrustedChecks(config, guard, workspace), payload.selectedChecks.map(check => check.id));
+  if (current.some((check, index) => !sameCheck(payload.selectedChecks[index], check)))
+    throw new Error("Saved verification selection changed; review a new verification.");
+  return current;
 }
 
 function workspaceFor(context: StructuredJobWorkerContext): Workspace {
@@ -50,8 +84,9 @@ function workspaceFor(context: StructuredJobWorkerContext): Workspace {
 
 async function persistPartial(context: StructuredJobWorkerContext, payload: VerificationJobPayload, results: CheckExecutionResult[]): Promise<void> {
   await context.updateRecord((record) => {
-    record.result = { mode: payload.mode, selectedChecks: payload.selectedChecks, results, ok: null, status: "incomplete", complete: false, remainingCheckIds: payload.selectedChecks.filter(check => !results.some(result => result.check.id === check.id)).map(check => check.id) };
-    record.progress = { ...record.progress, completed: results.length, total: payload.selectedChecks.length, lastProgressAt: new Date().toISOString() };
+    const confirmed = results.filter(result => result.exitObserved === true && result.cleanupUnverified === false);
+    record.result = { mode: payload.mode, selectedChecks: payload.selectedChecks, results, ok: null, status: "incomplete", complete: false, remainingCheckIds: payload.selectedChecks.filter(check => !confirmed.some(result => result.check.id === check.id)).map(check => check.id) };
+    record.progress = { ...record.progress, completed: confirmed.length, total: payload.selectedChecks.length, lastProgressAt: new Date().toISOString() };
     return record;
   });
 }
@@ -59,12 +94,14 @@ export async function executeVerificationJob(context: StructuredJobWorkerContext
   const payload = asPayload(context.payload);
   const workspace = workspaceFor(context);
   const guard = new PathGuard(context.config);
-  const results = previousResults(context.record);
+  const results = previousResults(context.record, payload);
+  await validateSavedVerificationChecks(context.config, guard, workspace, context.payload);
   const resumedEarlier = results.length > 0;
   const sourceBefore = captureSourceIdentity(workspace.root, context.config.gitExecutable);
   const completedIds = new Set(results.map((result) => result.check.id));
   await context.setProgress({ phase: "discover", completed: results.length, total: payload.selectedChecks.length });
 
+  let incomplete = false;
   for (const check of payload.selectedChecks) {
     if (completedIds.has(check.id)) continue;
     if (await context.cancelRequested()) break;
@@ -78,24 +115,29 @@ export async function executeVerificationJob(context: StructuredJobWorkerContext
       timeoutMs: payload.timeoutMs
     });
     const result = executed.results[0];
-    if (!executed.complete || !result) throw new Error(`Verification check did not complete: ${check.id}`);
+    if (!result) throw new Error(`Verification check produced no execution evidence: ${check.id}`);
     results.push(result);
-    completedIds.add(check.id);
+    if (executed.complete) completedIds.add(check.id);
+    else incomplete = true;
     await persistPartial(context, payload, results);
-    await context.appendOutput(`${check.id}: ${result.ok ? "passed" : "failed"}\n`);
+    await context.appendOutput(`${check.id}: ${incomplete ? "exit or cleanup unverified" : result.ok ? "passed" : "failed"}\n`);
+    if (incomplete) break;
   }
 
   if (await context.cancelRequested()) return { mode: payload.mode, selectedChecks: payload.selectedChecks, results, ok: null, status: "incomplete", complete: false, remainingCheckIds: payload.selectedChecks.filter(check => !completedIds.has(check.id)).map(check => check.id) };
   const rawSourceEvidence = compareSourceIdentity(sourceBefore, captureSourceIdentity(workspace.root, context.config.gitExecutable));
   const source_evidence = resumedEarlier ? { ...rawSourceEvidence, changed_during_run: null, current_matches: null, warning: "Resumed check results may belong to earlier source state; verify again." } : rawSourceEvidence;
-  await context.setProgress({ phase: "summarize", completed: results.length, total: payload.selectedChecks.length });
+  await context.setProgress({ phase: "summarize", completed: completedIds.size, total: payload.selectedChecks.length });
+  const remainingCheckIds = payload.selectedChecks.filter(check => !completedIds.has(check.id)).map(check => check.id);
+  const complete = !incomplete && remainingCheckIds.length === 0;
   if (payload.mode === "verify") {
-    return { ...finalizeVerificationResult(payload.analysis!, payload.selectedChecks, results, { complete: true }, verificationRoutingHint(context.config, payload.selectedChecks, payload.timeoutMs, "start_verification"), source_evidence) };
+    return { ...finalizeVerificationResult(payload.analysis!, payload.selectedChecks, results, { complete, remainingCheckIds }, verificationRoutingHint(context.config, payload.selectedChecks, payload.timeoutMs, "start_verification"), source_evidence) };
   }
   return {
-    ok: results.every((result) => result.ok),
-    complete: true,
-    remainingCheckIds: [],
+    ok: complete && results.every((result) => result.ok),
+    status: complete ? (results.every(result => result.ok) ? "passed" : "failed") : "incomplete",
+    complete,
+    remainingCheckIds,
     selectedChecks: payload.selectedChecks,
     results,
     source_evidence,

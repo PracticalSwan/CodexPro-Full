@@ -28,11 +28,13 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
+      # AUD-05: the full documented support matrix, restored for final
+      # qualification. If the Intel macOS runner label is ever unavailable,
+      # the substitution must be recorded in the canonical plan, never silent.
       matrix:
         include:
           - os: ubuntu-24.04
             node: 22
-          # Match the tag-triggered Release runtime as well as the minimum Node version.
           - os: ubuntu-24.04
             node: 24
           - os: windows-latest

@@ -43,7 +43,8 @@ const advisoryReasons = {
   shell_wrapper: "A shell or command wrapper was inspected. Its runtime behavior remains subject to the existing authorization boundary.",
   dynamic_arguments: "Runtime argument expansion was detected. Static inspection does not prove the expanded values.",
   custom_script: "Script or interpreter execution can have effects not represented by the command text.",
-  system_utility: "A system utility was detected. Existing OS permissions and operation authorization still apply."
+  system_utility: "A system utility was detected. Existing OS permissions and operation authorization still apply.",
+  git_index_restore: "Git index restoration can replace staged-only content. Confirm the intended paths, preserve staged changes and verify that working-tree files are unchanged."
 } as const;
 type AdvisoryCategory = keyof typeof advisoryReasons;
 export interface SafetyAdvisory {
@@ -129,7 +130,7 @@ function ansiEscape(input: string, i: number): [string, number] {
   return ["\\" + c, i];
 }
 
-function inspectGit(words: Word[]): void {
+function inspectGit(findings: Set<AdvisoryCategory>, words: Word[]): void {
   const args = words.map(word => word.text);
   let i = 0;
   while (i < args.length && args[i].startsWith("-")) {
@@ -157,7 +158,16 @@ function inspectGit(words: Word[]): void {
   if (sub === "branch" && (short("D") || force())) denyOrRecord("forced Git branch mutation", gitContext());
   if (sub === "commit" && has("--amend")) denyOrRecord("Git commit history rewrite", gitContext());
   if ((sub === "checkout" || sub === "switch") && (force() || (optionEnd !== -1 || has("--discard-changes", "-B", "-C", ".")))) denyOrRecord("destructive Git checkout or switch", gitContext());
-  if (sub === "restore" && ((!has("--staged") && !short("S")) || has("--worktree") || short("W"))) denyOrRecord("working-tree Git restore", gitContext());
+  if (sub === "restore") {
+    // A short option's attached source/context value is not a location flag.
+    // Retain the existing worktree check, including conservative short clusters.
+    // Negating staged or abbreviating worktree cannot establish index-only scope.
+    const stagedShort = options.some(v => /^-[^-]+$/.test(v) && v.slice(1).split(/[sU]/, 1)[0].includes("S"));
+    const possibleWorktree = short("W") || options.some(v =>
+      v.startsWith("--") && v.length > 2 && ["--worktree", "--no-staged"].some(option => option.startsWith(v)));
+    if ((!has("--staged") && !stagedShort) || possibleWorktree) denyOrRecord("working-tree Git restore", gitContext());
+    else findings.add("git_index_restore");
+  }
   if (sub === "rm" && !has("--cached", "--dry-run", "-n") && !short("n")) denyOrRecord("working-tree Git removal", gitContext());
   if (sub === "stash" && rest.some(v => ["clear", "drop", "pop"].includes(v))) denyOrRecord("Git stash discard or pop", gitContext());
   if (sub === "worktree" && rest.some(v => ["remove", "prune"].includes(v)) && !has("--dry-run", "-n") && !short("n")) denyOrRecord("Git worktree removal", gitContext());
@@ -226,7 +236,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   }
   inspectDestructiveUtility(exe, argv);
   if (dialect === "ps" && variableMutators.has(exe)) inspectVariableMutation(argv);
-  if (exe === "git") inspectGit(argv);
+  if (exe === "git") inspectGit(findings, argv);
   if (exe === "find") {
     for (let j = 0; j < args.length; j++) {
       if (args[j] === "-delete") deny("raw find deletion");

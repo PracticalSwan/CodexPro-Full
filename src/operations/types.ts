@@ -12,6 +12,10 @@ export interface OperationSummary {
   deletions?: number;
   durationMs?: number;
   exitCode?: number | null;
+  terminationReason?: string;
+  signal?: NodeJS.Signals | null;
+  exitObserved?: boolean;
+  cleanupUnverified?: boolean;
   beforeHashes?: Record<string, string>;
   afterHashes?: Record<string, string>;
   note?: string;
@@ -44,6 +48,8 @@ export interface OperationStartInput {
   idempotencyKey?: string;
   /** Canonical validated request parameters, never persisted in raw form. */
   intent?: Record<string, unknown>;
+  /** Bounded diagnostic evidence present even if the operation never completes. */
+  initialSummary?: OperationSummary;
 }
 export interface ChangeSetChange {
   path: string;

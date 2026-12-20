@@ -74,10 +74,58 @@ try {
     assert.match((cmdResult.stdout + cmdResult.stderr).toLowerCase(), /microsoft windows|version/, "CMD ver output missing");
     assert.equal(cmdResult.bashRuntime, "cmd");
     ok("live PowerShell and CMD execution through the guarded path");
+    // Batch 04: verify actual output discard and the retained preview boundary
+    // on a separately receipt-owned scratch tree, not the source checkout.
+    const { createScratch, assertReceipt, previewScratch, removeScratch } = await import("../dist/scratchSafety.js");
+    const { CommandApprovalRequiredError } = await import("../dist/commandClassification.js");
+    const scratch = await createScratch();
+    try {
+      await assertReceipt(scratch);
+      const psConfig = { ...loadConfig(["--root", scratch.root, "--allow-root", scratch.root, "--access-profile", "full", "--bash", "full", "--write", "workspace"]), bashRuntime: "powershell" };
+      const psGuard = new PathGuard(psConfig);
+      const psWorkspace = { id: "ws_batch04", root: scratch.root, openedAt: new Date().toISOString() };
+      const execute = command => runBash(psConfig, psGuard, psWorkspace, command, { timeoutMs: 20000 });
+      const creation = await execute("$null = New-Item -ItemType Directory -Path fixture-dir");
+      assert.equal(creation.exitCode, 0, creation.stderr);
+      assert.equal(creation.terminationReason, "normal");
+      assert.equal(creation.stdout.trim(), "");
+      assert.equal(creation.stderr.trim(), "");
+      assert.equal((await fs.lstat(path.join(scratch.root, "fixture-dir"))).isDirectory(), true);
+      assert.deepEqual(await fs.readdir(scratch.root), ["fixture-dir"]);
+      await fs.mkdir(path.join(scratch.root, "src"));
+      await fs.mkdir(path.join(scratch.root, "dst"));
+      await fs.writeFile(path.join(scratch.root, "fixture.tmp"), "removal witness", { flag: "wx" });
+      await fs.writeFile(path.join(scratch.root, "src", "source.txt"), "source witness", { flag: "wx" });
+      await fs.writeFile(path.join(scratch.root, "dst", "extra.txt"), "destination witness", { flag: "wx" });
+      // Review-required operations must not execute merely because their text
+      // contains preview flags. Do not supply or simulate a live approval.
+      await assert.rejects(() => execute("Remove-Item -LiteralPath fixture.tmp -WhatIf"), CommandApprovalRequiredError);
+      await assert.rejects(() => execute("robocopy src dst /MIR /L /XJ /R:0 /W:0"), CommandApprovalRequiredError);
+      const ordinaryRead = await execute("Get-ChildItem -LiteralPath dst");
+      assert.equal(ordinaryRead.exitCode, 0, ordinaryRead.stderr);
+      assert.match(ordinaryRead.stdout, /extra\.txt/);
+      const malformed = await execute("Write-Output (");
+      assert.notEqual(malformed.exitCode, 0, "malformed native syntax must not report success");
+      assert.equal(malformed.terminationReason, "normal");
+      assert.equal(await fs.readFile(path.join(scratch.root, "fixture.tmp"), "utf8"), "removal witness");
+      assert.equal(await fs.readFile(path.join(scratch.root, "src", "source.txt"), "utf8"), "source witness");
+      assert.equal(await fs.readFile(path.join(scratch.root, "dst", "extra.txt"), "utf8"), "destination witness");
+      assert.deepEqual(await fs.readdir(path.join(scratch.root, "dst")), ["extra.txt"]);
+      assert.deepEqual(await fs.readdir(path.join(scratch.root, "src")), ["source.txt"]);
+      assert.deepEqual(await fs.readdir(path.join(scratch.root, "fixture-dir")), []);
+      assert.deepEqual((await fs.readdir(scratch.root)).sort(), ["dst", "fixture-dir", "fixture.tmp", "src"]);
+      assert.deepEqual(await previewScratch(scratch), { entries: 7, files: 3 });
+      ok("Batch 04 native output discard, review withholding and failure reporting");
+    } finally {
+      // Receipt and complete tree identity checks are enforced by removeScratch.
+      const result = await removeScratch(scratch);
+      assert.equal(result.removed, true);
+      console.log("  Batch 04 receipt-owned scratch removed");
+    }
 
     // An absolute authorized working directory executes in the host scope under Unrestricted.
-    const hostDir = path.join(path.dirname(root), path.basename(rootRaw) + "-host");
-    await fs.mkdir(hostDir, { recursive: true });
+    const hostScratch = await createScratch(path.dirname(root));
+    const hostDir = hostScratch.root;
     try {
       const unrestricted = { ...config, accessProfile: "unrestricted", bashRuntime: "powershell", allowedRoots: [root, path.dirname(root)] };
       const scopedGuard = new PathGuard(unrestricted);
@@ -89,7 +137,8 @@ try {
       assert.equal(psWorkdir.exitCode, 0, `host-scope PowerShell workdir failed: ${psWorkdir.stderr}`);
       assert.equal(psWorkdir.stdout.trim(), hostDir.trim(), "PowerShell did not run in the authorized absolute working directory");
     } finally {
-      await fs.rm(hostDir, { recursive: true, force: true });
+      assert.deepEqual(await previewScratch(hostScratch), { entries: 1, files: 0 });
+      assert.equal((await removeScratch(hostScratch)).removed, true);
     }
     ok("authorized absolute working directory under the host scope");
   } else {

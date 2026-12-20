@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { timingSafeEqual } from "node:crypto";
 import { SettingsConflictError } from "../scripts/settings-storage.mjs";
+import { spawnShutdownWatchdog } from "../scripts/shutdown-watchdog.mjs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
@@ -22,6 +23,7 @@ import {
   type WorkspaceProfile
 } from "./profileStore.js";
 import { redactSensitiveText, redactStructured } from "./redact.js";
+import { startApprovalExpirySweep } from "./approvalOps.js";
 import { createCodexProServer, registeredToolNames, toolNamesForMode } from "./server.js";
 import { CodexProRuntimeState } from "./runtimeState.js";
 import { TelemetryRegistry } from "./telemetry.js";
@@ -31,6 +33,7 @@ import { ActivityRegistry } from "./activity/registry.js";
 import { JobStore } from "./jobs/store.js";
 import { diagnosticsSnapshot } from "./diagnosticsOps.js";
 import { redactConfigPaths } from "./pathLabels.js";
+import { processStartIdentity } from "./processIdentity.js";
 import { WorkspaceManager, WorkspaceRegistry } from "./guard.js";
 import { WorkspacePolicyRegistry, toolRulesForPolicy, type PolicySnapshotStatus } from "./policyOps.js";
 import { evaluatePolicyRules } from "./policyRules.js";
@@ -463,7 +466,7 @@ function profileForm(config: CodexProConfig, currentConfig = config): { settings
           <legend>Optional features</legend>
           <p>Saved preferences for the next launch. See Status for effective availability and prerequisites.</p>
           <div class="feature-grid">
-            <label class="check-row"><input name="toolCards" type="checkbox" value="true"${values.toolCards ? " checked" : ""}><span>ChatGPT tool cards</span></label>
+            <label class="check-row"><input name="toolCards" type="checkbox" value="true"${values.toolCards ? " checked" : ""}><span>Tool cards</span></label>
           <label class="check-row"><input name="analysisEnabled" type="checkbox" value="true"${values.analysisEnabled ? " checked" : ""}><span>Built-in repository analysis</span></label>
           <label class="check-row"><input name="artifactExportEnabled" type="checkbox" value="true"${values.artifactExportEnabled ? " checked" : ""}><span>Artifact export</span></label>
           <label class="check-row"><input name="localServiceProbeEnabled" type="checkbox" value="true"${values.localServiceProbeEnabled ? " checked" : ""}><span>Local service probe <small>Full mode, loopback HTTP GET/HEAD only</small></span></label>
@@ -735,7 +738,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
   const capabilityRow = (name: string, state: string, reason: string) =>
     `<div class="capability-row"><span class="feature-name">${escapeHtml(name)}</span><span class="pill ${state === "available" ? "" : state === "disabled" ? "neutral" : "warn"}">${escapeHtml(state === "degraded" ? "Unverified" : state.charAt(0).toUpperCase() + state.slice(1))}</span><span class="feature-reason">${escapeHtml(reason)}</span></div>`;
   const capabilityRows = capabilities.map(c => capabilityRow(capabilityNames[c.id] ?? c.id, c.state, c.reason)).concat([
-    capabilityRow("ChatGPT tool cards", config.toolCards ? "available" : "disabled", config.toolCards ? "Rich cards enabled for selected results; Bash returns ordinary transcripts. Rendering depends on the connected MCP client." : "Disabled for this runtime."),
+    capabilityRow("Tool cards", config.toolCards ? "available" : "disabled", config.toolCards ? "Rich cards enabled for selected results; Bash returns ordinary transcripts. Rendering depends on the connected MCP client." : "Disabled for this runtime."),
     capabilityRow("Counterfactual Test Lab", registeredTools.includes("challenge_tests") ? "available" : "unavailable", registeredTools.includes("challenge_tests") ? "Run trusted tests in disposable source snapshots." : "Requires Full mode, workspace writes and host Bash."),
     capabilityRow("Offline Contract Lab", registeredTools.includes("simulate_contract") ? "available" : "unavailable", registeredTools.includes("simulate_contract") ? "Generate deterministic offline API response fixtures." : "Requires Full mode.")
   ]).join("");
@@ -747,8 +750,8 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
   const chatgptUrl = "https://chatgpt.com/#settings/Connectors";
   const controls = [
     copyCommand("Re-run setup wizard", "Use the CLI for broader profile edits that are intentionally not exposed here.", "codexpro setup"),
-    copyCommand("Copy local MCP URL", "Useful for a local MCP client. ChatGPT usually needs the public tunnel URL copied by the terminal.", localMcp, localMcpDisplay, "local-mcp"),
-    copyCommand("Start without bash", "Restart with file tools but no ChatGPT-triggered bash tool.", `codexpro start --root ${rootArg} --no-bash`),
+    copyCommand("Copy local MCP URL", "Useful for a local MCP client. ChatGPT connects through the tunnel URL instead.", localMcp, localMcpDisplay, "local-mcp"),
+    copyCommand("Start without bash", "Restart with file tools but no client-triggered bash tool.", `codexpro start --root ${rootArg} --no-bash`),
     copyCommand("Require explicit bash target", "Restart so bash calls must include this matching session_id.", `codexpro start --root ${rootArg} --bash-session ${sessionArg} --require-bash-session`),
     copyCommand("Show Codex session list", "Restart with read-only local Codex session metadata in full tool mode.", `codexpro start --root ${rootArg} --tool-mode full --codex-sessions metadata`),
     copyCommand("Read Codex transcripts", "Restart with bounded local transcript reads from Codex JSONL history.", `codexpro start --root ${rootArg} --tool-mode full --codex-sessions read`),
@@ -760,7 +763,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="/favicon.ico">
-  <title>CodexPro Full Local Control - ChatGPT Workspace Agent</title>
+  <title>CodexPro Full Local Control - MCP Workspace Agent</title>
   <script nonce="${nonce}">
     try {
       const savedAppearance = localStorage.getItem("codexpro-appearance");
@@ -1773,13 +1776,13 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     <section class="panel" id="connect" data-view="connect">
         <div class="section-head">
           <div>
-          <h2>Connect ChatGPT</h2>
+          <h2>Connect a client</h2>
             <p>Connect using a Tunnel ID for OpenAI, or a Server URL for HTTP tunnel providers.</p>
           </div>
         </div>
         ${profileMarkup.connection}
         <p class="note">To change your provider, open <a href="#profile">Settings</a> and save for the next launch.</p>
-        ${connectionProvider === "none" ? `<p class="note">Local-only access does not provide a public ChatGPT endpoint. Use a local MCP client, or configure a tunnel in Settings and start it manually.</p>` : connectionProvider === "openai" ? `<ol class="steps">
+        ${connectionProvider === "none" ? `<p class="note">Local-only access does not provide a public endpoint. Use a local MCP client (Claude Desktop, ZCode), or configure a tunnel in Settings and start it manually.</p>` : connectionProvider === "openai" ? `<ol class="steps">
           <li><span class="num">1</span><span>Open ChatGPT settings and create an app connection.</span></li>
           <li><span class="num">2</span><span>Choose <code>Tunnel</code> as the connection type.</span></li>
           <li><span class="num">3</span><span>Use the saved OpenAI Tunnel ID shown in your connection profile or terminal.</span></li>
@@ -2132,7 +2135,7 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
       } else if (tunnel === "tailscale") {
         hostnameHelp.textContent = preview ? "Next Server URL preview: " + preview : "Enter the Tailscale Funnel hostname for this device.";
       } else {
-        hostnameHelp.textContent = "Local-only mode does not expose a public ChatGPT Server URL.";
+        hostnameHelp.textContent = "Local-only mode does not expose a public Server URL.";
       }
       updateVisibleTunnelFields();
       updateProfileDirty();
@@ -2291,6 +2294,15 @@ async function main(): Promise<void> {
   function tokenMatches(value: unknown): boolean {
     if (!config.authToken || typeof value !== "string") return false;
     const expected = Buffer.from(config.authToken);
+    const actual = Buffer.from(value);
+    return expected.length === actual.length && timingSafeEqual(expected, actual);
+  }
+
+  // The tunnel-scoped per-run token classifies a session as arriving through
+  // the OpenAI tunnel without trusting any caller-supplied client name.
+  function tunnelTokenMatches(value: unknown): boolean {
+    if (!config.tunnelToken || typeof value !== "string") return false;
+    const expected = Buffer.from(config.tunnelToken);
     const actual = Buffer.from(value);
     return expected.length === actual.length && timingSafeEqual(expected, actual);
   }
@@ -2466,7 +2478,10 @@ async function main(): Promise<void> {
     // The local setup/status browser flow still uses query authentication.
     // Header-only mode applies to the MCP endpoint (including Express route aliases).
     const mcpRequest = /^\/mcp\/?$/i.test(req.path);
-    if (tokenMatches(bearer) || ((!mcpRequest || allowMcpQueryToken) && tokenMatches(queryToken))) {
+    const localMatch = tokenMatches(bearer) || ((!mcpRequest || allowMcpQueryToken) && tokenMatches(queryToken));
+    const tunnelMatch = localMatch ? false : tunnelTokenMatches(bearer) || ((!mcpRequest || allowMcpQueryToken) && tunnelTokenMatches(queryToken));
+    if (localMatch || tunnelMatch) {
+      (req as { codexproAuthClass?: "http-local" | "http-tunnel" }).codexproAuthClass = localMatch ? "http-local" : "http-tunnel";
       next();
       return;
     }
@@ -2489,6 +2504,10 @@ async function main(): Promise<void> {
 
   type TransportRecord = {
     transport: NodeStreamableHTTPServerTransport;
+    /** Server-minted requesting-connection identity; approvals bind to it. */
+    connectionId: string;
+    /** Credential-derived class, never a caller-supplied client name. */
+    identitySource: "http-local" | "http-tunnel";
     createdAt: number;
     lastSeenAt: number;
     activeRequests: number;
@@ -2688,6 +2707,10 @@ async function main(): Promise<void> {
 
   const pruneTimer = setInterval(pruneTransports, Math.min(config.httpSessionTtlMs, 60_000));
   pruneTimer.unref();
+  // Expired pending approvals resolve without waiting for a consumer to
+  // touch them; the sweep is bounded and never deletes a record it cannot
+  // verify (see approvalOps.expireSweep).
+  const stopApprovalSweep = startApprovalExpirySweep();
 
   // Settings report the configured default workspace, not another MCP session's selection.
   // Use the same provider and policy checks as the status tool; never initialize or sync here.
@@ -2863,7 +2886,12 @@ async function main(): Promise<void> {
           }
         } as any);
 
-        newRecord = { transport, createdAt: Date.now(), lastSeenAt: Date.now(), activeRequests: 0, activeTools: 0, requestIds: new Set() };
+        // The requesting-connection identity is minted here and bound into
+        // this session's approvals; the class comes from which credential
+        // matched the middleware, never from a caller-supplied client name.
+        const connectionId = randomUUID();
+        const identitySource = (req as { codexproAuthClass?: "http-local" | "http-tunnel" }).codexproAuthClass ?? "http-local";
+        newRecord = { transport, connectionId, identitySource, createdAt: Date.now(), lastSeenAt: Date.now(), activeRequests: 0, activeTools: 0, requestIds: new Set() };
         if (!admitRequestIds(newRecord, req.body, res)) return;
         settleRequest = protectRequest(newRecord, res);
         (transport as any).onclose = () => {
@@ -2880,6 +2908,7 @@ async function main(): Promise<void> {
           activeSessionCount: () => transports.size,
           sessionOccupancy,
           beginToolExecution: () => protectTool(newRecord!),
+          sessionIdentity: { connectionId, identitySource },
           // OpenAI Secure MCP Tunnel caps the whole serialized envelope at
           // 10 MiB. Reserve 1 MiB for protocol/transport metadata; not a delivery guarantee.
           ...(process.env.CODEXPRO_TUNNEL === "openai" ? { maxSerializedToolResultBytes: 9 * 1024 * 1024 } : {}),
@@ -3009,25 +3038,40 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(pruneTimer);
+    stopApprovalSweep();
     for (const record of transports.values()) closeTransport(record);
     transports.clear();
     await runtimeState.close();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
+  let shutdownRequested = false;
   const requestShutdown = (): void => {
-    const forceTimer = setTimeout(() => process.exit(1), 6000);
-    forceTimer.unref();
+    // A signal, the IPC disconnect and the parent-loss poll can each report
+    // the same shutdown; they share one watchdog.
+    if (shutdownRequested) return;
+    shutdownRequested = true;
+    // A close step can block the event loop (synchronous state flushing on a
+    // slow disk), which would never fire an in-process force timer. The
+    // detached watchdog enforces the shutdown bound from outside this process
+    // and signals only this exact instance. Probes cost real time (PowerShell
+    // on Windows), so the force can land a probe cycle past the deadline; it
+    // stays bounded and identity-verified, never earlier than the deadline.
+    spawnShutdownWatchdog({ pid: process.pid, startKey: processStartIdentity(process.pid), forceAfterMs: 6_000 });
     void shutdown().then(
-      () => { clearTimeout(forceTimer); process.exit(0); },
-      (error) => { clearTimeout(forceTimer); console.error(error instanceof Error ? error.stack ?? error.message : String(error)); process.exit(1); }
+      () => process.exit(0),
+      (error) => { console.error(error instanceof Error ? error.stack ?? error.message : String(error)); process.exit(1); }
     );
   };
   process.once("SIGINT", requestShutdown);
   process.once("SIGTERM", requestShutdown);
   // Only launcher-spawned HTTP children have an IPC channel. Parent loss
   // closes that channel without requiring PID scans or inferred ownership.
+  // The bounded poll is a belt to the disconnect event's suspenders: a lost
+  // parent-loss notification must not leave an orphaned server behind.
   if (typeof process.send === "function") {
     process.once("disconnect", requestShutdown);
+    const parentLossPoll = setInterval(() => { if (!process.connected) requestShutdown(); }, 1_000);
+    parentLossPoll.unref();
     if (!process.connected) requestShutdown();
   }
 }

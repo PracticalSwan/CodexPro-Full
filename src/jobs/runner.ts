@@ -11,7 +11,8 @@ import { taskPolicyFingerprint } from "../taskStateOps.js";
 // capture) is the single implementation; runner.ts re-exports it for
 // existing importers so the launcher's own identity can never be
 // misrepresented by a transient probe failure under load.
-import { processStartIdentity } from "../processIdentity.js";
+import { processIsGone, processStartIdentity } from "../processIdentity.js";
+import { restrictedWorkerEnvironment } from "../workerEnv.js";
 export { processStartIdentity };
 
 export interface StructuredJobProducerRegistration {
@@ -40,10 +41,9 @@ export function registerStructuredJobProducer(input: StructuredJobProducerRegist
   return () => { if (producers.get(input.kind)?.workerEntrypoint === workerEntrypoint) producers.delete(input.kind); };
 }export function registeredStructuredJobKinds(): JobKind[] { return [...producers.keys()]; }
 
+// Exact complement of processIsGone (alive, EPERM counts as alive, ESRCH gone).
 function jobProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+  return !processIsGone(pid);
 }
 
 export function signalJobProcessTree(pid: number): boolean {
@@ -57,12 +57,7 @@ export function signalJobProcessTree(pid: number): boolean {
     try { process.kill(pid, "SIGTERM"); return true; } catch { return false; }
   }
 }function workerEnv(nonce: string): NodeJS.ProcessEnv {
-  const names = ["PATH", "Path", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432"];
-  const normalize = (name: string) => process.platform === "win32" ? name.toUpperCase() : name;
-  const allow = new Set(names.map(normalize));
-  const env: NodeJS.ProcessEnv = { NO_COLOR: "1", CODEXPRO_JOB_WORKER_NONCE: nonce };
-  for (const [key, value] of Object.entries(process.env)) if (value !== undefined && allow.has(normalize(key))) env[key] = value;
-  return env;
+  return restrictedWorkerEnvironment({ NO_COLOR: "1", CODEXPRO_JOB_WORKER_NONCE: nonce });
 }
 
 function defaultSpawnWorker(entrypoint: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {

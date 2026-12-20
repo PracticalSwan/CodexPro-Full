@@ -7,13 +7,17 @@ import { PathGuard } from '../dist/guard.js';
 import { OperationStore } from '../dist/operations/store.js';
 import { OperationManager } from '../dist/operations/manager.js';
 import { WorkspaceProcessManager } from '../dist/processOps.js';
+import { HostExecutionBackend } from '../dist/execution/hostBackend.js';
+import { once } from 'node:events';
 
 const rootRaw = await fixtureDir('codexpro-process-smoke-');
 const root = await fs.realpath(rootRaw);
 const opDir = path.join(root, '.ops');
-const keys = ['CODEXPRO_ROOT','CODEXPRO_ALLOWED_ROOTS','CODEXPRO_BASH_MODE','CODEXPRO_OPERATION_DIR','CODEXPRO_ALLOW_NO_HTTP_TOKEN','CODEXPRO_MAX_PROCESS_OUTPUT_BYTES','CODEXPRO_MAX_PROCESS_READ_BYTES'];
+const keys = ['CODEXPRO_ROOT','CODEXPRO_ALLOWED_ROOTS','CODEXPRO_BASH_MODE','CODEXPRO_OPERATION_DIR','CODEXPRO_ALLOW_NO_HTTP_TOKEN','CODEXPRO_MAX_PROCESS_OUTPUT_BYTES','CODEXPRO_MAX_PROCESS_READ_BYTES','CODEXPRO_EXECUTION_BACKEND','CODEXPRO_HOME'];
 const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 process.env.CODEXPRO_ROOT = root;
+process.env.CODEXPRO_HOME = path.join(root, '.state');
+process.env.CODEXPRO_EXECUTION_BACKEND = 'host';
 process.env.CODEXPRO_ALLOWED_ROOTS = root;
 process.env.CODEXPRO_BASH_MODE = 'full';
 process.env.CODEXPRO_OPERATION_DIR = opDir;
@@ -95,7 +99,27 @@ try {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   assert.match(manager.readOutput(repl.id, { maxBytes: 8192 }).stdout, /repl-ready/, 'interactive child never became ready');
-  await manager.sendInput(repl.id, '2\n');
+  // A writable stream returning true only means the queue is below its
+  // high-water mark. Delay the actual native write to expose early success.
+  const inputStream = manager.entries.get(repl.id).child.stdin;
+  const realWrite = inputStream.write;
+  let delivered = false;
+  let settledWrite;
+  try {
+    inputStream.write = function(...args) {
+      settledWrite = new Promise(resolve => setTimeout(() => {
+        delivered = true;
+        realWrite.apply(this, args);
+        resolve();
+      }, 100));
+      return true;
+    };
+    await manager.sendInput(repl.id, '2\n');
+    assert.equal(delivered, true, 'input claimed delivered before native write callback');
+  } finally {
+    inputStream.write = realWrite;
+    await settledWrite;
+  }
   await manager.sendInput(repl.id, '3\n');
   const replDeadline = Date.now() + 15000;
   while (!/sum:5/.test(manager.readOutput(repl.id, { maxBytes: 8192 }).stdout) && Date.now() < replDeadline) {
@@ -107,7 +131,66 @@ try {
   await assert.rejects(manager.sendInput(repl.id, 'x'.repeat(config.maxProcessReadBytes + 1)), /Input is too large/i, 'oversized input was accepted');
   await manager.stop(repl.id);
   assert.equal(manager.status(repl.id).state === 'running', false);
+  // Inject a refusal for one self-terminating native fixture only.
+  const stubborn = await manager.start({ command: "node -e \"console.log('stubborn-ready');setTimeout(()=>{},8000)\"" });
+  const ownedChild = manager.entries.get(stubborn.id).child;
+  const observedClose = once(ownedChild, 'close');
+  const stubbornDeadline = Date.now() + 8000;
+  while (!manager.readOutput(stubborn.id).stdout.includes('stubborn-ready') && Date.now() < stubbornDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.match(manager.readOutput(stubborn.id).stdout, /stubborn-ready/);
+  const originalStop = HostExecutionBackend.prototype.stop;
+  const attempts = [];
+  let pendingStops, pendingReceipt;
+  try {
+    HostExecutionBackend.prototype.stop = function(handle, signal) {
+      if (handle.child !== ownedChild) return originalStop.call(this, handle, signal);
+      attempts.push(signal);
+      handle.cleanupError = 'fixture stop refused';
+    };
+    pendingStops = await Promise.all([manager.stop(stubborn.id), manager.stop(stubborn.id)]);
+    pendingReceipt = await operations.status(stubborn.operationId);
+  } finally {
+    HostExecutionBackend.prototype.stop = originalStop;
+    await observedClose;
+  }
+  assert.ok(pendingStops.every(record => record.state === 'stopping' && !record.endedAt), 'unverified stop reported terminal state');
+  assert.equal(pendingReceipt.state, 'started', 'receipt finalized before observed exit');
+  assert.ok(attempts.length <= 2, 'concurrent stop requests duplicated signals');
+  const actualExit = manager.status(stubborn.id);
+  assert.equal(actualExit.state, 'exited', 'later actual exit was lost');
+  assert.equal(actualExit.exitCode, 0);
+  assert.equal(actualExit.terminationReason, 'exit', 'refused stop was reported as successful termination');
   await manager.close();
+  // Direct shell timeout with refused termination: a finite owned child
+  // must not force the request to wait for its eventual exit.
+  const { runBash } = await import('../dist/bashOps.js');
+  const originalStart = HostExecutionBackend.prototype.start;
+  let directChild, directClose, directResult, directClosed = false, returnedBeforeClose;
+  try {
+    HostExecutionBackend.prototype.start = function(request) {
+      const handle = originalStart.call(this, request);
+      directChild = handle.child;
+      directClose = once(directChild, 'close').then(() => { directClosed = true; });
+      return handle;
+    };
+    HostExecutionBackend.prototype.stop = function(handle, signal) {
+      if (handle.child !== directChild) return originalStop.call(this, handle, signal);
+      handle.cleanupError = 'fixture direct stop refused';
+    };
+    directResult = await runBash(config, guard, workspace, "node -e \"setTimeout(()=>{},8000)\"", { timeoutMs: 1000 });
+    returnedBeforeClose = !directClosed;
+  } finally {
+    HostExecutionBackend.prototype.start = originalStart;
+    HostExecutionBackend.prototype.stop = originalStop;
+    await directClose;
+  }
+  assert.equal(returnedBeforeClose, true, 'direct shell waited until actual exit despite timeout and refused stop');
+  assert.equal(directResult.exitObserved, false);
+  assert.equal(directResult.exitCode, null);
+  assert.equal(directResult.terminationReason, 'timeout');
+  assert.equal(directResult.cleanupUnverified, true);
   const stopped = manager.status(long.id);
   assert.equal(stopped.state, 'exited', 'shutdown must observe owned process exit');
   assert.equal(stopped.terminationReason, 'shutdown');
@@ -122,7 +205,7 @@ try {
   }
   // Windows hosted runners may hold the test-owned directory briefly after child teardown.
   // Keep cleanup mandatory, with bounded retries instead of a timing-based sleep.
-  await fs.rm(rootRaw, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  // fixtureDir owns validated teardown; do not remove an unchecked path.
   console.log('[process smoke] test fixture teardown complete');
 }
 console.log('process smoke passed');

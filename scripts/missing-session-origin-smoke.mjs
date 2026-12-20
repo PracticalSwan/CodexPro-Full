@@ -32,24 +32,9 @@
 //   D  rapid reconnect loops that DO re-initialize every time (abrupt closes,
 //      no DELETE, like a crash-restart loop).
 //
-// Current-build truth pinned here (protocol handling stays untouched):
-//   - every id-bearing sessionless POST gets the same fail-closed 400
-//     "Mcp-Session-Id header is required" envelope, client-visible and
-//     server-counted identically;
-//   - flows P/B1/B2 produce them; flows A/C/D/E do not;
-//   - the auto-mode probe is ROUTINE client behavior: the client treats the
-//     400 as legacy-era evidence, initializes, and works — so under the
-//     current classification every modern-client connection contributes one
-//     "failure" to connection diagnostics and 4 such arrivals leave the
-//     deployment reported as degraded. This is the evidence base for the
-//     diagnostics split correction (see the plan), not a protocol defect:
-//     the server drops no valid header (src/http.ts only receives; the only
-//     forwarder is the external tunnel-client process spawned with
-//     auth-only --mcp.extra-headers in scripts/codexpro.mjs).
-// NOTE for the correction: if id-bearing sessionless arrivals are re-labeled
-// (e.g. a discovery-probe or missing_session_reinitialize split), exactly the
-// http_failure_reasons/sessionless/state block near the end needs updating;
-// the wire-level and envelope-level pins must keep passing unchanged.
+// The same HTTP 400 envelope covers both sessionless negotiation and failed
+// requests. Only B1/B2 require reinitialization. Flow P negotiates normally.
+// These local flows cannot identify the source of historical live requests.
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -331,7 +316,7 @@ try {
   assert.equal(connection.sessionless_arrivals, 3);
   assert.equal(connection.last_http_failure_reason, "missing_session_reinitialize");
   assert.equal(connection.state, "degraded",
-    "current semantics: 3+ recent genuine failures degrade the view even when a share is routine modern-client negotiation");
+    "the three reinitialization failures degrade the view independently of discovery");
   assert.ok(connection.recent_session_or_transport_failures >= 3);
   assert.ok(connection.active_sessions >= 1, "the healthy concurrent session and lingering reconnect sessions must be visible");
   for (const field of ["state", "request_arrivals", "dispatches", "completions", "responses", "auth_failures", "http_failure_reasons", "last_http_failure_reason", "active_sessions", "sessionless_arrivals", "sessionless_kinds", "recent_http_failures", "recent_session_or_transport_failures", "response_evidence"]) {
@@ -343,22 +328,25 @@ try {
     if (r.session_header && r.status < 400) return "session-bound OK";
     if (r.rpc_method === "initialize" && r.status === 200) return "legitimate handshake (sessionless initialize)";
     if (r.session_header === false && r.has_rpc_id && r.status === 400) {
-      if (r.rpc_method === "server/discover") return "GENUINE missing_session: modern-client era-negotiation probe (client expects the error and falls back to initialize)";
-      return "GENUINE missing_session: client restart / teardown without re-initialize (client must re-initialize)";
+      if (r.rpc_method === "server/discover") return "informational sessionless_discovery_probe (client falls back to initialize)";
+      return "missing_session_reinitialize (client must re-initialize)";
     }
     if (r.session_header === false && !r.has_rpc_id && r.status === 400) {
       return r.method === "GET" ? "informational sessionless_get probe" : "informational sessionless_notification";
     }
     return `unexpected (${r.status})`;
   };
+  const labels = wire.map(classify);
+  assert.equal(labels.filter(label => label.startsWith("informational sessionless_discovery_probe")).length, connection.sessionless_kinds.sessionless_discovery_probe);
+  assert.equal(labels.filter(label => label.startsWith("missing_session_reinitialize")).length, connection.http_failure_reasons.missing_session_reinitialize);
   console.log("Per-arrival origin evidence (redacted; full log in captures/mcp-arrivals.jsonl):");
   for (const record of wire) {
     console.log(`  #${String(record.seq).padStart(2, "0")} [${record.flow}] ${record.method} ${record.rpc_method ?? "-"} id=${record.has_rpc_id ? "yes" : "no"} sess=${record.session_header ? "yes" : "no"} ${record.body_bytes}B -> ${record.status}  ${classify(record)}`);
   }
-  console.log(`Origin verdict: id-bearing sessionless POSTs come ONLY from flows P/B1/B2 ` +
+  console.log(`In this fixture, rejected id-bearing sessionless POSTs came from P/B1/B2 ` +
     `(${wire.filter((r) => !r.session_header && r.has_rpc_id && r.rpc_method !== "initialize" && r.status === 400).length} arrivals); ` +
     `initialized traffic, concurrent clients, rapid re-initializing reconnect loops and no-id probes never produce them.`);
-  console.log(`connection_diagnostics: missing_session=${connection.http_failure_reasons.missing_session} sessionless=${connection.sessionless_arrivals} kinds=${JSON.stringify(connection.sessionless_kinds)} state=${connection.state}`);
+  console.log(`connection_diagnostics: missing_session=${connection.http_failure_reasons.missing_session} missing_session_reinitialize=${connection.http_failure_reasons.missing_session_reinitialize} sessionless=${connection.sessionless_arrivals} kinds=${JSON.stringify(connection.sessionless_kinds)} state=${connection.state}`);
   console.log("Missing-session origin evidence passed");
 } catch (error) {
   console.error(error);

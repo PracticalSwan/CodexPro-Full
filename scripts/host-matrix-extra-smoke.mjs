@@ -20,7 +20,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fixtureDir } from "./smoke-fixtures.mjs";
+import { fixtureDir, removeFixtureLink } from "./smoke-fixtures.mjs";
 
 const REQUEST_TIMEOUT_MS = 30000;
 
@@ -472,13 +472,18 @@ try {
   failures += 1;
   console.error("HOST MATRIX EXTRA SMOKE FAILURE:", error instanceof Error ? error.message : error);
 } finally {
-  // The run-owned fixture cleanup retains fixtures whose top level holds
-  // links: unlink the intentional test junction before the exit hook fires.
-  await fs.rm(path.join(hostB, "junction-link"), { force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   for (const [client, stop] of [[main, true], [powershell, true], [safe, false], [full, false]]) {
     if (!client) continue;
     if (stop && ownedProcessIds.size) await stopTrackedProcesses(client).catch(() => {});
     await client.shutdown();
+  }
+  // Remove only the intentional fixture junction after validating its identity
+  // and target. A failed check retains the fixture rather than forcing cleanup.
+  try {
+    await removeFixtureLink(hostB, "junction-link", path.join(hostB, "junction-target"));
+  } catch (error) {
+    failures += 1;
+    console.error("Host matrix fixture link retained:", error.message);
   }
 }
 if (failures) process.exit(1);

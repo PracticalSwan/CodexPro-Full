@@ -460,7 +460,7 @@ try {
   ) {
     throw new Error('authenticated onboarding page did not set no-store, no-referrer, and nosniff headers');
   }
-  if (!homeText.includes('CodexPro Full Local Control') || !homeText.includes('CLI controls') || !homeText.includes('Connect ChatGPT') || !homeText.includes('Runtime guardrails') || !homeText.includes('data-diagnostics-output') || !homeText.includes('/admin/diagnostics')) {
+  if (!homeText.includes('CodexPro Full Local Control') || !homeText.includes('CLI controls') || !homeText.includes('Connect a client') || !homeText.includes('Runtime guardrails') || !homeText.includes('data-diagnostics-output') || !homeText.includes('/admin/diagnostics')) {
     throw new Error('onboarding page did not include expected admin setup copy');
   }
   if (!homeText.includes('Connection profile') || !homeText.includes('data-profile-form')) {

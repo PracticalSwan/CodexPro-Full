@@ -11,7 +11,7 @@ import { redactSensitiveText } from "./redact.js";
 import { resolveExecutionBackend } from "./execution/index.js";
 import { terminateHostProcessTree } from "./execution/hostBackend.js";
 import { assertFullAccessSafety, MAX_BASH_COMMAND_UTF16, type SafetyAdvisory } from "./fullAccessSafety.js";
-import { CommandApprovalRequiredError, classifyCommand, bashVerdictPathActive } from "./commandClassification.js";
+import { CommandApprovalRequiredError, classifyCommand, bashVerdictPathActive, commandHardDenial } from "./commandClassification.js";
 export { MAX_BASH_COMMAND_UTF16 };
 
 export type BashRuntimeKind = "native-bash" | "wsl" | "unix-bash" | "powershell" | "cmd" | "docker" | "unavailable";
@@ -47,6 +47,8 @@ export interface BashResult {
   stderr: string;
   truncated: boolean;
   terminationReason: BashTerminationReason;
+  exitObserved: boolean;
+  cleanupUnverified: boolean;
   observedStdoutBytes: number;
   observedStderrBytes: number;
   observedOutputBytes: number;
@@ -204,9 +206,7 @@ export function assertBashCommandAllowed(
     const workspacePath = typeof invocation?.workspacePath === "function" ? invocation.workspacePath() : invocation?.workspacePath ?? "";
     const classification = classifyCommand(command, dialect, workspacePath, config);
     if (classification.verdict === "require_approval") throw new CommandApprovalRequiredError(classification);
-    if (classification.verdict === "hard_deny") {
-      throw new CodexProError("Full Access safety: " + classification.reason + ". Use a guarded exact-file mutation or an ownership-validated cleanup/reviewed maintenance procedure.");
-    }
+    if (classification.verdict === "hard_deny") throw commandHardDenial(classification);
     return classification.advisories;
   }
   const findings = assertFullAccessSafety(command, dialect);
@@ -620,8 +620,14 @@ export function decodeBashOutput(
   return decodeBashOutputDetailed(bytes, platform, allowTrailingIncompleteUtf8, detect).text;
 }
 
-export function terminateProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
-  terminateHostProcessTree(child, signal);
+/**
+ * Verified-success predicate shared by the verification execution routes
+ * (trusted checks, Goal tasks): success requires an observed exit, verified
+ * cleanup, exit code 0 and normal termination. Any unverified part of the
+ * outcome must fail the route rather than report success.
+ */
+export function verifiedNormalExit(result: { exitObserved: boolean; cleanupUnverified: boolean; exitCode: number | null; terminationReason?: string | null }): boolean {
+  return result.exitObserved && !result.cleanupUnverified && result.exitCode === 0 && result.terminationReason === "normal";
 }
 
 export async function runBash(
@@ -671,6 +677,7 @@ export async function runBash(
     let closed = false;
     let terminationStarted = false;
     let killTimer: NodeJS.Timeout | undefined;
+    let observationTimer: NodeJS.Timeout | undefined;
     let observedStdoutBytes = 0;
     let observedStderrBytes = 0;
     let retainedStdoutBytes = 0;
@@ -682,15 +689,23 @@ export async function runBash(
     const terminate = (signal: NodeJS.Signals) => {
       if (closed) return;
       terminationStarted = true;
-      backend.stop(backendHandle, signal);
+      try { backend.stop(backendHandle, signal); }
+      catch { backendHandle.cleanupError = "Execution backend could not confirm termination request."; }
     };
     const terminateWithEscalation = () => {
       if (terminationStarted || closed) return;
       terminate("SIGTERM");
-      killTimer = setTimeout(() => terminate("SIGKILL"), 1_500);
+      killTimer = setTimeout(() => {
+        terminate("SIGKILL");
+        // Never report an observed exit merely because the stop budget ended.
+        // Keep draining the owned streams, but return bounded uncertainty.
+        observationTimer = setTimeout(() => finish(null, null, false), 1_000);
+        observationTimer.unref();
+      }, 1_500);
       killTimer.unref();
     };
     const appendBounded = (stream: "stdout" | "stderr", chunks: Buffer[], chunk: Buffer) => {
+      if (closed) return;
       if (stream === "stdout") observedStdoutBytes += chunk.byteLength;
       else observedStderrBytes += chunk.byteLength;
       const remaining = retainedOutputBytes - retainedBytes;
@@ -703,7 +718,7 @@ export async function runBash(
     };
     const enforceObservedOutputLimit = () => {
       const observed = observedStdoutBytes + observedStderrBytes;
-      if (!killedByOutputLimit && observed > observedOutputLimit) {
+      if (!closed && !killedByOutputLimit && observed > observedOutputLimit) {
         killedByOutputLimit = true;
         terminateWithEscalation();
       }
@@ -723,13 +738,24 @@ export async function runBash(
       appendBounded("stderr", stderrChunks, Buffer.from(chunk));
       enforceObservedOutputLimit();
     });
-    child.on("error", reject);
-    child.on("close", (exitCode, signal) => {
+    child.on("error", error => {
+      if (closed) return;
+      if (terminationStarted) {
+        backendHandle.cleanupError = "Execution backend reported an error during termination.";
+        return;
+      }
+      closed = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    function finish(exitCode: number | null, signal: NodeJS.Signals | null, exitObserved: boolean) {
+      if (closed) return;
       closed = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (observationTimer) clearTimeout(observationTimer);
       const observedOutputBytes = observedStdoutBytes + observedStderrBytes;
-      const captureTruncated = observedOutputBytes > retainedBytes;
+      const captureTruncated = !exitObserved || observedOutputBytes > retainedBytes;
       const allowTrailingIncompleteUtf8 = killedByTimeout || killedByOutputLimit || captureTruncated;
       const decodedStdout = decodeBashOutputDetailed(Buffer.concat(stdoutChunks), process.platform, allowTrailingIncompleteUtf8);
       const decodedStderr = decodeBashOutputDetailed(Buffer.concat(stderrChunks), process.platform, allowTrailingIncompleteUtf8);
@@ -737,8 +763,9 @@ export async function runBash(
       if (killedByTimeout) {
         stderr += `\n[codexpro] Command timed out after ${timeoutMs} ms.`;
       } else if (killedByOutputLimit) {
-        stderr += `\n[codexpro] Command terminated after exceeding ${observedOutputLimit} observed output bytes.`;
+        stderr += `\n[codexpro] Command exceeded ${observedOutputLimit} observed output bytes; termination requested.`;
       }
+      if (!exitObserved) stderr += `\n[codexpro] Exit unverified after bounded termination attempts. The command may still be running; reconcile before retrying.`;
       if (backendHandle.cleanupError) stderr += `\n[codexpro] Execution backend reported: ${redactSensitiveText(backendHandle.cleanupError).slice(0, 320)}`;
       const out = trimOutput(
         redactSensitiveText(decodedStdout.text),
@@ -767,6 +794,8 @@ export async function runBash(
         stderr: err.value,
         truncated: captureTruncated || out.truncated || err.truncated,
         terminationReason,
+        exitObserved,
+        cleanupUnverified: !exitObserved || Boolean(backendHandle.cleanupError),
         observedStdoutBytes,
         observedStderrBytes,
         observedOutputBytes,
@@ -781,6 +810,7 @@ export async function runBash(
         ...(bashSessionId ? { bashSessionId } : {}),
         ...(hasExpandedNativeAccess(config.accessProfile) && config.bashMode === "full" ? { safetyAdvisories } : {})
       });
-    });
+    }
+    child.on("close", (exitCode, signal) => finish(exitCode, signal, true));
   });
 }

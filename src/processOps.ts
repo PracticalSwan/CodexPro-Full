@@ -41,6 +41,7 @@ export interface WorkspaceProcessRecord {
   safetyAdvisories?: SafetyAdvisory[];
   interactive?: boolean;
   inputBytesWritten?: number;
+  inputOutcomeUnverified?: boolean;
 }export interface ProcessOutputPage {
   processId: string;
   cursor: number;
@@ -85,6 +86,8 @@ interface ProcessEntry {
   retainedLimit: number;
   droppedBefore: number;
   requestedTermination?: WorkspaceProcessTerminationReason;
+  stopPromise?: Promise<WorkspaceProcessRecord>;
+  inputPending?: boolean;
   closed: Promise<void>;
   resolveClosed: () => void;
 }
@@ -209,6 +212,7 @@ export class WorkspaceProcessManager {
 
     child.stdout?.on("data", (chunk) => this.appendOutput(entry, "stdout", Buffer.from(chunk)));
     child.stderr?.on("data", (chunk) => this.appendOutput(entry, "stderr", Buffer.from(chunk)));
+    child.stdin?.on("error", () => { entry.record.inputOutcomeUnverified = true; });
     child.on("error", (error) => this.handleSpawnError(entry, error));
     child.on("close", (exitCode, signal) => this.handleClose(entry, exitCode, signal));
     return publicRecord(entry);
@@ -271,19 +275,36 @@ export class WorkspaceProcessManager {
     if (payload.length === 0) throw restricted("input must not be empty.", "invalid_request");
     const cap = Math.max(1, config.maxProcessReadBytes);
     if (payload.length > cap) throw restricted(`Input is too large (${payload.length} bytes). Limit: ${cap} bytes per write.`, "invalid_request");
-    await new Promise<void>((resolve, reject) => {
-      const onDrain = () => { cleanup(); resolve(); };
-      const onError = (error: Error) => { cleanup(); reject(error); };
-      const cleanup = () => {
-        stdin.off("drain", onDrain);
-        stdin.off("error", onError);
-      };
-      stdin.once("error", onError);
-      stdin.once("drain", onDrain);
-      const flowable = stdin.write(payload);
-      if (flowable) { cleanup(); resolve(); }
-    });
-    entry.record.inputBytesWritten = (entry.record.inputBytesWritten ?? 0) + payload.length;
+    if (entry.inputPending) throw restricted("Another input write is pending; inspect process output before sending more input.", "invalid_request");
+    if (entry.record.inputOutcomeUnverified) throw restricted("Prior input outcome is unverified; reconcile the process instead of retrying input.", "invalid_request");
+    entry.inputPending = true;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (error?: Error | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          stdin.off("error", onError);
+          stdin.off("close", onClose);
+          if (error) reject(error);
+          else resolve();
+        };
+        const onError = (error: Error) => finish(error);
+        const onClose = () => finish(new Error("Input pipe closed before write confirmation."));
+        const timer = setTimeout(() => finish(new Error("Input write confirmation timed out.")), 5000);
+        stdin.once("error", onError);
+        stdin.once("close", onClose);
+        try { stdin.write(payload, finish); }
+        catch (error) { finish(error instanceof Error ? error : new Error("Input write failed.")); }
+      });
+      entry.record.inputBytesWritten = (entry.record.inputBytesWritten ?? 0) + payload.length;
+    } catch (error) {
+      entry.record.inputOutcomeUnverified = true;
+      throw new CodexProError("Input outcome unverified; do not retry blindly. " + boundedError(error));
+    } finally {
+      entry.inputPending = false;
+    }
     return { processId: id, bytesWritten: payload.length, inputBytesWritten: entry.record.inputBytesWritten };
   }
 
@@ -362,18 +383,24 @@ export class WorkspaceProcessManager {
     entry.record.endedAt = new Date().toISOString();
     entry.record.exitCode = exitCode;
     entry.record.signal = signal;
-    entry.record.terminationReason = entry.requestedTermination ?? (signal ? "signal" : "exit");
+    entry.record.terminationReason = (!entry.backendHandle.cleanupError && !entry.record.error ? entry.requestedTermination : undefined) ?? (signal ? "signal" : "exit");
     this.trimExitedOutput(entry);
     if (entry.backendHandle.cleanupError) entry.record.cleanupError = entry.backendHandle.cleanupError;
     entry.resolveClosed();
     const durationMs = Math.max(0, Date.now() - Date.parse(entry.record.startedAt));
-    void this.options.operationManager.complete(entry.record.operationId, { durationMs, exitCode }).catch(() => {});
+    void this.options.operationManager.complete(entry.record.operationId, { durationMs, exitCode, signal, terminationReason: entry.record.terminationReason, exitObserved: true, cleanupUnverified: Boolean(entry.record.cleanupError || entry.record.error) }).catch(() => { entry.record.error = "Exit observed; durable operation receipt update unverified."; });
   }
   private async terminate(id: string, reason: "stopped" | "shutdown"): Promise<WorkspaceProcessRecord> {
     const entry = this.requireEntry(id);
     if (entry.record.state !== "running" && entry.record.state !== "stopping") return publicRecord(entry);
+    if (entry.stopPromise) return entry.stopPromise;
     entry.record.state = "stopping";
     entry.requestedTermination = reason;
+    entry.stopPromise = this.attemptTermination(entry);
+    return entry.stopPromise;
+  }
+
+  private async attemptTermination(entry: ProcessEntry): Promise<WorkspaceProcessRecord> {
     entry.backend.stop(entry.backendHandle, "SIGTERM");
     if (entry.backendHandle.cleanupError) entry.record.cleanupError = entry.backendHandle.cleanupError;
     const timeout = new Promise<void>((resolve) => {
@@ -390,12 +417,9 @@ export class WorkspaceProcessManager {
       })]);
     }
     if (entry.record.state === "stopping") {
-      entry.record.state = "failed";
-      entry.record.endedAt = new Date().toISOString();
-      entry.record.terminationReason = reason;
-      entry.record.error = "Process did not report exit after termination.";
-      entry.resolveClosed();
-      await this.options.operationManager.fail(entry.record.operationId, new Error(entry.record.error)).catch(() => {});
+      // Retain active ownership and the started receipt until an actual close.
+      // Repeated stop calls must not initiate another blind signal sequence.
+      entry.record.error = "Process exit unverified after bounded termination attempts; reconcile before retrying.";
     }
     return publicRecord(entry);
   }

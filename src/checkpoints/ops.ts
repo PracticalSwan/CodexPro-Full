@@ -6,7 +6,7 @@ import type { CodexProConfig } from "../config.js";
 import { CodexProError, captureWorkspaceRootIdentity, assertWorkspaceRootIdentity, displayPath, isSubpath, normalizeRelPath, sameRegularFileSnapshot, type PathGuard, type Workspace } from "../guard.js";
 import { canonicalWriteKey, withFileWriteLocks, writeGuardedFile } from "../fsOps.js";
 import { readBoundedRegularFile } from "../stateRecord.js";
-import type { OperationManager } from "../operations/manager.js";
+import { OperationReceiptUnconfirmedError, type OperationManager } from "../operations/manager.js";
 import type { OperationReceipt } from "../operations/types.js";
 import { CheckpointStore } from "./store.js";
 import type { FileCheckpoint, FileCheckpointEntry, CheckpointFileState } from "./types.js";
@@ -159,6 +159,7 @@ export async function restoreCheckpoint(input: CheckpointContext & { operationMa
   const receipt = await input.operationManager.start({ kind: "restore_checkpoint" });
   const restored: string[] = [];
   let attempted: string | undefined;
+  let restoredVerified = false;
   try {
     await withFileWriteLocks(resolved.map(file => file.absPath), () => input.store.transaction(input.workspace.id, async save => {
       const latest = await input.store.get(input.workspace.id, checkpoint.id);
@@ -235,10 +236,18 @@ export async function restoreCheckpoint(input: CheckpointContext & { operationMa
         restored.push(entry.path);
         attempted = undefined;
       }
+      let verifiedBytes = 0;
+      for (const entry of checkpoint.entries) {
+        const current = await observe(input, entry.path, byteLimit(input) - verifiedBytes);
+        verifiedBytes += current.bytes?.length ?? 0;
+        if (current.sha !== entry.beforeSha256 || current.state.mode !== entry.beforeState!.mode) throw new CodexProError("Restored checkpoint postconditions changed before completion.");
+      }
+      restoredVerified = true;
       await save({ ...checkpoint, state: "restored" });
     }));
     return await input.operationManager.complete(receipt.id, { paths: restored, items: restored.length, note: "restored " + checkpoint.id });
   } catch (error) {
+    if (restoredVerified) throw new OperationReceiptUnconfirmedError(receipt.id, error);
     const affected = [...restored, ...(attempted ? [attempted] : [])];
     const message = "Restore " + receipt.id + " failed" + (affected.length ? "; partial or uncertain changes require reconciliation" : " before any file change") + ": " + String(error);
     try {

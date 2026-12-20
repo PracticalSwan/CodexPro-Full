@@ -5,7 +5,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/server";
-import { mcpRuntimeCapabilities, registerToolCompat } from "./mcpCompat.js";
+import { buildToolCardMeta, buildWidgetResourceMeta, mcpRuntimeCapabilities, PROVIDER_PRESENTATION_META_KEYS, registerToolCompat, stripProviderPresentationMeta } from "./mcpCompat.js";
 import { executionBackendStatus } from "./execution/index.js";
 import { projectTrustStatus } from "./projectTrust.js";
 import { readWorkspaceProfile } from "./profileStore.js";
@@ -18,15 +18,16 @@ import type { BashTranscriptMode, CodexProConfig } from "./config.js";
 import { CODEXPRO_PACKAGE_NAME, CODEXPRO_VERSION } from "./packageIdentity.js";
 import { buildIdentity } from "./buildIdentity.js";
 import { classifyExecutionHint, executionHintPublic } from "./executionGuidance.js";
-import { WorkspaceManager, PathGuard, CodexProError, captureWorkspaceRootIdentity, captureDirectoryIdentity, captureFileObjectIdentity, displayPath, isHostScopedWorkspace, restrictionOrigin, workspaceRootIdentityMatch, type Workspace, type WorkspaceRegistry } from "./guard.js";
+import { WorkspaceManager, PathGuard, CodexProError, captureWorkspaceRootIdentity, captureDirectoryIdentity, displayPath, isHostScopedWorkspace, restrictionOrigin, workspaceRootIdentityMatch, type Workspace, type WorkspaceRegistry } from "./guard.js";
 import { repoTree, readTextFile, writeTextFile, editTextFile, ensureAiBridge, withFileWriteLocks } from "./fsOps.js";
 import { viewWorkspaceImage } from "./imageOps.js";
 import { importAttachmentFile } from "./importOps.js";
 import { searchWorkspace, searchBackendInfo } from "./searchOps.js";
 import { probeBashToolchain, resolveBashRuntime, runBash, assertBashSession, MAX_BASH_COMMAND_UTF16 } from "./bashOps.js";
 import type { SafetyAdvisory } from "./fullAccessSafety.js";
-import { classifyBashCommandForCaller, bashVerdictPathActive, CommandApprovalRequiredError, type CommandClassification } from "./commandClassification.js";
-import { createHookCommandApproval, findApprovedUnconsumedByBinding, consumeApproval, voidApproval, startApprovalConfirmationServer, type CommandApprovalArguments, type CommandApprovalTarget } from "./approvalOps.js";
+import { classifyBashCommandForCaller, bashVerdictPathActive, commandHardDenial, type CommandClassification } from "./commandClassification.js";
+import { createHookCommandApproval, findApprovedUnconsumedByBinding, consumeApproval, voidApproval, startApprovalConfirmationServer, captureTargetFilePin, type CommandApprovalArguments, type CommandApprovalTarget } from "./approvalOps.js";
+import { isFullyQualifiedNativePath } from "../scripts/native-path.mjs";
 import { gitDiff, gitDiffStats as readGitDiffStats, gitDiffStatus, gitLog, gitRuntimeInfo, gitStatus, gitHistory, gitShow, gitBlame, runGitProcess, resolveGitExecutable } from "./gitOps.js";
 import { readAiBridgeContext, readCodexContext, workspaceSummary } from "./workspaceOps.js";
 import { buildProContext, exportProContext } from "./proContext.js";
@@ -40,8 +41,8 @@ import { createDirectory, inspectEntry, moveEntry } from "./entryOps.js";
 import { listHostProcesses } from "./hostProcesses.js";
 import { evaluatePolicyRules, policyResourcesForTool } from "./policyRules.js";
 import { OperationStore } from "./operations/store.js";
-import { OperationManager } from "./operations/manager.js";
-import { prepareChangeSet, applyChangeSet, revertOperation, getPreparedChangeSet, workspaceForRevertOperation } from "./operations/changesets.js";
+import { OperationManager, OperationReceiptUnconfirmedError, assertCompletedReplay } from "./operations/manager.js";
+import { prepareChangeSet, applyChangeSet, revertOperation, getPreparedChangeSet, workspaceForRevertOperation, pathsForRevertOperation } from "./operations/changesets.js";
 import { TelemetryRegistry } from "./telemetry.js";
 import { ActivityStore } from "./activity/store.js";
 import { ActivityRegistry } from "./activity/registry.js";
@@ -77,7 +78,7 @@ import { JobStore, publicJobRecord } from "./jobs/store.js";
 import { BatchStore } from "./batches/store.js";
 import { publicBatchRecord } from "./batches/types.js";
 import { cancelJob, reconcileJob, resumeJob } from "./jobs/runner.js";
-import { registerVerificationJobProducer, startChecksJob, startVerificationJob } from "./jobs/verification.js";
+import { registerVerificationJobProducer, startChecksJob, startVerificationJob, validateSavedVerificationChecks } from "./jobs/verification.js";
 import { proposeGoal, approveGoal, startGoal, pauseGoal, resumeGoal, cancelGoal } from "./goals/runner.js";
 import { reviewGoal, projectGoal } from "./goals/projection.js";
 import { goalPlatformStatus } from "./goals/isolation.js";
@@ -252,11 +253,10 @@ function tagToolResult(result: any, name: string, options: Record<string, unknow
   return result;
 }
 
-function toolCardMeta(): Record<string, unknown> {
-  return {
-    ui: { resourceUri: TOOL_CARD_URI },
-    "openai/outputTemplate": TOOL_CARD_URI
-  };
+// The one tool-card metadata builder: provider-neutral `ui` keys plus the
+// documented OpenAI Apps-SDK aliases, owned by the mcpCompat seam.
+function toolCardMeta(presentation: { invoking?: string; invoked?: string } = {}): Record<string, unknown> {
+  return buildToolCardMeta(TOOL_CARD_URI, presentation);
 }
 
 const TOOL_CARD_RENDER_TOOL_NAMES = new Set<string>([
@@ -286,13 +286,6 @@ const TOOL_CARD_RENDER_TOOL_NAMES = new Set<string>([
   "read_codex_session_around"
 ]);
 
-const OPTIONAL_TOOL_CARD_META = [
-  "ui",
-  "openai/outputTemplate",
-  "openai/toolInvocation/invoking",
-  "openai/toolInvocation/invoked"
-] as const;
-
 function usesToolCard(config: CodexProConfig, name: string): boolean {
   return config.toolCards && TOOL_CARD_RENDER_TOOL_NAMES.has(name);
 }
@@ -303,16 +296,13 @@ function descriptorOptionsForConfig(config: CodexProConfig, name: string, option
     return {
       ...options,
       _meta: {
-        "openai/toolInvocation/invoking": title + "...",
-        "openai/toolInvocation/invoked": title + " ready",
+        ...toolCardMeta({ invoking: title + "...", invoked: title + " ready" }),
         ...((options._meta as Record<string, unknown> | undefined) ?? {}),
         ...toolCardMeta()
       }
     };
   }
-  const meta = { ...((options._meta as Record<string, unknown> | undefined) ?? {}) };
-  for (const key of OPTIONAL_TOOL_CARD_META) delete meta[key];
-  return { ...options, _meta: meta };
+  return { ...options, _meta: stripProviderPresentationMeta(options._meta as Record<string, unknown> | undefined) };
 }
 
 function toolCallLoggingEnabled(): boolean {
@@ -346,24 +336,12 @@ function registerToolCardResource(server: McpServer, config: CodexProConfig): vo
             uri,
             mimeType: TOOL_CARD_MIME_TYPE,
             text: toolCardWidgetHtml,
-            _meta: {
-              ui: {
-                prefersBorder: true,
-                permissions: { clipboardWrite: {} },
-                domain: config.widgetDomain,
-                csp: {
-                  connectDomains: [],
-                  resourceDomains: []
-                }
-              },
-              "openai/widgetDescription": "Renders CodexPro Full workspace orientation, diagnostics, changes, verification, handoff plans and explicitly enabled session transcript pages. Routine Bash calls return ordinary MCP transcripts.",
-              "openai/widgetPrefersBorder": true,
-              "openai/widgetDomain": config.widgetDomain,
-              "openai/widgetCSP": {
-                connect_domains: [],
-                resource_domains: []
-              }
-            }
+            _meta: buildWidgetResourceMeta({
+              description: "Renders CodexPro Full workspace orientation, diagnostics, changes, verification, handoff plans and explicitly enabled session transcript pages. Routine Bash calls return ordinary MCP transcripts.",
+              prefersBorder: true,
+              domain: config.widgetDomain,
+              clipboardWrite: true
+            })
           }
         ]
       })
@@ -882,11 +860,11 @@ function registerCodexTool(
     let result: any;
     try {
       result = await handler(validatedArgs);
-      await lifecycle?.after(name, validatedArgs, result);
     } catch (error) {
-      await lifecycle?.after(name, validatedArgs, undefined, error);
+      try { await lifecycle?.after(name, validatedArgs, undefined, error); } catch { /* Preserve the primary tool failure. */ }
       throw error;
     }
+    try { await lifecycle?.after(name, validatedArgs, result); } catch { /* Preserve the completed tool outcome. */ }
     return typeof finalize === "function" ? finalize(result) : result;
   };
   registerWrappedToolCompat(config, server, name, descriptorOptionsForConfig(config, name, options), validatedHandler);
@@ -1545,10 +1523,13 @@ export function createCodexProServer(
     sessionOccupancy?: () => import("./diagnosticsOps.js").SessionOccupancy;
     beginToolExecution?: () => () => void;
     maxSerializedToolResultBytes?: number;
+    /** Server-minted requesting-connection identity; approvals bind to it so one connection can never consume another's approval. */
+    sessionIdentity?: { connectionId: string; identitySource: "stdio" | "http-local" | "http-tunnel" };
     runtimeState?: CodexProRuntimeState;
   } = {}
 ): McpServer {
   const policyRegistry = options.policyRegistry ?? new WorkspacePolicyRegistry(globalConfig);
+  const sessionIdentity = options.sessionIdentity ?? null;
   const config = policyRegistry.effectiveConfig(globalConfig.defaultRoot);
   const configForWorkspace = (workspace: Workspace): CodexProConfig => policyRegistry.effectiveConfig(workspace.root);
   const workspaces = new WorkspaceManager(config, options.workspaceRegistry, (workspace) => policyRegistry.ensure(workspace.root));
@@ -1578,17 +1559,23 @@ export function createCodexProServer(
     return manager;
   };
 
-  const checkpointedMutation = async <T>(workspace: Workspace, paths: string[], task: () => Promise<T>): Promise<{ result: T; checkpointId: string }> => {
+  const checkpointedMutation = async <T>(workspace: Workspace, operationId: string, paths: string[], task: () => Promise<T>): Promise<{ result: T; checkpointId: string }> => {
     const workspaceConfig = configForWorkspace(workspace);
     const resolved = [...new Set(paths)].map((filePath) => guard.resolve(workspace, filePath, { forWrite: true }));
     return withFileWriteLocks(resolved.map((item) => item.absPath), async () => {
       const checkpoint = await createMutationCheckpoint({
-        config: workspaceConfig, guard, workspace, store: checkpointStore, paths: resolved.map((item) => item.relPath)
+        config: workspaceConfig, guard, workspace, store: checkpointStore, operationId, paths: resolved.map((item) => item.relPath)
       });
+      assertFreshPolicy(workspace);
       const result = await task();
-      await finalizeMutationCheckpoint({
-        config: workspaceConfig, guard, workspace, store: checkpointStore, checkpointId: checkpoint.id
-      });
+      try {
+        await finalizeMutationCheckpoint({
+          config: workspaceConfig, guard, workspace, store: checkpointStore, checkpointId: checkpoint.id
+        });
+      } catch (error) {
+        invalidateWorkspaceDerivedState(workspace.id);
+        throw new OperationReceiptUnconfirmedError(operationId, error);
+      }
       return { result, checkpointId: checkpoint.id };
     });
   };
@@ -1661,8 +1648,34 @@ export function createCodexProServer(
   telemetryByServer.set(server as object, telemetry);
   if (options.beginToolExecution) activeToolByServer.set(server as object, options.beginToolExecution);
   if (options.maxSerializedToolResultBytes) resultBudgetByServer.set(server as object, options.maxSerializedToolResultBytes);
+  // Session policy is immutable. A changed or unreadable document is evidence
+  // to refuse new effects, not permission to adopt a new policy. Recovery/status
+  // and owned stop/cancel controls retain the original authorization checks.
+  const freshPolicyActions = new Set([
+    "write", "edit", "apply_patch", "prepare_change_set", "apply_change_set",
+    "revert_operation", "restore_checkpoint", "create_directory", "move_path",
+    "import_file", "extract_archive", "git_stage", "git_commit", "git_push",
+    "codegraph_sync", "bash", "start_workspace_process", "send_process_input",
+    "start_checks", "start_verification", "resume_job", "propose_goal",
+    "approve_goal", "start_goal", "resume_goal", "project_goal", "review_goal",
+    "save_task_snapshot", "export_pro_context", "handoff_to_agent", "handoff_to_codex"
+  ]);
+  const assertFreshPolicy = (workspace: Workspace): void => {
+    const snapshot = policyRegistry.snapshotStatus(workspace.root);
+    if (snapshot.freshness !== "current") {
+      throw new CodexProError(`Workspace policy snapshot is ${snapshot.freshness}; reconcile policy locally and reconnect before admitting mutations or execution. [restriction origin: workspace_policy]`);
+    }
+  };
   const assertWorkspaceToolPolicy = (workspace: Workspace, action: string, actionArgs: Record<string, any>, explicitResources?: string[]): void => {
     const effective = configForWorkspace(workspace);
+    if (freshPolicyActions.has(action) ||
+        (action === "run_checks" && actionArgs.check_ids?.length) ||
+        (action === "verify_changes" && actionArgs.run !== false) ||
+        (action === "scratch_artifact" && actionArgs.action !== "preview") ||
+        (action === "challenge_tests" && actionArgs.check_id) ||
+        (action === "codexpro_self_test" && (actionArgs.write_probe || actionArgs.bash_probe !== false))) {
+      assertFreshPolicy(workspace);
+    }
     if (!shouldRegisterTool(effective, action)) {
       throw new CodexProError(`Tool ${action} is disabled by the effective policy for this workspace.`);
     }
@@ -1689,6 +1702,23 @@ export function createCodexProServer(
     const expanded = expandHome(String(pathInput));
     if (!path.isAbsolute(expanded)) return selected;
     return workspaces.hostWorkspaceFor(selected, String(pathInput)) ?? selected;
+  };
+  // Freeze actual effect-bearing roots separately from the session selection.
+  // A cross-root move retains the caller's original selection for resolving
+  // both endpoints; hooks and receipts use the source's governing root.
+  const toolScopes = new WeakMap<object, { workspace: Workspace; destination?: Workspace }>();
+  const effectScope = (selected: Workspace, name: string, args: Record<string, any>) => {
+    const input = ["write", "edit", "create_directory"].includes(name) ? args.path
+      : ["bash", "start_workspace_process"].includes(name) ? args.cwd
+      : name === "move_path" ? args.source : undefined;
+    const workspace = input === undefined ? selected : workspaceForPath(selected.id, input);
+    const destination = name === "move_path" && path.isAbsolute(expandHome(String(args.destination ?? "")))
+      ? workspaceForPath(selected.id, args.destination) : undefined;
+    return { workspace, destination };
+  };
+  const assertScopePolicy = (scope: { workspace: Workspace; destination?: Workspace }, name: string, args: Record<string, any>) => {
+    assertWorkspaceToolPolicy(scope.workspace, name, args);
+    if (scope.destination && scope.destination.id !== scope.workspace.id) assertWorkspaceToolPolicy(scope.destination, name, args);
   };
   workspaceToolPolicyByServer.set(server as object, (name, args, bindWorkspace) => {
     // The supertool invokes the registered validated handler, including this
@@ -1742,7 +1772,9 @@ export function createCodexProServer(
     // Freeze the implicit target before asynchronous hooks or other requests
     // can change the session selection. Policy, execution and audit share it.
     if (bindWorkspace) args.workspace_id = workspace.id;
-    assertWorkspaceToolPolicy(workspace, name, args);
+    const scope = effectScope(workspace, name, args);
+    toolScopes.set(args, scope);
+    assertScopePolicy(scope, name, args);
   });
   const authorizeCheck = (workspace: Workspace) => (check: { source: string; command: string }) => {
     assertWorkspaceToolPolicy(workspace, "read", { path: check.source });
@@ -1759,7 +1791,7 @@ export function createCodexProServer(
       }
     }
   };
-  const hookSessionStarted = new Set<string>();
+  const hookSessionStarted = new Map<string, ReturnType<typeof runWorkspaceHooks>>();
   // Persist only fixed categories, never exception messages, arguments, or private paths.
   const activityFailureSummary = (error: unknown): string => {
     if (error instanceof Error) {
@@ -1836,22 +1868,34 @@ export function createCodexProServer(
   toolLifecycleByServer.set(server as object, {
     async before(name, args) {
       if (name === SUPERTOOL_NAME || name === "project_trust_status") return;
-      const workspace = workspaces.getWorkspace(typeof args?.workspace_id === "string" ? args.workspace_id : undefined);
-      if (!hookSessionStarted.has(workspace.id)) {
-        const sessionResults = await runWorkspaceHooks(workspace, "session_start", { tool: name });
-        if (!sessionResults.some((item) => item.status === "skipped")) hookSessionStarted.add(workspace.id);
+      const workspace = toolScopes.get(args)?.workspace ?? workspaces.getWorkspace(typeof args?.workspace_id === "string" ? args.workspace_id : undefined);
+      let sessionStart = hookSessionStarted.get(workspace.id);
+      if (!sessionStart) {
+        sessionStart = runWorkspaceHooks(workspace, "session_start", { tool: name });
+        hookSessionStarted.set(workspace.id, sessionStart);
       }
+      const sessionResults = await sessionStart;
+      if (sessionResults.some(item => item.status === "skipped" || item.cleanupUnverified) && hookSessionStarted.get(workspace.id) === sessionStart) hookSessionStarted.delete(workspace.id);
+      if (sessionResults.some(item => item.cleanupUnverified)) throw new CodexProError("Session hook child exit is unverified; reconcile before continuing.");
       const results = await runWorkspaceHooks(workspace, "before_tool", { tool: name, argumentKeys: Object.keys(args ?? {}).slice(0, 32) });
+      if (results.some(item => item.cleanupUnverified)) throw new CodexProError("Before-tool hook child exit is unverified; reconcile before continuing.");
       if (results.some((item) => item.status === "blocked")) throw new CodexProError(`Project before_tool hook blocked ${name}.`);
+      // A trusted hook may change policy or configuration while admission awaits.
+      // Recheck the same bound workspace without starting another selection.
+      const scope = toolScopes.get(args);
+      if (scope) assertScopePolicy(scope, name, args);
+      else assertWorkspaceToolPolicy(workspace, name, args, ["open_workspace", "open_current_workspace"].includes(name) ? ["*"] : undefined);
     },
     async after(name, args, result, error) {
       if (name === SUPERTOOL_NAME || name === "project_trust_status") return;
-      const workspace = workspaces.getWorkspace(typeof args?.workspace_id === "string" ? args.workspace_id : undefined);
+      const workspace = toolScopes.get(args)?.workspace ?? workspaces.getWorkspace(typeof args?.workspace_id === "string" ? args.workspace_id : undefined);
       if (name !== "activity_log") {
         await activity.appendBestEffort(activityInputFor(workspace, name, args, result, error));
       }
-      await runWorkspaceHooks(workspace, "after_tool", { tool: name, status: error ? "error" : "ok" });
-      if (!error && ["review_goal", "handoff_to_agent", "handoff_to_codex"].includes(name)) {
+      const failed = !!error || result?.isError === true || result?.structuredContent?.operation?.state === "failed";
+      const replayed = result?.structuredContent?.replayed === true || result?.structuredContent?.operation?.reused === true;
+      await runWorkspaceHooks(workspace, "after_tool", { tool: name, status: failed ? "error" : "ok" });
+      if (!failed && !replayed && ["review_goal", "handoff_to_agent", "handoff_to_codex"].includes(name)) {
         await runWorkspaceHooks(workspace, "task_end", { tool: name, status: "ok" });
       }
     }
@@ -1872,11 +1916,7 @@ export function createCodexProServer(
         action: z.string().optional().describe("Action or registered tool name. Use list_actions to see what this server mode allows."),
         args: z.record(z.string(), z.any()).optional().describe("Arguments for the selected action. Same shape as the wrapped CodexPro Full tool.")
       },
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Running CodexPro Full supertool action...",
-        "openai/toolInvocation/invoked": "CodexPro Full supertool action complete"
-      }
+      _meta: toolCardMeta({ invoking: "Running CodexPro Full supertool action...", invoked: "CodexPro Full supertool action complete" })
     },
     async (args) => {
       const action = normalizeSupertoolAction(args.action);
@@ -1952,11 +1992,7 @@ export function createCodexProServer(
       description: "Show CodexPro Full server configuration, safety modes, limits, and blocked paths. Does not reveal auth tokens.",
       inputSchema: {},
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading CodexPro Full server config...",
-        "openai/toolInvocation/invoked": "CodexPro Full server config ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading CodexPro Full server config...", invoked: "CodexPro Full server config ready" })
     },
     async () => {
       const execution = executionBackendStatus(config);
@@ -2094,7 +2130,13 @@ export function createCodexProServer(
       if (!receipt) return textResult(`Operation not found: ${args.operation_id}`, { found: false, operation_id: args.operation_id });
       const rootIdentity = workspaceRootIdentityMatch(workspace, receipt.workspaceRootIdentity);
       const identityMessage = rootIdentity === true ? "Recorded workspace identity matches the selected directory." : rootIdentity === false ? "Historical receipt: recorded workspace identity differs from the selected directory. Do not replay." : "Historical receipt: workspace identity unavailable. Reconcile actual state before any new operation.";
-      return textResult(`# Operation Status\n\n${identityMessage}\n\n${JSON.stringify(receipt, null, 2)}`, { found: true, operation: receipt, workspace_root_identity_current: rootIdentity });
+      const scratchRecovery = receipt.kind === "scratch_create" || receipt.kind === "scratch_remove"
+        ? { receipt_is_authority: false, reconciliation_required: receipt.state !== "completed" || rootIdentity !== true }
+        : undefined;
+      const recoveryMessage = scratchRecovery ? (scratchRecovery.reconciliation_required
+        ? "\nScratch outcome requires reconciliation: a failed or unfinished receipt does not prove that no files changed. Inspect actual state; do not restore deletion authority from this record."
+        : "\nScratch receipt is historical evidence only, not live removal authority.") : "";
+      return textResult(`# Operation Status\n\n${identityMessage}${recoveryMessage}\n\n${JSON.stringify(receipt, null, 2)}`, { found: true, operation: receipt, workspace_root_identity_current: rootIdentity, ...(scratchRecovery ? { scratch_recovery: scratchRecovery } : {}) });
     }
   );
 
@@ -2159,14 +2201,10 @@ export function createCodexProServer(
     const workspace = workspaces.getWorkspace(args.workspace_id);
     const workspaceConfig = configForWorkspace(workspace);
     assertBashSession(workspaceConfig, args.session_id);
-    await jobStore.requireForWorkspace(args.job_id, workspace);
+    const savedJob = await jobStore.requireForWorkspace(args.job_id, workspace);
     const savedPayload = await jobStore.readPayload(args.job_id);
-    if (Array.isArray(savedPayload.selectedChecks)) {
-      for (const check of savedPayload.selectedChecks) {
-        if (!check || typeof check.source !== "string" || typeof check.command !== "string") throw new CodexProError("Invalid saved verification check.");
-        authorizeCheck(workspace)(check);
-      }
-    }
+    const selected = await validateSavedVerificationChecks(workspaceConfig, guard, workspace, savedPayload, savedJob);
+    for (const check of selected) authorizeCheck(workspace)(check);
     const record = await resumeJob(workspaceConfig, jobStore, workspace, args.job_id, {}, policyRegistry.ensure(workspace.root).sha256);
     const job = publicJobRecord(record);
     return textResult(`# Resume Job\n\nState: ${record.state}`, { workspace_id: workspace.id, job_id: record.id, job });
@@ -2276,13 +2314,17 @@ export function createCodexProServer(
       annotations: BASH_ANNOTATIONS
     },
     async (args) => {
-      const workspace = workspaceForPath(args.workspace_id, args.cwd);
+      const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.cwd);
       const workspaceConfig = configForWorkspace(workspace);
+      assertBashSession(workspaceConfig, args.session_id);
       const commandText = String(args.command ?? "");
+      if (!commandText.trim()) throw new CodexProError("command is required.");
       const commandCwdAbs = guard.resolve(workspace, args.cwd ?? ".").absPath;
+      if (!fs.statSync(commandCwdAbs).isDirectory()) throw new CodexProError("Command cwd is not a directory.");
       const classification = bashVerdictPathActive(workspaceConfig)
         ? classifyBashCommandForCaller(workspaceConfig, commandText, commandCwdAbs)
         : null;
+      if (classification?.verdict === "hard_deny") throw commandHardDenial(classification);
       let approvedCommand: { advisories: SafetyAdvisory[] } | undefined;
       if (classification !== null && classification.verdict === "require_approval") {
         const outcome = await resolveCommandApproval(
@@ -2293,12 +2335,13 @@ export function createCodexProServer(
         const pending = "pending" in outcome ? outcome.pending : undefined;
         if (pending !== undefined) {
           return textResult(
-            `# Process approval required\n\nThis managed process needs an operator decision before it can start. The confirmation link is printed to the local CodexPro Full server console; it is a local operator credential and is never shown to the model. After approving or denying there, re-run the exact same start request; the retry proceeds only when the operator approved this exact command, working directory, arguments and unchanged targets.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
-            { approval_required: true, approval_id: pending.approvalId, expires_at: pending.expiresAt, category: pending.category, reason: pending.reason, command: commandText }
+            `# Process approval required\n\nThis managed process needs an operator decision before it can start. On the machine running CodexPro Full, press a in the interactive launcher or run codexpro approvals in a separate local terminal for the launcher workspace, including headless launches. Select the matching request. A standalone server uses its local console link. Confirmation credentials are never returned to the model. Continue independent authorized work while the decision is pending; do not repeat a pending request. Only after independent approval, re-run the exact same start request. Do not automatically retry a denied or expired request. Approval is not evidence that the process started.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
+            { approval_required: true, restriction_origin: "authorization_required", execution_started: false, approval_id: pending.approvalId, expires_at: pending.expiresAt, category: pending.category, reason: pending.reason, command: commandText }
           );
         }
         approvedCommand = { advisories: classification.advisories };
       }
+      assertWorkspaceToolPolicy(workspace, "start_workspace_process", args);
       const executionHint = executionHintPublic(classifyExecutionHint({ category: "shell", highVariance: true }));
       const processRecord = await processManagerFor(workspace).start({
         command: String(args.command ?? ""),
@@ -2376,7 +2419,7 @@ export function createCodexProServer(
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
       const processRecord = await processManagerForProcess(workspace, args.process_id).stop(args.process_id);
-      return textResult(`# Workspace Process Stopped\n\n${JSON.stringify(processRecord, null, 2)}`, { workspace_id: workspace.id, process: processRecord });
+      return textResult(`# Workspace Process ${processRecord.state === "stopping" ? "Exit Unverified — reconcile before retrying" : "Status After Stop Request"}\n\n${JSON.stringify(processRecord, null, 2)}`, { workspace_id: workspace.id, process: processRecord });
     }
   );
 
@@ -2640,11 +2683,7 @@ export function createCodexProServer(
         max_skills: z.number().int().min(1).max(120).optional().describe("Maximum skills to inspect during the inventory check. Default: 40.")
       },
       annotations: HANDOFF_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Running CodexPro Full self-test...",
-        "openai/toolInvocation/invoked": "CodexPro Full self-test complete"
-      }
+      _meta: toolCardMeta({ invoking: "Running CodexPro Full self-test...", invoked: "CodexPro Full self-test complete" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3008,11 +3047,7 @@ export function createCodexProServer(
         max_skills: z.number().int().min(1).max(500).optional().describe("Maximum skills to list. Default: 120.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading CodexPro Full inventory...",
-        "openai/toolInvocation/invoked": "CodexPro Full inventory ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading CodexPro Full inventory...", invoked: "CodexPro Full inventory ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3058,11 +3093,7 @@ export function createCodexProServer(
         max_bytes: z.number().int().min(1000).max(100000).optional().describe("Maximum bytes to return from SKILL.md. Default: 40000.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Loading skill instructions...",
-        "openai/toolInvocation/invoked": "Skill instructions loaded"
-      }
+      _meta: toolCardMeta({ invoking: "Loading skill instructions...", invoked: "Skill instructions loaded" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3104,11 +3135,7 @@ export function createCodexProServer(
       description: "List currently authorized roots, directory availability, saved next-launch project preferences, opened session workspaces and the selected workspace.",
       inputSchema: {},
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Listing CodexPro Full workspaces...",
-        "openai/toolInvocation/invoked": "CodexPro Full workspaces listed"
-      }
+      _meta: toolCardMeta({ invoking: "Listing CodexPro Full workspaces...", invoked: "CodexPro Full workspaces listed" })
     },
     async () => {
       const selectedWorkspaceId = workspaces.currentSelectionId();
@@ -3173,11 +3200,7 @@ export function createCodexProServer(
         include_global_skills: z.boolean().optional().describe("Also scan installed user/plugin skills when include_skills=true. Default: false.")
       },
       annotations: SESSION_READ_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Opening current CodexPro Full workspace...",
-        "openai/toolInvocation/invoked": "Current CodexPro Full workspace opened"
-      }
+      _meta: toolCardMeta({ invoking: "Opening current CodexPro Full workspace...", invoked: "Current CodexPro Full workspace opened" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3234,11 +3257,7 @@ export function createCodexProServer(
         bootstrap_context: z.boolean().optional().describe("Deprecated and ignored. Use handoff_to_agent to create .ai-bridge files.")
       },
       annotations: SESSION_READ_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Opening CodexPro Full workspace...",
-        "openai/toolInvocation/invoked": "CodexPro Full workspace opened"
-      }
+      _meta: toolCardMeta({ invoking: "Opening CodexPro Full workspace...", invoked: "CodexPro Full workspace opened" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3292,11 +3311,7 @@ export function createCodexProServer(
         include_global_skills: z.boolean().optional().describe("Also scan home-level skill folders when include_skills=true. Default: false.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Collecting workspace snapshot...",
-        "openai/toolInvocation/invoked": "Workspace snapshot ready"
-      }
+      _meta: toolCardMeta({ invoking: "Collecting workspace snapshot...", invoked: "Workspace snapshot ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3403,11 +3418,7 @@ export function createCodexProServer(
         continuation_token: z.string().regex(/^batch_[A-Za-z0-9-]{1,80}$/).optional().describe("Opaque continuation token from an incomplete inspect_workspace call; repeat the same request arguments.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Inspecting workspace analysis...",
-        "openai/toolInvocation/invoked": "Workspace analysis ready"
-      }
+      _meta: toolCardMeta({ invoking: "Inspecting workspace analysis...", invoked: "Workspace analysis ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -3493,11 +3504,7 @@ export function createCodexProServer(
         max_entries: z.number().int().min(1).max(3000).optional().describe("Maximum entries. Default: 800.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Listing workspace files...",
-        "openai/toolInvocation/invoked": "Workspace files listed"
-      }
+      _meta: toolCardMeta({ invoking: "Listing workspace files...", invoked: "Workspace files listed" })
     },
     async (args) => {
       const workspace = workspaceForPath(args.workspace_id, args.path ?? ".");
@@ -3531,11 +3538,7 @@ export function createCodexProServer(
         include_tests: z.boolean().optional().describe("Include related tests in structured results. Default: false.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Searching workspace...",
-        "openai/toolInvocation/invoked": "Workspace search complete"
-      }
+      _meta: toolCardMeta({ invoking: "Searching workspace...", invoked: "Workspace search complete" })
     },
     async (args) => {
       const workspace = workspaceForPath(args.workspace_id, args.path ?? ".");
@@ -3577,11 +3580,7 @@ export function createCodexProServer(
         max_bytes: z.number().int().min(1000).max(2000000).optional().describe("Maximum file bytes. Capped by server config.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading file...",
-        "openai/toolInvocation/invoked": "File read"
-      }
+      _meta: toolCardMeta({ invoking: "Reading file...", invoked: "File read" })
     },
     async (args) => {
       const workspace = workspaceForPath(args.workspace_id, args.path);
@@ -3607,11 +3606,7 @@ export function createCodexProServer(
         path: z.string().describe("Workspace-relative path, or an absolute native path when the Unrestricted profile authorizes its host scope.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Inspecting file metadata...",
-        "openai/toolInvocation/invoked": "File metadata inspected"
-      }
+      _meta: toolCardMeta({ invoking: "Inspecting file metadata...", invoked: "File metadata inspected" })
     },
     async (args) => {
       const workspace = workspaceForPath(args.workspace_id, args.path);
@@ -3633,14 +3628,11 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key; reuse returns the existing operation instead of repeating the mutation.")
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Creating directory...",
-        "openai/toolInvocation/invoked": "Directory created"
-      }
+      _meta: toolCardMeta({ invoking: "Creating directory...", invoked: "Directory created" })
     },
     async (args) => {
-      const workspace = workspaceForPath(args.workspace_id, args.path);
+      const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.path);
+      assertWorkspaceToolPolicy(workspace, "create_directory", args);
       const result = await createDirectory(configForWorkspace(workspace), guard, operationManagerFor(workspace), workspace, args.path, { idempotencyKey: args.idempotency_key });
       return textResult(`# Create Directory\n\nPath: ${result.path}\nCreated: ${result.created.length} director${result.created.length === 1 ? "y" : "ies"}${result.created.length ? `\n${result.created.map((created) => "- " + created).join("\n")}` : " (already existed)"}`, { workspace_id: workspace.id, root: workspace.root, ...result });
     }
@@ -3660,21 +3652,13 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key; reuse returns the existing operation instead of repeating the mutation.")
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Moving path...",
-        "openai/toolInvocation/invoked": "Path moved"
-      }
+      _meta: toolCardMeta({ invoking: "Moving path...", invoked: "Path moved" })
     },
     async (args) => {
-      const workspace = workspaceForPath(args.workspace_id, args.source);
-      // A relative destination sits beside the source in the source's governing
-      // workspace; an absolute destination is governed by its own scope root,
-      // so a move across two authorized Unrestricted workspaces validates both
-      // ends against their own guards and protected-path rules.
-      const destinationWorkspace = path.isAbsolute(expandHome(String(args.destination ?? "")))
-        ? workspaceForPath(args.workspace_id, args.destination)
-        : workspace;
+      const scope = toolScopes.get(args) ?? effectScope(workspaces.getWorkspace(args.workspace_id), "move_path", args);
+      const workspace = scope.workspace;
+      const destinationWorkspace = scope.destination ?? workspace;
+      assertScopePolicy(scope, "move_path", args);
       const result = await moveEntry(configForWorkspace(workspace), guard, operationManagerFor(workspace), workspace, {
         source: args.source,
         destination: args.destination,
@@ -3698,11 +3682,7 @@ export function createCodexProServer(
         sort: z.enum(["cpu", "memory", "pid"]).optional().describe("Sort order. Default: cpu descending.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Listing host processes...",
-        "openai/toolInvocation/invoked": "Host processes listed"
-      }
+      _meta: toolCardMeta({ invoking: "Listing host processes...", invoked: "Host processes listed" })
     },
     async (args) => {
       const snapshot = listHostProcesses(config, {
@@ -3814,6 +3794,7 @@ export function createCodexProServer(
       const receipt = await applyChangeSet(args.change_set_id, {
         capture: async (operationId) => {
           checkpointId = (await createMutationCheckpoint({ ...checkpointContext, paths: prepared.paths, operationId })).id;
+          assertWorkspaceToolPolicy(workspace, "apply_change_set", args, prepared.paths);
         },
         finalize: async () => {
           if (!checkpointId) throw new CodexProError("Change-set checkpoint capture is missing.");
@@ -3821,6 +3802,7 @@ export function createCodexProServer(
         }
       });
       if (!receipt.reused && receipt.state === "completed") invalidateWorkspaceDerivedState(workspace.id);
+      if (receipt.reused) assertCompletedReplay(receipt);
       if (receipt.reused) return textResult("# Apply Change Set\n\nOriginal operation " + receipt.id + " is " + receipt.state + "; mutation not repeated.", { operation: receipt, change_set: getPreparedChangeSet(args.change_set_id), replayed: true });
       return textResult(`# Apply Change Set\n\nOperation: ${receipt.id}\nState: ${receipt.state}${checkpointId ? `\nCheckpoint: ${checkpointId}` : ""}`, { operation: receipt, change_set: getPreparedChangeSet(args.change_set_id), ...(checkpointId ? { checkpoint_id: checkpointId } : {}) });
     }
@@ -3840,8 +3822,12 @@ export function createCodexProServer(
       const workspace = workspaces.getWorkspace(args.workspace_id);
       const workspaceId = workspaceForRevertOperation(args.operation_id);
       if (workspaceId && workspaceId !== workspace.id) throw new CodexProError("Operation belongs to a different workspace.");
+      const paths = pathsForRevertOperation(args.operation_id);
+      if (!paths) throw new CodexProError(`Revert data is unavailable for operation ${args.operation_id}; reconcile the original operation.`);
+      assertWorkspaceToolPolicy(workspace, "revert_operation", args, paths);
       const receipt = await revertOperation(args.operation_id);
       if (!receipt.reused && receipt.state === "completed") invalidateWorkspaceDerivedState(workspace.id);
+      if (receipt.reused) assertCompletedReplay(receipt);
       if (receipt.reused) return textResult("# Revert Operation\n\nOriginal operation " + receipt.id + " is " + receipt.state + "; revert not repeated.", { operation: receipt, reverted_operation_id: args.operation_id, replayed: true });
       return textResult(`# Revert Operation\n\nOperation: ${receipt.id}\nState: ${receipt.state}`, { operation: receipt, reverted_operation_id: args.operation_id });
     }
@@ -3898,23 +3884,20 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing durable operation instead of repeating the mutation."),
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Writing file...",
-        "openai/toolInvocation/invoked": "File written"
-      }
+      _meta: toolCardMeta({ invoking: "Writing file...", invoked: "File written" })
     },
     async (args) => {
-      const workspace = workspaceForPath(args.workspace_id, args.path);
+      const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.path);
       const resolved = guard.resolve(workspace, args.path, { forWrite: true });
       assertWriteToolAllowed(configForWorkspace(workspace), resolved.relPath);
       const execution = await operationManagerFor(workspace).execute(
         { kind: "write", idempotencyKey: args.idempotency_key, intent: { path: resolved.relPath, content: args.content, createDirs: args.create_dirs !== false, overwrite: args.overwrite !== false, expectedSha256: args.expected_sha256?.toLowerCase() } },
-        () => checkpointedMutation(workspace, [checkpointScopePath(workspace, resolved)], () => writeTextFile(configForWorkspace(workspace), guard, workspace, args.path, String(args.content ?? ""), {
+        (operationId) => checkpointedMutation(workspace, operationId, [checkpointScopePath(workspace, resolved)], () => writeTextFile(configForWorkspace(workspace), guard, workspace, args.path, String(args.content ?? ""), {
           createDirs: args.create_dirs !== false, overwrite: args.overwrite !== false, expectedSha256: args.expected_sha256
         })),
         (value) => ({ paths: [value.result.path], bytes: value.result.bytes, additions: value.result.diff.additions, deletions: value.result.diff.deletions, afterHashes: { [value.result.path]: value.result.sha256 }, note: `checkpoint ${value.checkpointId}` })
       );
+      if (execution.replayed) assertCompletedReplay(execution.receipt);
       if (execution.replayed || !execution.result) return textResult("# Write File\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; mutation not repeated.", { operation: execution.receipt, replayed: true });
       const { result, checkpointId } = execution.result;
       if (result.diff.changed) invalidateWorkspaceDerivedState(workspace.id);
@@ -3953,23 +3936,20 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing durable operation instead of repeating the mutation."),
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Editing file...",
-        "openai/toolInvocation/invoked": "File edited"
-      }
+      _meta: toolCardMeta({ invoking: "Editing file...", invoked: "File edited" })
     },
     async (args) => {
-      const workspace = workspaceForPath(args.workspace_id, args.path);
+      const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.path);
       const resolved = guard.resolve(workspace, args.path, { forWrite: true });
       assertWriteToolAllowed(configForWorkspace(workspace), resolved.relPath);
       const execution = await operationManagerFor(workspace).execute(
         { kind: "edit", idempotencyKey: args.idempotency_key, intent: { path: resolved.relPath, oldText: args.old_text, newText: args.new_text, replaceAll: parseBool(args.replace_all, false), expectedReplacements: args.expected_replacements, expectedSha256: args.expected_sha256?.toLowerCase() } },
-        () => checkpointedMutation(workspace, [checkpointScopePath(workspace, resolved)], () => editTextFile(configForWorkspace(workspace), guard, workspace, args.path, String(args.old_text ?? ""), String(args.new_text ?? ""), {
+        (operationId) => checkpointedMutation(workspace, operationId, [checkpointScopePath(workspace, resolved)], () => editTextFile(configForWorkspace(workspace), guard, workspace, args.path, String(args.old_text ?? ""), String(args.new_text ?? ""), {
           replaceAll: parseBool(args.replace_all, false), expectedReplacements: args.expected_replacements, expectedSha256: args.expected_sha256
         })),
         (value) => ({ paths: [value.result.path], bytes: value.result.bytes, additions: value.result.diff.additions, deletions: value.result.diff.deletions, afterHashes: { [value.result.path]: value.result.sha256 }, note: `checkpoint ${value.checkpointId}` })
       );
+      if (execution.replayed) assertCompletedReplay(execution.receipt);
       if (execution.replayed || !execution.result) return textResult("# Edit File\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; mutation not repeated.", { operation: execution.receipt, replayed: true });
       const { result, checkpointId } = execution.result;
       if (result.diff.changed) invalidateWorkspaceDerivedState(workspace.id);
@@ -4004,11 +3984,7 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing durable operation instead of repeating the mutation."),
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Applying patch...",
-        "openai/toolInvocation/invoked": "Patch applied"
-      }
+      _meta: toolCardMeta({ invoking: "Applying patch...", invoked: "Patch applied" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -4016,12 +3992,13 @@ export function createCodexProServer(
       const touchedPaths = patchTouchedPaths(patchText);
       const execution = await operationManagerFor(workspace).execute(
         { kind: "apply_patch", idempotencyKey: args.idempotency_key, intent: { patch: patchText } },
-        () => {
+        (operationId) => {
           assertCompletePatchScope(configForWorkspace(workspace), guard, workspace, patchText, touchedPaths);
-          return checkpointedMutation(workspace, touchedPaths, () => applyWorkspacePatch(configForWorkspace(workspace), guard, workspace, patchText));
+          return checkpointedMutation(workspace, operationId, touchedPaths, () => applyWorkspacePatch(configForWorkspace(workspace), guard, workspace, patchText));
         },
         (value) => ({ paths: value.result.paths, additions: value.result.additions, deletions: value.result.deletions, note: value.checkpointId ? `checkpoint ${value.checkpointId}` : undefined })
       );
+      if (execution.replayed) assertCompletedReplay(execution.receipt);
       if (execution.replayed || !execution.result) return textResult("# Apply Patch\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; mutation not repeated.", { operation: execution.receipt, replayed: true });
       const { result, checkpointId } = execution.result;
       if (result.changed) invalidateWorkspaceDerivedState(workspace.id);
@@ -4074,10 +4051,8 @@ export function createCodexProServer(
       },
       annotations: LOCAL_WRITE_ANNOTATIONS,
       _meta: {
-        ...toolCardMeta(),
-        "openai/fileParams": ["file"],
-        "openai/toolInvocation/invoking": "Importing attachment...",
-        "openai/toolInvocation/invoked": "Attachment imported"
+        ...toolCardMeta({ invoking: "Importing attachment...", invoked: "Attachment imported" }),
+        "openai/fileParams": ["file"]
       }
     },
     async (args) => {
@@ -4091,6 +4066,7 @@ export function createCodexProServer(
         }),
         (value) => ({ paths: [value.path], bytes: value.bytes, afterHashes: { [value.path]: value.sha256 } })
       );
+      if (execution.replayed) assertCompletedReplay(execution.receipt);
       if (execution.replayed || !execution.result) return textResult("# Import File\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; mutation not repeated.", { operation: execution.receipt, replayed: true });
       const result = execution.result;
       invalidateWorkspaceDerivedState(workspace.id);
@@ -4421,7 +4397,7 @@ export function createCodexProServer(
 
   registerCodexTool(config, server, "scratch_artifact", {
     title: "Owned Scratch Artifact",
-    description: "Allocate a unique task-owned temporary directory, preview its bounded inventory, or remove only a live server-issued artifact ID after associated processes stop. No arbitrary paths or retrospective registration. Identity and links are checked before enumerated bottom-up deletion; failures retain evidence. Requires Full host Bash and workspace writes.",
+    description: "Allocate a unique task-owned temporary directory, preview its bounded ordinary filesystem inventory, or remove only a live server-issued artifact ID after associated processes stop. No arbitrary paths or retrospective registration. Identity and links are checked before enumerated bottom-up deletion. A failed removal retains the receipt for preview and reviewed recovery, not another automatic removal. Restart does not restore removal authority. Inventory does not certify all native streams or reparse tags. Requires Full host Bash and workspace writes.",
     inputSchema: { workspace_id: z.string().optional(), action: z.enum(["create", "preview", "remove"]), artifact_id: z.string().regex(/^scratch_[a-f0-9-]{36}$/).optional() },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
   }, async (args) => {
@@ -4432,7 +4408,8 @@ export function createCodexProServer(
       const result = await runtimeState.scratch.use(workspace.id, args.artifact_id!, false);
       return textResult("# Scratch preview\n\n" + JSON.stringify(result), result);
     }
-    const executed = await operationManagerFor(workspace).execute<{ id: string; path?: string; entries?: number; removed?: boolean; files?: number }>({ kind: "scratch_" + args.action },
+    const executed = await operationManagerFor(workspace).execute<{ id: string; path?: string; entries?: number; removed?: boolean; files?: number }>({ kind: "scratch_" + args.action,
+      ...(args.action === "remove" ? { initialSummary: { note: "Requested scratch artifact " + args.artifact_id + " removal; reconcile actual state if unfinished or failed." } } : {}) },
       () => args.action === "create" ? runtimeState.scratch.create(workspace.id) : runtimeState.scratch.use(workspace.id, args.artifact_id!, true),
       result => ({ note: "Scratch artifact " + result.id + " " + args.action + " completed" }));
     return textResult("# Owned scratch artifact\n\n" + JSON.stringify(executed.result), { ...executed.result, operation: executed.receipt });
@@ -4526,6 +4503,7 @@ export function createCodexProServer(
         () => extractArchive(workspaceConfig, guard, workspace, { archivePath: String(args.path ?? ""), destination: destination.relPath }),
         (value) => ({ paths: [value.path], bytes: value.expandedBytes, items: value.entries })
       );
+      if (execution.replayed) assertCompletedReplay(execution.receipt);
       if (execution.replayed || !execution.result) return textResult(`# Extract Archive\n\nOperation ${execution.receipt.id} already ${execution.receipt.state}; extraction not repeated.`, { operation: execution.receipt, replayed: true });
       invalidateWorkspaceDerivedState(workspace.id);
       return textResult(`# Extract Archive\n\nDestination: ${execution.result.path}\nEntries: ${execution.result.entries}\nExpanded bytes: ${execution.result.expandedBytes}`, { workspace_id: workspace.id, ...execution.result, operation: execution.receipt });
@@ -4562,8 +4540,8 @@ export function createCodexProServer(
   // (with full binding and live target re-verification inside the record
   // lock) so the retried command proceeds; a stale context voids the record.
   // Otherwise a pending approval and its loopback confirmation server are
-  // created. The confirmation credential is delivered on the local machine's
-  // console (stderr) only — never in model-visible tool output — and the
+  // created. The confirmation credential is delivered through the local
+  // launcher IPC channel or standalone console, never in model-visible output; the
   // decision only ever comes from the loopback page, never from model text,
   // tool arguments or prompt content.
   const approvalTargetPin = async (targetPath: string, kind: "file" | "directory", consequential: boolean): Promise<CommandApprovalTarget> => {
@@ -4587,14 +4565,7 @@ export function createCodexProServer(
       }
       return pin;
     }
-    const stat = await fsp.lstat(targetPath);
-    if (stat.size > 268_435_456) {
-      throw new Error(`Approval refused: target ${targetPath} exceeds the 268435456 byte approval binding bound; remove or split the target.`);
-    }
-    const hash = createHash("sha256");
-    const stream = fs.createReadStream(targetPath);
-    for await (const chunk of stream) hash.update(chunk);
-    return { path: targetPath, kind, identity: captureFileObjectIdentity(targetPath), sha256: hash.digest("hex"), sizeBytes: stat.size };
+    return { path: targetPath, kind, ...await captureTargetFilePin(targetPath) };
   };
   // Resolves the classifier's typed affected entries into bound target
   // identities. "path" operands are pinned whether present (content hash for
@@ -4614,6 +4585,12 @@ export function createCodexProServer(
     for (const entry of classification.affected) {
       if (entry.binding !== "path") continue;
       const candidate = path.resolve(commandCwdAbs, entry.word);
+      // Apply the same native-path validation as the approval store before
+      // stat/hash operations (including Windows alternate stream syntax).
+      if (!isFullyQualifiedNativePath(candidate)) throw new Error("Approval refused: target must be a validated absolute native path.");
+      // Exact normalized spelling only: case variants may be different objects.
+      // Deduplicate absent targets too, before collecting their pins.
+      if (targets.some(existing => existing.path === candidate)) continue;
       const stat = await fsp.lstat(candidate).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         throw error;
@@ -4629,7 +4606,6 @@ export function createCodexProServer(
       if (kind === null) {
         throw new Error(`Approval refused: target ${candidate} is not a regular file or directory.`);
       }
-      if (targets.some(existing => existing.path.toLowerCase() === candidate.toLowerCase())) continue;
       targets.push(await approvalTargetPin(candidate, kind, consequential));
     }
     if (targets.length === 0) {
@@ -4693,8 +4669,9 @@ export function createCodexProServer(
     // makes every outstanding approval stale.
     const runtimeName = String(resolveBashRuntime(workspaceConfig).runtime);
     const accessProfile = String(workspaceConfig.accessProfile ?? "unknown");
+    const connectionId = sessionIdentity?.connectionId;
     const bindingTargets = await commandApprovalTargets(commandCwdAbs, classification);
-    const binding = { command, root: workspace.root, identity, policySha256, toolName, cwd: commandCwdAbs, executionArguments, targets: bindingTargets, contextSha256, runtimeName, accessProfile, operationId };
+    const binding = { command, root: workspace.root, identity, policySha256, toolName, cwd: commandCwdAbs, executionArguments, targets: bindingTargets, contextSha256, runtimeName, accessProfile, operationId, connectionId };
     const approvedId = await findApprovedUnconsumedByBinding(binding);
     if (approvedId !== null) {
       try {
@@ -4709,6 +4686,9 @@ export function createCodexProServer(
         throw error;
       }
       return { approved: { advisories: classification.advisories } };
+    }
+    if (typeof process.send === "function" && process.env.CODEXPRO_LOCAL_APPROVAL_EDITOR === "unavailable") {
+      throw new Error("Approval refused: this launcher has no interactive local operator editor. No new request was created and no command was started.");
     }
     const approval = await createHookCommandApproval({
       root: workspace.root,
@@ -4725,14 +4705,34 @@ export function createCodexProServer(
       runtimeName,
       accessProfile,
       ...(operationId !== undefined ? { operationId } : {}),
+      ...(connectionId !== undefined ? { connectionId } : {}),
       category: classification.category,
       reason: classification.reason
     });
-    const session = await startApprovalConfirmationServer(approval.approvalId);
-    // The token-bearing confirmation URL is a local operator credential: it is
-    // announced on the server console only and never returned in tool output.
-    process.stderr.write(`[codexpro] Approval ${approval.approvalId} awaiting operator decision: ${session.url}\n`);
-    void session.decision.catch(() => {});
+    // Deliver credentials only to the private launcher IPC channel. A directly
+    // started server retains its local console fallback, never MCP output.
+    let session: Awaited<ReturnType<typeof startApprovalConfirmationServer>> | undefined;
+    try {
+      session = await startApprovalConfirmationServer(approval.approvalId);
+      if (typeof process.send === "function") {
+        const notify = (message: object): Promise<void> => new Promise((resolve, reject) => {
+          if (!process.connected) { reject(new Error("Local launcher disconnected.")); return; }
+          process.send!(message, error => error ? reject(error) : resolve());
+        });
+        await notify({
+          type: "codexpro:approval:pending", approvalId: approval.approvalId,
+          expiresAt: approval.expiresAt, url: session.url,
+          category: classification.category, workspace: workspace.root, toolName
+        });
+        void session.decision.then(() => notify({ type: "codexpro:approval:closed", approvalId: approval.approvalId })).catch(() => {});
+      } else {
+        process.stderr.write(`[codexpro] Approval ${approval.approvalId} awaiting operator decision: ${session.url}\n`);
+      }
+    } catch {
+      session?.close();
+      await voidApproval(approval.approvalId, "local confirmation setup or delivery failed").catch(() => {});
+      throw new Error("Approval refused: local confirmation setup or delivery failed. No command was started. Reconcile before requesting another review.");
+    }
     return { pending: { approvalId: approval.approvalId, expiresAt: approval.expiresAt, category: classification.category, reason: classification.reason } };
   };
 
@@ -4764,27 +4764,32 @@ export function createCodexProServer(
       annotations: BASH_ANNOTATIONS
     },
     async (args) => {
-      const workspace = workspaceForPath(args.workspace_id, args.cwd);
+      const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.cwd);
       const workspaceConfig = configForWorkspace(workspace);
       // Verdict-path commands that need an operator decision are routed through
       // the approval flow before any receipt exists; the approval is bound to
       // the exact command text, workspace identity and policy fingerprint, and
       // the retried command only proceeds when that approval matches and has
       // not been consumed.
+      assertBashSession(workspaceConfig, args.session_id);
       const commandText = String(args.command ?? "");
+      if (!commandText.trim()) throw new CodexProError("command is required.");
       const commandCwdAbs = guard.resolve(workspace, args.cwd ?? ".").absPath;
+      if (!fs.statSync(commandCwdAbs).isDirectory()) throw new CodexProError("Command cwd is not a directory.");
       const classification = bashVerdictPathActive(workspaceConfig)
         ? classifyBashCommandForCaller(workspaceConfig, commandText, commandCwdAbs)
         : null;
+      // A static refusal is not an attempted mutation or a pending approval.
+      if (classification?.verdict === "hard_deny") throw commandHardDenial(classification);
       let approvedCommand: { advisories: SafetyAdvisory[] } | undefined;
       if (classification !== null && classification.verdict === "require_approval") {
         // Idempotent receipts are reconciled BEFORE approval is requested or
         // consumed: an existing receipt replays honestly through execute()
         // below instead of demanding a second approval for an operation that
-        // already ran or already failed. Conflicting or retired keys fall
-        // through and raise the identical reconciliation error in execute().
+        // already ran or already failed. Invalid or retired keys fail closed
+        // before creating or consuming an approval.
         const reconciled = args.idempotency_key !== undefined
-          ? await operationManagerFor(workspace).findReconcilableReceipt("bash", args.idempotency_key).catch(() => null)
+          ? await operationManagerFor(workspace).findReconcilableReceipt("bash", args.idempotency_key)
           : null;
         if (reconciled === null) {
           // Normalized exactly like the receipt intent below so retries bind
@@ -4797,8 +4802,8 @@ export function createCodexProServer(
           const pending = "pending" in outcome ? outcome.pending : undefined;
           if (pending !== undefined) {
             return textResult(
-              `# Command approval required\n\nThis command needs an operator decision before it can run. The confirmation link is printed to the local CodexPro Full server console; it is a local operator credential and is never shown to the model. After approving or denying there, re-run the exact same command; the retry proceeds only when the operator approved this exact command, working directory, arguments and unchanged targets.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
-              { approval_required: true, approval_id: pending.approvalId, expires_at: pending.expiresAt, category: pending.category, reason: pending.reason, command: commandText }
+              `# Command approval required\n\nThis command needs an operator decision before it can run. On the machine running CodexPro Full, press a in the interactive launcher or run codexpro approvals in a separate local terminal for the launcher workspace, including headless launches. Select the matching request. A standalone server uses its local console link. Confirmation credentials are never returned to the model. Continue independent authorized work while the decision is pending; do not repeat a pending request. Only after independent approval, re-run the exact same command. Do not automatically retry a denied or expired request. Approval is not evidence that the command ran.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
+              { approval_required: true, restriction_origin: "authorization_required", execution_started: false, approval_id: pending.approvalId, expires_at: pending.expiresAt, category: pending.category, reason: pending.reason, command: commandText }
             );
           }
           approvedCommand = { advisories: classification.advisories };
@@ -4806,10 +4811,20 @@ export function createCodexProServer(
       }
       const execution = await operationManagerFor(workspace).execute(
         { kind: "bash", idempotencyKey: args.idempotency_key, intent: { command: args.command, cwd: guard.resolve(workspace, args.cwd ?? ".").relPath, timeoutMs: Math.max(1000, Math.min(args.timeout_ms ?? 30000, workspaceConfig.maxBashTimeoutMs)), sessionId: args.session_id } },
-        () => runBash(workspaceConfig, guard, workspace, String(args.command ?? ""), { cwd: args.cwd, timeoutMs: args.timeout_ms, sessionId: args.session_id, approvedCommand: approvedCommand }),
-        (value) => ({ durationMs: value.durationMs, exitCode: value.exitCode })
+        () => {
+          assertWorkspaceToolPolicy(workspace, "bash", args);
+          return runBash(workspaceConfig, guard, workspace, String(args.command ?? ""), { cwd: args.cwd, timeoutMs: args.timeout_ms, sessionId: args.session_id, approvedCommand: approvedCommand });
+        },
+        (value) => ({ durationMs: value.durationMs, exitCode: value.exitCode, terminationReason: value.terminationReason, signal: value.signal, exitObserved: value.exitObserved, cleanupUnverified: value.cleanupUnverified })
       );
-      if (execution.replayed || !execution.result) return textResult("# Bash\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; command not repeated.", { operation: execution.receipt, replayed: true });
+      if (execution.replayed || !execution.result) {
+        const receipt = execution.receipt;
+        const summary = receipt.summary;
+        const outcome = receipt.state === "completed" && summary?.exitObserved === true
+          ? `Observed exit: ${summary.exitCode ?? "unavailable"}; termination: ${summary.terminationReason ?? "unknown"}; signal: ${summary.signal ?? "none"}.${summary.cleanupUnverified ? " Cleanup unverified; reconcile separately." : ""}`
+          : "Execution outcome is not established by this receipt. Reconcile the recorded operation before further mutation.";
+        return textResult("# Bash\n\nOperation " + receipt.id + " already " + receipt.state + "; command not repeated. " + outcome, { operation: receipt, replayed: true });
+      }
       const result = execution.result;
       const transcriptMode: BashTranscriptMode = args.transcript ?? workspaceConfig.bashTranscript;
       const effectiveTranscript = effectiveBashTranscript(transcriptMode, result);
@@ -4831,7 +4846,7 @@ export function createCodexProServer(
   registerCodexTool(config, server, "codegraph_sync", {
     title:"CodeGraph Sync",description:"Explicitly sync an already installed and enabled CodeGraph index. Never installs or initializes CodeGraph.",
     inputSchema:{workspace_id:z.string().optional(),idempotency_key:z.string().min(1).max(256).optional()},annotations:LOCAL_WRITE_ANNOTATIONS
-  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);const execution=await operationManagerFor(workspace).execute({kind:"codegraph_sync",idempotencyKey:args.idempotency_key,intent:{}},()=>syncCodeGraph(configForWorkspace(workspace),workspace),()=>({note:"CodeGraph index synced"}));return textResult(`# CodeGraph Sync\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
+  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);const execution=await operationManagerFor(workspace).execute({kind:"codegraph_sync",idempotencyKey:args.idempotency_key,intent:{}},()=>syncCodeGraph(configForWorkspace(workspace),workspace),()=>({note:"CodeGraph index synced"}));if(execution.replayed)assertCompletedReplay(execution.receipt);return textResult(`# CodeGraph Sync\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
 
   registerCodexTool(config, server, "git_history", {
     title: "Git History", description: "Read bounded structured commit history, optionally scoped to one guarded workspace path.",
@@ -4862,15 +4877,15 @@ export function createCodexProServer(
 
   registerCodexTool(config, server, "git_stage", {
     title:"Git Stage",description:"Stage only explicit guarded workspace paths when the current HEAD matches the caller's expected HEAD.",inputSchema:{workspace_id:z.string().optional(),paths:z.array(z.string()).min(1).max(config.maxOperationFiles),expected_head:z.string().regex(/^[a-f0-9]{40,64}$/i),idempotency_key:z.string().min(1).max(256).optional()},annotations:LOCAL_WRITE_ANNOTATIONS
-  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);const execution=await gitStage(configForWorkspace(workspace),guard,workspace,operationManagerFor(workspace),{paths:args.paths,expectedHead:args.expected_head,idempotencyKey:args.idempotency_key});return textResult(`# Git Stage\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
+  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);const execution=await gitStage(configForWorkspace(workspace),guard,workspace,operationManagerFor(workspace),{paths:args.paths,expectedHead:args.expected_head,idempotencyKey:args.idempotency_key});if(execution.replayed)assertCompletedReplay(execution.receipt);return textResult(`# Git Stage\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
 
   registerCodexTool(config, server, "git_commit", {
     title:"Git Commit",description:"Commit only when HEAD, branch, and the complete staged path set exactly match caller expectations.",inputSchema:{workspace_id:z.string().optional(),message:z.string().min(1).max(300),expected_head:z.string().regex(/^[a-f0-9]{40,64}$/i),expected_branch:z.string().min(1).max(200),expected_staged_paths:z.array(z.string()).min(1).max(config.maxOperationFiles),idempotency_key:z.string().min(1).max(256).optional()},annotations:LOCAL_WRITE_ANNOTATIONS
-  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);for(const candidate of args.expected_staged_paths) guard.resolve(workspace,candidate);const execution=await gitCommit(configForWorkspace(workspace),guard,workspace,operationManagerFor(workspace),{message:args.message,expectedHead:args.expected_head,expectedBranch:args.expected_branch,expectedStagedPaths:args.expected_staged_paths,idempotencyKey:args.idempotency_key});return textResult(`# Git Commit\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
+  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);for(const candidate of args.expected_staged_paths) guard.resolve(workspace,candidate);const execution=await gitCommit(configForWorkspace(workspace),guard,workspace,operationManagerFor(workspace),{message:args.message,expectedHead:args.expected_head,expectedBranch:args.expected_branch,expectedStagedPaths:args.expected_staged_paths,idempotencyKey:args.idempotency_key});if(execution.replayed)assertCompletedReplay(execution.receipt);return textResult(`# Git Commit\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
 
   registerCodexTool(config, server, "git_push", {
     title:"Git Push",description:"Push the checked-out branch without force only when push is explicitly enabled and expected HEAD/branch still match.",inputSchema:{workspace_id:z.string().optional(),remote:z.string().min(1).max(200),branch:z.string().min(1).max(200),expected_head:z.string().regex(/^[a-f0-9]{40,64}$/i),expected_branch:z.string().min(1).max(200),idempotency_key:z.string().min(1).max(256).optional()},annotations:BASH_ANNOTATIONS
-  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);const execution=await gitPush(configForWorkspace(workspace),guard,workspace,operationManagerFor(workspace),{remote:args.remote,branch:args.branch,expectedHead:args.expected_head,expectedBranch:args.expected_branch,idempotencyKey:args.idempotency_key});return textResult(`# Git Push\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
+  }, async(args)=>{const workspace=workspaces.getWorkspace(args.workspace_id);const execution=await gitPush(configForWorkspace(workspace),guard,workspace,operationManagerFor(workspace),{remote:args.remote,branch:args.branch,expectedHead:args.expected_head,expectedBranch:args.expected_branch,idempotencyKey:args.idempotency_key});if(execution.replayed)assertCompletedReplay(execution.receipt);return textResult(`# Git Push\n\nOperation ${execution.receipt.id} ${execution.receipt.state}.`,{workspace_id:workspace.id,operation:execution.receipt,replayed:execution.replayed,...(execution.result??{})});});
 
   registerCodexTool(
     config,
@@ -4884,11 +4899,7 @@ export function createCodexProServer(
         path: z.string().optional().describe("Optional file path relative to workspace root.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading git status...",
-        "openai/toolInvocation/invoked": "Git status ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading git status...", invoked: "Git status ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -4922,11 +4933,7 @@ export function createCodexProServer(
         include_diff: z.boolean().optional().describe("Include the raw unified diff in the response. Default: true. Set false for stats-only checks.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading git diff...",
-        "openai/toolInvocation/invoked": "Git diff ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading git diff...", invoked: "Git diff ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -4989,11 +4996,7 @@ export function createCodexProServer(
         mark_reviewed: z.boolean().optional().describe("Update the last-shown review checkpoint after this call. Default: true.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Summarizing workspace changes...",
-        "openai/toolInvocation/invoked": "Workspace changes summarized"
-      }
+      _meta: toolCardMeta({ invoking: "Summarizing workspace changes...", invoked: "Workspace changes summarized" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5109,11 +5112,7 @@ export function createCodexProServer(
         workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Reading agent handoff context...",
-        "openai/toolInvocation/invoked": "Agent handoff context ready"
-      }
+      _meta: toolCardMeta({ invoking: "Reading agent handoff context...", invoked: "Agent handoff context ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5147,11 +5146,7 @@ export function createCodexProServer(
         include_tests: z.boolean().optional().describe("Include the loop-tests.txt excerpt when completed. Default: true.")
       },
       annotations: { ...READ_ONLY_ANNOTATIONS, idempotentHint: false },
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Waiting for local handoff result...",
-        "openai/toolInvocation/invoked": "Local handoff state ready"
-      }
+      _meta: toolCardMeta({ invoking: "Waiting for local handoff result...", invoked: "Local handoff state ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5358,11 +5353,7 @@ export function createCodexProServer(
         max_agent_bytes: z.number().int().min(1000).max(200000).optional().describe("Maximum combined instruction bytes (capped at 80000). Default: 80000.")
       },
       annotations: READ_ONLY_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Loading Codex context...",
-        "openai/toolInvocation/invoked": "Codex context ready"
-      }
+      _meta: toolCardMeta({ invoking: "Loading Codex context...", invoked: "Codex context ready" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5414,11 +5405,7 @@ export function createCodexProServer(
         max_total_bytes: z.number().int().min(20000).max(2000000).optional().describe("Maximum bytes in the generated bundle.")
       },
       annotations: HANDOFF_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Exporting Pro context...",
-        "openai/toolInvocation/invoked": "Pro context exported"
-      }
+      _meta: toolCardMeta({ invoking: "Exporting Pro context...", invoked: "Pro context exported" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5462,11 +5449,7 @@ export function createCodexProServer(
           query: z.string().optional().describe("Optional case-insensitive search over session id, title, cwd, and source path.")
         },
         annotations: READ_ONLY_ANNOTATIONS,
-        _meta: {
-          ...toolCardMeta(),
-          "openai/toolInvocation/invoking": "Listing local Codex sessions...",
-          "openai/toolInvocation/invoked": "Codex sessions ready"
-        }
+        _meta: toolCardMeta({ invoking: "Listing local Codex sessions...", invoked: "Codex sessions ready" })
       },
       async (args) => {
         const result = await listCodexSessions(config, {
@@ -5514,11 +5497,7 @@ export function createCodexProServer(
             max_tool_output_bytes: z.number().int().min(0).max(400000).optional().describe("Maximum bytes retained per tool output before it is truncated. Default: 20000.")
           },
           annotations: READ_ONLY_ANNOTATIONS,
-          _meta: {
-            ...toolCardMeta(),
-            "openai/toolInvocation/invoking": "Reading local Codex session...",
-            "openai/toolInvocation/invoked": "Codex session read"
-          }
+          _meta: toolCardMeta({ invoking: "Reading local Codex session...", invoked: "Codex session read" })
         },
         async (args) => {
           const result = await readCodexSession(config, {
@@ -5571,11 +5550,7 @@ export function createCodexProServer(
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing operation instead of rewriting handoff files.")
       },
       annotations: HANDOFF_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Writing agent handoff plan...",
-        "openai/toolInvocation/invoked": "Agent handoff plan written"
-      }
+      _meta: toolCardMeta({ invoking: "Writing agent handoff plan...", invoked: "Agent handoff plan written" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5588,6 +5563,7 @@ export function createCodexProServer(
         }),
         (value) => ({ paths: [value.planPath, value.statusPath, value.diffPath, value.executionLogPath], additions: value.writeResult.diff.additions, deletions: value.writeResult.diff.deletions })
       );
+      if (execution.replayed) assertCompletedReplay(execution.receipt);
       if (execution.replayed || !execution.result) return textResult("# Handoff To Agent\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; handoff not repeated.", { operation: execution.receipt, replayed: true });
       const result = execution.result;
 
@@ -5639,11 +5615,7 @@ ${result.prompt}
         idempotency_key: z.string().min(1).max(256).optional().describe("Optional retry key. Reusing it returns the existing operation instead of rewriting handoff files.")
       },
       annotations: HANDOFF_WRITE_ANNOTATIONS,
-      _meta: {
-        ...toolCardMeta(),
-        "openai/toolInvocation/invoking": "Writing Codex handoff plan...",
-        "openai/toolInvocation/invoked": "Codex handoff plan written"
-      }
+      _meta: toolCardMeta({ invoking: "Writing Codex handoff plan...", invoked: "Codex handoff plan written" })
     },
     async (args) => {
       const workspace = workspaces.getWorkspace(args.workspace_id);
@@ -5655,6 +5627,7 @@ ${result.prompt}
         }),
         (value) => ({ paths: [value.planPath, value.statusPath, value.diffPath, value.executionLogPath], additions: value.writeResult.diff.additions, deletions: value.writeResult.diff.deletions })
       );
+      if (execution.replayed) assertCompletedReplay(execution.receipt);
       if (execution.replayed || !execution.result) return textResult("# Handoff To Codex\n\nOperation " + execution.receipt.id + " already " + execution.receipt.state + "; handoff not repeated.", { operation: execution.receipt, replayed: true });
       const result = execution.result;
       const text = `# Handoff To Codex

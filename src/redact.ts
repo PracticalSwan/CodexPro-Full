@@ -7,7 +7,10 @@ const CODEXPRO_TOKEN_ASSIGNMENT_PATTERN = /\b(codexpro_token\s*=\s*)(?:"[^"\r\n]
 const CODEXPRO_TOKEN_FIELD_PATTERN = /(["']?codexpro_token["']?\s*:\s*)(?:"[^"\r\n]{8,512}"|'[^'\r\n]{8,512}'|`[^`\r\n]{8,512}`|[A-Za-z0-9_./+=-]{8,512})/gi;
 const SECRET_ASSIGNMENT_PATTERN = /\b[A-Za-z0-9_]{0,64}(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY)[A-Za-z0-9_]{0,64}\s*=\s*(?:"[^"\r\n]{12,512}"|'[^'\r\n]{12,512}'|`[^`\r\n]{12,512}`|[A-Za-z0-9_./+=-]{20,512})/gi;
 const SECRET_FIELD_PATTERN = /(["']?[A-Za-z0-9_]{0,64}(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY)[A-Za-z0-9_]{0,64}["']?\s*:\s*)(?:"[^"\r\n]{12,512}"|'[^'\r\n]{12,512}'|`[^`\r\n]{12,512}`|[A-Za-z0-9_./+=-]{20,512})/gi;
-const SECRET_PATTERNS = [OPENAI_SECRET_PATTERN, COMMON_TOKEN_PATTERN, BEARER_TOKEN_PATTERN, CLI_TOKEN_PATTERN, QUERY_TOKEN_PATTERN, CODEXPRO_TOKEN_ASSIGNMENT_PATTERN, CODEXPRO_TOKEN_FIELD_PATTERN, SECRET_ASSIGNMENT_PATTERN, SECRET_FIELD_PATTERN];
+// Recognize signed JWT-shaped literals even outside an Authorization field.
+// This detects credential-shaped data; it does not validate the token or its claims.
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,}/g;
+const SECRET_PATTERNS = [OPENAI_SECRET_PATTERN, COMMON_TOKEN_PATTERN, BEARER_TOKEN_PATTERN, CLI_TOKEN_PATTERN, QUERY_TOKEN_PATTERN, CODEXPRO_TOKEN_ASSIGNMENT_PATTERN, CODEXPRO_TOKEN_FIELD_PATTERN, SECRET_ASSIGNMENT_PATTERN, SECRET_FIELD_PATTERN, JWT_PATTERN];
 const PRIVATE_METADATA_PATTERNS = [
   /\d{6,20}:[A-Za-z0-9_-]{20,}/i,
   /https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]{20,}/i,
@@ -48,7 +51,7 @@ function canonicalSecretIdentity(rule: number, match: RegExpExecArray): string {
 function secretMatches(text: string): Array<SecretFinding & { value: string; rule: number }> {
   const categories: SecretFinding["category"][] = [
     "token", "token", "authorization", "credential", "token",
-    "credential", "credential", "credential", "credential"
+    "credential", "credential", "credential", "credential", "token"
   ];
   const findings: Array<SecretFinding & { value: string; rule: number }> = [];
   for (let rule = 0; rule < SECRET_PATTERNS.length; rule++) {
@@ -103,6 +106,7 @@ export function hasSecretValue(text: string): boolean {
 
 export function redactSensitiveText(text: string): string {
   return text
+    .replace(JWT_PATTERN, "[REDACTED_SECRET]")
     .replace(CODEXPRO_TOKEN_ASSIGNMENT_PATTERN, (_match, prefix) => `${prefix}[REDACTED_SECRET]`)
     .replace(CODEXPRO_TOKEN_FIELD_PATTERN, (_match, prefix) => `${prefix}[REDACTED_SECRET]`)
     .replace(CLI_TOKEN_PATTERN, (match, prefix) => isPlaceholderSecret(match) ? match : `${prefix}[REDACTED_SECRET]`)
@@ -115,9 +119,10 @@ export function redactSensitiveText(text: string): string {
 }
 
 export function redactStructured<T>(value: T, depth = 0): T {
-  if (depth > 8) return value;
   if (typeof value === "string") return redactSensitiveText(value) as T;
   if (!value || typeof value !== "object") return value;
+  // Never return an unredacted object when the recursion bound is reached.
+  if (depth > 32) return "[REDACTED_STRUCTURE_LIMIT]" as T;
   if (Array.isArray(value)) return value.map((item) => redactStructured(item, depth + 1)) as T;
 
   const out: Record<string, unknown> = {};

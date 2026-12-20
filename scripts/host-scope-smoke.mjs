@@ -11,6 +11,7 @@
 //   - Restriction-origin taxonomy in structured errors
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fixtureDir } from "./smoke-fixtures.mjs";
@@ -18,6 +19,7 @@ import { fixtureDir } from "./smoke-fixtures.mjs";
 class Client {
   constructor(env, args) {
     this.child = spawn(process.execPath, ["dist/stdio.js", ...args], { cwd: path.resolve("."), env, stdio: ["pipe", "pipe", "pipe"] });
+    this.exited = once(this.child, "exit");
     this.buffer = ""; this.nextId = 1; this.pending = new Map();
     this.child.stdout.on("data", (c) => this.onData(String(c)));
     this.child.stderr.on("data", (c) => process.stderr.write(c));
@@ -54,7 +56,12 @@ class Client {
     this.notify("notifications/initialized");
   }
   notify(method, params = {}) { this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`); }
-  close() { this.child.kill("SIGTERM"); }
+  async close() {
+    if(this.child.exitCode===null && this.child.signalCode===null)this.child.kill("SIGTERM");
+    let timer;
+    try { await Promise.race([this.exited,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("host-scope fixture server did not exit")),5000);})]); }
+    finally {clearTimeout(timer);}
+  }
   async call(name, args) {
     const result = await this.request("tools/call", { name, arguments: args });
     return result;
@@ -192,7 +199,54 @@ await fs.writeFile(path.join(workspaceA, "big.txt"), "x".repeat(5000)); // above
   assert(/4000|too large/i.test(JSON.stringify(capped.structuredContent)), `ceiling refusal malformed: ${JSON.stringify(capped.structuredContent)}`);
   ok("repository filters not applied; numeric ceilings enforced under Unrestricted");
 
-  unrestricted.close();
+  // The actual host root, not the unrelated selected workspace, governs admission.
+  const selectedPolicy=path.join(workspaceA,".codexpro-policy.json");
+  await fs.writeFile(selectedPolicy,JSON.stringify({...policyDocument,limits:{maxReadBytes:3000}}));
+  const unrelated=await unrestricted.call("write",{path:path.join(hostB,"unrelated-current.txt"),content:"current governing root"});
+  const unrelatedContent=await fs.readFile(path.join(hostB,"unrelated-current.txt"),"utf8").catch(()=>null);
+  await fs.writeFile(selectedPolicy,JSON.stringify(policyDocument));
+  await unrestricted.close();
+  unrestricted=undefined;
+
+  // Prime a new session with a valid host-root policy, switch selection back,
+  // then remove that policy. The loaded host snapshot must not be forgotten.
+  const hostPolicy=path.join(hostB,".codexpro-policy.json");
+  await fs.writeFile(hostPolicy,JSON.stringify({version:2,limits:{maxWriteBytes:1000}}));
+  unrestricted=new Client(baseEnv,unrestrictedArgs);
+  await unrestricted.init();
+  const opened=await unrestricted.call("open_workspace",{root:hostB,include_tree:false});
+  assert(!opened.isError,JSON.stringify(opened.structuredContent));
+  assert(!(await unrestricted.call("open_workspace",{root:workspaceA,include_tree:false})).isError);
+  await fs.unlink(hostPolicy);
+  const source=path.join(workspaceA,"cross-move.txt"),dest=path.join(hostB,"cross-move.txt");
+  await fs.writeFile(source,"retain source");
+  const cases=[
+    ["write",{path:path.join(hostB,"stale-write.txt"),content:"never"},"stale-write.txt"],
+    ["create_directory",{path:path.join(hostB,"stale-directory")},"stale-directory"],
+    ["move_path",{source,destination:dest},"cross-move.txt"],
+    ["bash",{cwd:hostB,command:"printf batch11-host-stale"} ,null],
+    ["start_workspace_process",{cwd:hostB,command:"printf batch11-host-stale"},null]
+  ];
+  const outcomes=[];
+  for(const [name,args,witness] of cases){
+    const result=await unrestricted.call(name,args);
+    if(name==="start_workspace_process"&&result.structuredContent?.process?.id){
+      // Finite harmless fixture command: observe exit before cleanup even on red.
+      const processId=result.structuredContent.process.id;
+      const workspaceId=result.structuredContent.workspace_id;
+      const deadline=Date.now()+15000;
+      let state;
+      do {state=(await unrestricted.call("workspace_process_status",{workspace_id:workspaceId,process_id:processId})).structuredContent?.process?.state;if(state==="exited")break;await new Promise(resolve=>setTimeout(resolve,100));}while(Date.now()<deadline);
+      assert.equal(state,"exited","unexpectedly admitted finite fixture did not exit");
+    }
+    outcomes.push({name,refused:result.isError===true&&/policy snapshot.*changed/i.test(JSON.stringify(result)),witness:witness?await fs.stat(path.join(hostB,witness)).then(()=>true,()=>false):false});
+  }
+  const sourcePreserved=await fs.readFile(source,"utf8").catch(()=>null);
+  console.log("[host-scope] governing snapshot results",JSON.stringify({unrelatedAllowed:!unrelated.isError,unrelatedContent,outcomes,sourcePreserved}));
+  assert(!unrelated.isError&&unrelatedContent==="current governing root","unrelated selected stale policy blocked a current host root");
+  assert(outcomes.every(item=>item.refused&&!item.witness),"stale governing-root mutation or launch was admitted");
+  assert.equal(sourcePreserved,"retain source","stale destination move changed the source");
+  await unrestricted.close();
   unrestricted = undefined;
 
   // Full retains workspace-policy enforcement for the identical document.
@@ -227,7 +281,7 @@ await fs.writeFile(path.join(workspaceA, "big.txt"), "x".repeat(5000)); // above
   failures += 1;
   console.error("HOST SCOPE SMOKE FAILURE:", error instanceof Error ? error.message : error);
 } finally {
-  for (const client of [unrestricted, full, safe]) client?.close();
+  for (const client of [unrestricted, full, safe]) await client?.close();
 }
 if (failures) process.exit(1);
 console.log("host scope smoke passed");

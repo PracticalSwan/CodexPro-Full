@@ -1,17 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { hasExpandedNativeAccess, type CodexProConfig } from "../config.js";
 import { PathGuard, captureWorkspaceRootIdentity, assertWorkspaceRootIdentity, bindWorkspaceRootIdentity, validateAbsoluteWorkspaceRoot, type Workspace } from "../guard.js";
-import { runBash } from "../bashOps.js";
+import { runBash, verifiedNormalExit } from "../bashOps.js";
+import { restrictedWorkerEnvironment } from "../workerEnv.js";
 import { runChecks } from "../checksOps.js";
 import { OperationStore } from "../operations/store.js";
 import { OperationManager } from "../operations/manager.js";
 import type { GoalStore } from "./store.js";
 import { createIsolatedExecution, sourceGitState, verifyFullGoalIsolation } from "./isolation.js";
 import type { GoalProposalInput, GoalRecord, GoalTask } from "./types.js";
-import { boundedGoalError, normalizeGoalTasks, proposalFingerprint } from "./types.js";
+import { assertGoalProposal, boundedGoalError, normalizeGoalTasks, proposalFingerprint } from "./types.js";
 import type { GoalTaskExecutor } from "./scheduler.js";
 import { taskPolicyFingerprint } from "../taskStateOps.js";
 
@@ -41,6 +43,7 @@ export async function proposeGoal(store:GoalStore,input:GoalProposalInput,limits
 export async function approveGoal(store:GoalStore,id:string,fingerprint:string):Promise<GoalRecord>{
   return store.update(id,(record)=>{
     if(record.state!=="proposed") throw new Error(`Goal cannot be approved from state ${record.state}.`);
+    assertGoalProposal(record);
     if(record.fingerprint!==String(fingerprint??"").toLowerCase()) throw new Error("Goal approval fingerprint does not match the current proposal.");
     assertWorkspaceRootIdentity({root:record.workspaceRoot},record.workspaceRootIdentity);
     record.state="approved"; record.control="pause"; return record;
@@ -70,18 +73,32 @@ function runtimeForGoal(config:CodexProConfig,isolationRoot:string):CodexProConf
 }
 
 function workerEnv():NodeJS.ProcessEnv{
-  const names=["PATH","Path","SystemRoot","WINDIR","ComSpec","PATHEXT","TEMP","TMP","HOME","USERPROFILE","LOCALAPPDATA","APPDATA","ProgramFiles","ProgramFiles(x86)","ProgramW6432","ProgramData","CommonProgramFiles","CommonProgramFiles(x86)","CommonProgramW6432"];
-  const normalize=(name:string)=>process.platform==="win32"?name.toUpperCase():name;
-  const allow=new Set(names.map(normalize));
-  const env:NodeJS.ProcessEnv={NO_COLOR:"1"};
-  for(const [key,value] of Object.entries(process.env)) if(value!==undefined&&allow.has(normalize(key))) env[key]=value;
-  return env;
+  return restrictedWorkerEnvironment({NO_COLOR:"1"});
 }
 
 function launchWorker(store:GoalStore,id:string):void{
   const worker=fileURLToPath(new URL("./worker.js",import.meta.url));
   const child=spawn(process.execPath,[worker,"--goal-dir",store.baseDir,"--goal-id",id],{
     detached:true,stdio:"ignore",windowsHide:true,env:workerEnv()
+  });
+  // A failed spawn or abnormal exit is otherwise invisible (stdio is ignored
+  // and the worker never claims): record the failure durably beside the
+  // runtime record so reconciliation can see why nothing claimed. The
+  // worker's own startup-failure record is preserved: the launcher only
+  // merges or fills in when the worker wrote nothing. Best-effort; it never
+  // changes the spawn outcome.
+  const recordWorkerFailure = (payload: Record<string, unknown>): void => {
+    try{
+      const target = path.join(store.baseDir,"runtime",`${id}.worker-error.json`);
+      let merged: Record<string, unknown> = { at: new Date().toISOString(), ...payload };
+      try{ merged = { ...merged, ...JSON.parse(fs.readFileSync(target, "utf8")) }; }catch{ /* no prior record */ }
+      fs.writeFileSync(target, JSON.stringify(merged), { encoding: "utf8", mode: 0o600 });
+    }catch{ /* evidence is best-effort */ }
+  };
+  child.on("error",(error)=>recordWorkerFailure({ error: boundedGoalError(error) }));
+  child.on("exit",(code,signal)=>{
+    if(code===0&&!signal)return;
+    recordWorkerFailure({ launcherObservedExit: code, signal: signal ?? undefined });
   });
   child.unref();
 }
@@ -93,6 +110,7 @@ export async function startGoal(config:CodexProConfig,store:GoalStore,workspace:
     if(record.workspaceId!==workspace.id||path.relative(validateAbsoluteWorkspaceRoot(record.workspaceRoot),workspace.root)!=="") throw new Error("Goal does not belong to this workspace.");
     assertWorkspaceRootIdentity(workspace,record.workspaceRootIdentity);
     if(record.state!=="approved") throw new Error(`Goal cannot start from state ${record.state}.`);
+    assertGoalProposal(record);
     if(record.maxWorkers>config.maxGoalWorkers) throw new Error(`Goal worker count exceeds the current limit (${config.maxGoalWorkers}).`);
     if(record.tasks.length>config.maxGoalTasks) throw new Error(`Goal task count exceeds the current limit (${config.maxGoalTasks}).`);
     const source=await sourceGitState(workspace,config);
@@ -113,7 +131,7 @@ export async function startGoal(config:CodexProConfig,store:GoalStore,workspace:
 
 export async function pauseGoal(store:GoalStore,id:string):Promise<GoalRecord>{
   return store.update(id,(record)=>{
-    if(record.state!=="running") throw new Error(`Goal cannot pause from state ${record.state}.`);
+    if(record.state!=="running" || record.control==="cancel") throw new Error(`Goal cannot pause from state ${record.state} with control ${record.control}.`);
     record.control="pause"; record.state="paused"; return record;
   });
 }
@@ -121,7 +139,8 @@ export async function pauseGoal(store:GoalStore,id:string):Promise<GoalRecord>{
 export async function resumeGoal(store:GoalStore,id:string,config:CodexProConfig,workspace:Workspace,policyDocumentSha?:string):Promise<GoalRecord>{
   if(config.executionBackend!=="host") throw new Error("Durable Goals are host-only; Docker execution is not supported for detached Goal worktrees.");
   const record=await store.update(id,(current)=>{
-    if(current.state!=="paused") throw new Error(`Goal cannot resume from state ${current.state}.`);
+    if(current.state!=="paused" || current.control==="cancel") throw new Error(`Goal cannot resume from state ${current.state} with control ${current.control}.`);
+    assertGoalProposal(current);
     if(current.workspaceId!==workspace.id||path.relative(validateAbsoluteWorkspaceRoot(current.workspaceRoot),workspace.root)!=="") throw new Error("Goal does not belong to this workspace.");
     assertWorkspaceRootIdentity(workspace,current.workspaceRootIdentity);
     if(!current.policyFingerprint||current.policyFingerprint!==taskPolicyFingerprint(config,policyDocumentSha)) {
@@ -136,20 +155,22 @@ export async function resumeGoal(store:GoalStore,id:string,config:CodexProConfig
 }
 
 export async function cancelGoal(store:GoalStore,id:string):Promise<GoalRecord>{
-  const before=await store.require(id);
-  if(before.state==="awaiting_projection" && await store.schedulerOwnerAlive(id)) throw new Error("Goal projection is already in progress and cannot be canceled concurrently.");
-  return store.update(id,(record)=>{
+  return store.update(id,async(record)=>{
     if(["projected","canceled","failed"].includes(record.state)) return record;
-    if(["awaiting_review","awaiting_projection"].includes(record.state)) { record.control="cancel"; record.state="canceled"; return record; }
-    record.control="cancel"; record.state="canceled";
+    if(record.state==="awaiting_projection" && await store.schedulerOwnerAlive(id)) throw new Error("Goal projection is already in progress and cannot be canceled concurrently.");
+    record.control="cancel";
     for(const task of record.tasks) if(task.state==="pending") task.state="canceled";
+    // An active task must settle under its owning scheduler. Cancellation is
+    // a cooperative request, not evidence that its child has exited.
+    if(record.tasks.some(task=>task.state==="running")) return record;
+    record.state="canceled";
     return record;
   });
 }
 
 function replayedVerification(receipt: import("../operations/types.js").OperationReceipt, kind: "command" | "check") {
   const evidence=receipt.summary;
-  const ok=receipt.state==="completed"&&evidence?.exitCode===0&&evidence.reason==="normal"&&
+  const ok=receipt.state==="completed"&&evidence?.exitCode===0&&evidence.reason==="normal"&&evidence.exitObserved===true&&evidence.cleanupUnverified===false&&
     (kind==="command"||(evidence.items===1&&evidence.note==="goal-check-passed"));
   return {ok,summary:ok?"prior verification passed; not repeated":`prior operation ${receipt.state}; success not verified; not repeated`,operationId:receipt.id,
     ...(evidence?.durationMs!==undefined?{durationMs:evidence.durationMs}:{}),
@@ -174,19 +195,19 @@ export function createGoalTaskExecutor(config:CodexProConfig,store:GoalStore,goa
       const execution=await operations.execute(
         {kind:"goal_task_command",idempotencyKey:`${goal.id}:${task.id}`,intent:{command:task.command,timeoutMs:config.maxOperationDurationMs}},
         ()=>runBash(config,guard,workspace,String(task.command??""),{timeoutMs:config.maxOperationDurationMs}),
-        (result)=>({durationMs:result.durationMs,exitCode:result.exitCode,reason:result.terminationReason})
+        (result)=>({durationMs:result.durationMs,exitCode:result.exitCode,reason:result.terminationReason,terminationReason:result.terminationReason,signal:result.signal,exitObserved:result.exitObserved,cleanupUnverified:result.cleanupUnverified})
       );
       const result=execution.result;
       if(!result) return replayedVerification(execution.receipt,"command");
-      return {ok:result.exitCode===0&&result.terminationReason==="normal",summary:`exit ${result.exitCode}; ${result.terminationReason}`,operationId:execution.receipt.id,durationMs:result.durationMs,exitCode:result.exitCode,...(result.safetyAdvisories?{safetyAdvisories:result.safetyAdvisories}:{})};
+      return {ok:verifiedNormalExit(result),summary:result.exitObserved&&!result.cleanupUnverified?`exit ${result.exitCode}; ${result.terminationReason}`:`exit or cleanup unverified; ${result.terminationReason}; reconcile before retrying`,operationId:execution.receipt.id,durationMs:result.durationMs,exitCode:result.exitCode,...(result.safetyAdvisories?{safetyAdvisories:result.safetyAdvisories}:{})};
     }
     const execution=await operations.execute(
       {kind:"goal_task_check",idempotencyKey:`${goal.id}:${task.id}`,intent:{checkId:task.checkId,timeoutMs:config.maxOperationDurationMs}},
       ()=>runChecks({config,guard,workspace,checkIds:[String(task.checkId??"")],timeoutMs:config.maxOperationDurationMs}),
-      (result)=>({items:result.results.length,durationMs:result.results.reduce((sum,item)=>sum+item.durationMs,0),exitCode:result.results[0]?.exitCode??null,reason:result.results[0]?.terminationReason,note:result.ok&&result.complete&&result.results.length===1?"goal-check-passed":"goal-check-failed"})
+      (result)=>({items:result.results.length,durationMs:result.results.reduce((sum,item)=>sum+item.durationMs,0),exitCode:result.results[0]?.exitCode??null,reason:result.results[0]?.terminationReason,terminationReason:result.results[0]?.terminationReason,signal:result.results[0]?.signal,exitObserved:result.results[0]?.exitObserved,cleanupUnverified:result.results[0]?.cleanupUnverified,note:result.ok&&result.complete&&result.results.length===1?"goal-check-passed":"goal-check-failed"})
     );
     const result=execution.result;
     if(!result) return replayedVerification(execution.receipt,"check");
-    return {ok:result.ok,summary:result.ok?"check passed":"check failed",operationId:execution.receipt.id,durationMs:Date.now()-started,exitCode:result.results[0]?.exitCode??null,...(result.results[0]?.safetyAdvisories?{safetyAdvisories:result.results[0].safetyAdvisories}:{})};
+    return {ok:result.ok,summary:!result.complete?"check incomplete; exit or cleanup unverified; reconcile before retrying":result.ok?"check passed":"check failed",operationId:execution.receipt.id,durationMs:Date.now()-started,exitCode:result.results[0]?.exitCode??null,...(result.results[0]?.safetyAdvisories?{safetyAdvisories:result.results[0].safetyAdvisories}:{})};
   };
 }

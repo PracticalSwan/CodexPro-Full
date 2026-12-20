@@ -324,4 +324,26 @@ for (const result of [replay, replaySame]) {
 }
 
 } finally { await client.close(); }
+for(const afterSave of [false,true]){
+  const file='restore-receipt-'+afterSave+'.txt';
+  await fs.writeFile(path.join(root,file),'before\n');
+  const captured=await createMutationCheckpoint({config,guard,workspace,store,paths:[file]});
+  await fs.writeFile(path.join(root,file),'after\n');
+  await finalizeMutationCheckpoint({config,guard,workspace,store,checkpointId:captured.id});
+  const complete=operationManager.complete.bind(operationManager);
+  let id;
+  try{
+    operationManager.complete=async(operationId,summary)=>{
+      id=operationId;
+      if(afterSave)await complete(operationId,summary);
+      throw new Error('fixture receipt save interrupted');
+    };
+    await assert.rejects(()=>restoreCheckpoint({config,guard,workspace,store,operationManager,checkpointId:captured.id}),/was applied, but its receipt could not be completed/i);
+  }finally{operationManager.complete=complete;}
+  assert.equal(await fs.readFile(path.join(root,file),'utf8'),'before\n');
+  assert.equal((await operationManager.status(id)).state,afterSave?'completed':'started');
+  assert.equal((await store.get(workspace.id,captured.id)).state,'restored');
+  if(!afterSave)await complete(id,{note:'fixture reconciliation'});
+}
+console.log('[checkpoints] verified restore survives pre/post receipt-save interruption');
 console.log('checkpoints smoke passed');

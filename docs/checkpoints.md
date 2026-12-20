@@ -18,6 +18,8 @@ Use the `restore_checkpoint` MCP tool with the checkpoint id returned by the ori
 
 If the recorded post-image check detects a change, restore refuses before modifying any file. Historical checkpoints without individual file and parent evidence are not automatic restore authority. The subsequent restore writes are sequential, not a filesystem transaction. Each target is revalidated immediately before its write or deletion. A failed receipt identifies verified restored paths and any uncertain attempted path; a partially restored checkpoint is not marked restored. An I/O failure or external same-user race can interrupt recovery; inspect the operation receipt and current file state before retrying.
 
+Write/edit/patch captures are bound to their operation ID. Restore re-observes the complete restored scope within its aggregate byte budget before marking completion. A later checkpoint or receipt persistence failure preserves verified native effects and reports uncertainty; do not assume the original mutation did not occur. Inspect the current files, checkpoint and operation receipt before attempting further recovery.
+
 ### Recovery example
 
 After an authorized file mutation, retain its `operation_id` and returned `checkpoint_id`. If the operation was applied but the user requests rollback, inspect current status/diff and the receipt, then call `restore_checkpoint` with `{"checkpoint_id":"chk_ID_FROM_MUTATION"}` and the correct workspace ID. The ID is a placeholder; use the actual returned ID.

@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { captureStartIdentity, processIsGone, processStartIdentity } from "../processIdentity.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { redactSensitiveText } from "../redact.js";
@@ -11,6 +12,9 @@ import { filterDisabledHooks } from "./types.js";
 import type { HookCommand, HookEvent, HookRequest, HookRunResult } from "./types.js";
 
 const stagedCommitSafetyScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../scripts/check-staged-commit.mjs");
+
+// Interrupted children remain quarantined until their actual exit event.
+const interruptedHooks = new Map<string, Set<ChildProcess>>();
 
 function isManagedStagedCommitCommand(command: HookCommand): boolean {
   const executable = path.basename(command.command).toLowerCase();
@@ -41,7 +45,11 @@ async function runOne(event: HookEvent, root: string, command: HookCommand, requ
     let stderr = "";
     let observed = 0;
     let settled = false;
-    let outputLimited = false;
+    let interruption: string | undefined;
+    let cleanupReason: string | undefined;
+    let exitObserved = false;
+    let timer: NodeJS.Timeout | undefined;
+    let grace: NodeJS.Timeout | undefined;
     const child = spawn(command.command, command.args, {
       cwd: root,
       env: safeEnvironment(event),
@@ -50,45 +58,96 @@ async function runOne(event: HookEvent, root: string, command: HookCommand, requ
       windowsHide: true,
       detached: process.platform !== "win32"
     });
+    const pid = child.pid;
+    // The spawn-time capture retries in the background (transient probe
+    // failures are normal under load); the interrupt path below additionally
+    // resolves the identity with a bounded wait before refusing termination.
+    const identityState: { identity?: string | null } = {};
+    if (pid) captureStartIdentity(pid, identityState);
+    const resolveIdentity = async (): Promise<string | null> => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (identityState.identity) return identityState.identity;
+        const value = pid ? processStartIdentity(pid) : null;
+        if (value) { identityState.identity = value; return value; }
+        if (!pid || processIsGone(pid)) return null;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      return identityState.identity ?? null;
+    };
     const finish = (exitCode: number | null, reason?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
+      const cleanupUnverified = !!pid && !exitObserved;
       let status: HookRunResult["status"] = "allowed";
       if (event === "before_tool" && exitCode === 2) status = "blocked";
-      else if (exitCode !== 0 || outputLimited || reason) status = "warning";
-      const message = boundedMessage(stdout, stderr) ?? reason;
-      resolve({ event, status, exitCode, ...(message ? { message } : {}) });
+      else if (exitCode !== 0 || reason || cleanupUnverified) status = "warning";
+      const message = [reason, cleanupReason, cleanupUnverified ? "Hook child exit was not verified." : undefined, boundedMessage(stdout, stderr)].filter(Boolean).join(" | ").slice(0, 2_000);
+      resolve({ event, status, exitCode, exitObserved, ...(cleanupUnverified ? { cleanupUnverified: true } : {}), ...(message ? { message } : {}) });
     };
-    const stopOwnedHook = () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        try { terminateHostProcessTree(child, "SIGKILL"); } catch { child.kill("SIGKILL"); }
-      }
+    const release = () => {
+      const pending = interruptedHooks.get(root);
+      pending?.delete(child);
+      if (pending?.size === 0) interruptedHooks.delete(root);
+    };
+    const interrupt = (reason: string) => {
+      if (interruption || settled) return;
+      interruption = reason;
+      clearTimeout(timer);
+      void (async () => {
+        if (!exitObserved && pid) {
+          const pending = interruptedHooks.get(root) ?? new Set();
+          pending.add(child);
+          interruptedHooks.set(root, pending);
+          const identity = await resolveIdentity();
+          // The child may have exited while the identity was being resolved;
+          // its exit path has already finished the result in that case.
+          if (settled) return;
+          if (identity && child.pid === pid && child.exitCode === null && child.signalCode === null && processStartIdentity(pid) === identity) {
+            try { terminateHostProcessTree(child, "SIGKILL"); }
+            catch { cleanupReason = "Hook termination request failed."; }
+          } else cleanupReason = "Hook termination refused: live spawn identity could not be verified.";
+        }
+        if (exitObserved) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode, interruption);
+        } else {
+          grace = setTimeout(() => finish(null, interruption), 5_000);
+        }
+      })();
     };
     const collect = (kind: "stdout" | "stderr", chunk: Buffer) => {
+      if (settled || interruption) return;
       observed += chunk.length;
       if (observed > maxOutputBytes) {
-        outputLimited = true;
-        stopOwnedHook();
+        interrupt(`Hook output exceeded ${maxOutputBytes} bytes.`);
         return;
       }
       if (kind === "stdout") stdout += chunk.toString("utf8"); else stderr += chunk.toString("utf8");
     };
     child.stdout?.on("data", (chunk: Buffer) => collect("stdout", chunk));
     child.stderr?.on("data", (chunk: Buffer) => collect("stderr", chunk));
-    // Short-lived hooks can close stdin before the parent finishes writing JSON.
-    // Preserve the actual child exit status (especially blocking exit code 2)
-    // rather than crashing the server on an unhandled broken pipe.
     child.stdin?.on("error", (error: NodeJS.ErrnoException) => {
       if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") return;
-      finish(null, redactSensitiveText(error.message).slice(0, 500));
+      interrupt(redactSensitiveText(error.message).slice(0, 500));
     });
-    child.once("error", (error) => finish(null, redactSensitiveText(error.message).slice(0, 500)));
-    child.once("close", (code) => finish(code, outputLimited ? `Hook output exceeded ${maxOutputBytes} bytes.` : undefined));
-    const timer = setTimeout(() => {
-      stopOwnedHook();
-      finish(null, `Hook timed out after ${timeoutMs} ms.`);
-    }, timeoutMs);
+    child.on("error", (error) => {
+      if (!pid) finish(null, redactSensitiveText(error.message).slice(0, 500));
+      else interrupt(redactSensitiveText(error.message).slice(0, 500));
+    });
+    child.once("exit", (code) => {
+      exitObserved = true;
+      release();
+      if (interruption) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code, interruption);
+      }
+    });
+    child.once("close", (code) => finish(code, interruption));
+    timer = setTimeout(() => interrupt(`Hook timed out after ${timeoutMs} ms.`), timeoutMs);
     timer.unref();
     child.stdin?.end(input + "\n");
   });
@@ -106,7 +165,7 @@ async function runGlobalStagedCommitHook(event: HookEvent, request: HookRequest)
   try { result = await runOne(event, request.root, { command: process.execPath, args: [stagedCommitSafetyScript], timeoutMs: 5_000 }, request); }
   catch { return { event, status: "blocked", exitCode: 2, message: "Global staged-commit safety hook could not execute." }; }
   if (result.status === "allowed") return result;
-  return { ...result, status: "blocked", exitCode: result.exitCode ?? 2, message: result.message ?? "Global staged-commit safety hook failed closed." };
+  return { ...result, status: "blocked", message: result.message ?? "Global staged-commit safety hook failed closed." };
 }
 
 /**
@@ -120,6 +179,7 @@ function hookOverridesForWorkspace(root: string): Record<string, boolean> {
 }
 
 export async function runHooks(event: HookEvent, request: HookRequest): Promise<HookRunResult[]> {
+  if (interruptedHooks.has(request.root)) return [{ event, status: "blocked", exitCode: null, exitObserved: false, cleanupUnverified: true, message: "An interrupted hook has not exited; reconcile before continuing." }];
   const globalResult = await runGlobalStagedCommitHook(event, request);
   if (globalResult?.status === "blocked") return [globalResult];
   const results: HookRunResult[] = globalResult ? [globalResult] : [];
@@ -148,9 +208,13 @@ export async function runHooks(event: HookEvent, request: HookRequest): Promise<
       results.push({ event, status: "skipped", exitCode: null, message: "Project hook configuration or trust changed before execution." });
       break;
     }
+    if (interruptedHooks.has(request.root)) {
+      results.push({ event, status: "blocked", exitCode: null, exitObserved: false, cleanupUnverified: true, message: "An interrupted hook has not exited; reconcile before continuing." });
+      break;
+    }
     const result = await runOne(event, request.root, command, request);
     results.push(result);
-    if (result.status === "blocked") break;
+    if (result.status === "blocked" || result.cleanupUnverified) break;
   }
   return results;
 }

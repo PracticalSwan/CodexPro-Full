@@ -30,7 +30,7 @@ await put('cycle.json', JSON.stringify({$ref:'#/$defs/cycle',$defs:{cycle:{$ref:
 await put('private.json', JSON.stringify({const:'fixture@example.invalid'}));
 await put('openapi.json', JSON.stringify({openapi:'3.1.0',paths:{'/feedback':{post:{responses:{'200':{content:{'application/json':{schema}}}}}}}}));
 git('init','-q'); git('config','user.name','Fixture'); git('config','user.email','fixture@example.invalid'); git('add','.'); git('commit','-qm','fixture');
-const transport = new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',root,'--allow-root',root,'--tool-mode','full','--bash','full','--write','workspace'],env:{...process.env,CODEXPRO_HOME:home,CODEXPRO_ALLOW_NO_HTTP_TOKEN:'1'}});
+const transport = new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',root,'--allow-root',root,'--tool-mode','full','--bash','full','--write','workspace'],env:{...process.env,CODEXPRO_HOME:home,CODEXPRO_OPERATION_DIR:path.join(home,'operations'),CODEXPRO_ALLOW_NO_HTTP_TOKEN:'1'}});
 const client = new Client({name:'testing-labs-smoke',version:'1'});
 try {
   await client.connect(transport);
@@ -55,7 +55,22 @@ try {
     await fs.writeFile(path.join(artifact.path,'fixture.txt'),'owned fixture',{flag:'wx'});
     const preview = await call('scratch_artifact',{action:'preview',artifact_id:artifact.id});
     assert.equal(preview.structuredContent.files,1);
-    assert.equal((await call('scratch_artifact',{action:'remove',artifact_id:'scratch_00000000-0000-0000-0000-000000000000'})).isError,true);
+    const unknownId = 'scratch_00000000-0000-0000-0000-000000000000';
+    assert.equal((await call('scratch_artifact',{action:'remove',artifact_id:unknownId})).isError,true);
+    const { OperationStore } = await import('../dist/operations/store.js');
+    const operations = new OperationStore({baseDir:path.join(home,'operations')});
+    const failed = (await operations.list(ws, true)).find(receipt => receipt.kind === 'scratch_remove' && receipt.state === 'failed');
+    assert.ok(failed, 'failed scratch removal must have durable evidence');
+    const status = await call('operation_status',{operation_id:failed.id});
+    assert.notEqual(status.isError,true);
+    assert.equal(status.structuredContent.operation.state,'failed');
+    assert.ok(status.structuredContent.operation.summary?.note?.includes(unknownId), 'failed removal receipt must correlate the requested ID');
+    assert.equal(status.structuredContent.scratch_recovery.receipt_is_authority,false);
+    assert.equal(status.structuredContent.scratch_recovery.reconciliation_required,true);
+    const creationStatus = await call('operation_status',{operation_id:artifact.operation.id});
+    assert.equal(creationStatus.structuredContent.scratch_recovery.receipt_is_authority,false);
+    assert.equal(creationStatus.structuredContent.scratch_recovery.reconciliation_required,false);
+    assert.equal(await fs.readFile(path.join(artifact.path,'fixture.txt'),'utf8'),'owned fixture');
     const removed = await call('scratch_artifact',{action:'remove',artifact_id:artifact.id});
     assert.equal(removed.structuredContent.removed,true);
     await assert.rejects(fs.lstat(artifact.path),{code:'ENOENT'});

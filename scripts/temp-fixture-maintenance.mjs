@@ -1,84 +1,95 @@
-// Standalone maintenance helper for exact, identity-verified removal of task-owned
-// codexpro fixture directories under the canonical OS temporary directory.
-//
-// Every explicitly passed absolute path is validated before anything is touched:
-// it must be absolute, inside the canonical temporary directory, carry a
-// `codexpro-` prefixed name, and be a real non-link directory whose native
-// realpath equals the input. Only then is its filesystem identity recorded and
-// the directory removed with rmSync, which unlinks contained links without
-// following them, so a link's outside target always survives. Nothing is ever
-// scanned, aged, or removed by name or prefix pattern alone: an input failing any
-// check is refused and reported, and the process exits 1 if anything was refused
-// or failed.
+// Read-only recovery inspection for an explicitly identified temporary candidate.
+// A matching name or current filesystem identity never establishes ownership,
+// restores a scratch receipt, or authorizes retirement/deletion.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isFullyQualifiedNativePath } from "./native-path.mjs";
 
-const equalPath = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+const MAX_ENTRIES = 20_000;
+const MAX_MS = 20_000;
 const namePattern = /^codexpro-[A-Za-z0-9-]+$/;
-
-const inputs = process.argv.slice(2);
-if (inputs.length === 0) {
-  console.error("usage: node scripts/temp-fixture-maintenance.mjs <absolute path> [<absolute path> ...]");
+const [action, input, ...extra] = process.argv.slice(2);
+if (action !== "--inspect" || !input || extra.length) {
+  console.error("[fixture-maintenance] refused=explicit --inspect <absolute path> required; removal requires independent reviewed recovery.");
   process.exit(1);
 }
 
-let tempRoot;
+const sameObject = (a, b) => a.dev === b.dev && a.ino === b.ino && a.birthtimeNs === b.birthtimeNs &&
+  a.isDirectory() === b.isDirectory();
+const sameSnapshot = (a, b) => sameObject(a, b) && a.size === b.size &&
+  a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.nlink === b.nlink;
+const deadline = Date.now() + MAX_MS;
+const checkBudget = () => {
+  if (Date.now() > deadline) throw new Error("inventory time limit exceeded");
+};
+function ordinary(absolute) {
+  checkBudget();
+  const before = fs.lstatSync(absolute, { bigint: true });
+  if (before.isSymbolicLink() || before.ino === 0n ||
+      (!before.isDirectory() && (!before.isFile() || before.nlink !== 1n))) {
+    throw new Error("link, hardlink or unsupported filesystem entry");
+  }
+  if (fs.realpathSync.native(absolute) !== absolute) throw new Error("linked or noncanonical path");
+  const after = fs.lstatSync(absolute, { bigint: true });
+  if (after.isSymbolicLink() || !sameSnapshot(before, after)) throw new Error("filesystem identity or metadata changed");
+  return after;
+}
+
 try {
-  tempRoot = fs.realpathSync.native(os.tmpdir());
-  const tempStat = fs.lstatSync(tempRoot, { bigint: true });
-  if (!tempStat.isDirectory() || tempStat.isSymbolicLink() || tempStat.ino === 0n) {
-    throw new Error("temporary root is not a plain directory with a filesystem identity");
+  if (!isFullyQualifiedNativePath(input) || path.resolve(input) !== input) throw new Error("exact absolute native path required");
+  const tempRoot = fs.realpathSync.native(os.tmpdir());
+  const rootPin = ordinary(tempRoot);
+  if (!rootPin.isDirectory()) throw new Error("temporary root is not a directory");
+  const relative = path.relative(tempRoot, input);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    throw new Error("candidate is outside the canonical temporary directory");
   }
+  if (!namePattern.test(path.basename(input))) throw new Error("name is not a temporary fixture candidate");
+  const ancestors = [];
+  for (let parent = path.dirname(input); parent !== tempRoot; parent = path.dirname(parent)) {
+    // Strict spelling prevents case-folded containment from substituting an ancestor.
+    if (parent === path.dirname(parent)) throw new Error("candidate ancestor is not canonical");
+    const pin = ordinary(parent);
+    if (!pin.isDirectory() || pin.dev !== rootPin.dev) throw new Error("unsupported ancestor or filesystem boundary");
+    ancestors.push([parent, pin]);
+  }
+
+  let files = 0, bytes = 0n;
+  const observed = [], pending = [input];
+  while (pending.length) {
+    checkBudget();
+    if (observed.length + pending.length > MAX_ENTRIES) throw new Error("inventory entry limit exceeded");
+    const absolute = pending.pop();
+    const pin = ordinary(absolute);
+    if (pin.dev !== rootPin.dev || (absolute === input && !pin.isDirectory())) {
+      throw new Error("unsupported candidate or filesystem boundary");
+    }
+    observed.push([absolute, pin]);
+    if (!pin.isDirectory()) { files++; bytes += pin.size; continue; }
+    const dir = fs.opendirSync(absolute);
+    try {
+      for (let child; (child = dir.readSync()) !== null;) {
+        checkBudget();
+        if (observed.length + pending.length >= MAX_ENTRIES) throw new Error("inventory entry limit exceeded");
+        pending.push(path.join(absolute, child.name));
+      }
+    } finally { dir.closeSync(); }
+  }
+  for (const [absolute, pin] of observed) {
+    if (!sameSnapshot(pin, ordinary(absolute))) throw new Error("inventory changed during inspection");
+  }
+  for (const [absolute, pin] of ancestors) {
+    if (!sameObject(pin, ordinary(absolute))) throw new Error("ancestor identity changed");
+  }
+  if (!sameObject(rootPin, ordinary(tempRoot))) throw new Error("temporary root identity changed");
+  checkBudget();
+  console.log(JSON.stringify({
+    path: input, ownership: "unverified", mutation_authority: false,
+    native_inventory_complete: false, entries: observed.length, files, ordinary_bytes: String(bytes),
+    note: "Read-only ordinary inventory; no receipt or approval issued. Native streams and all reparse tags are not certified."
+  }));
 } catch (error) {
-  console.error(`[fixture-maintenance] environment refused: ${error instanceof Error ? error.message : String(error)}`);
-  process.exit(1);
+  console.error("[fixture-maintenance] refused=" + (error instanceof Error ? error.message : String(error)));
+  process.exitCode = 1;
 }
-
-function isInsideTempRoot(candidate) {
-  const rel = path.relative(tempRoot, candidate);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-let removed = 0;
-let refused = 0;
-let failed = 0;
-for (const input of inputs) {
-  let target = null;
-  let identity = null;
-  try {
-    if (!path.isAbsolute(input)) throw new Error("path is not absolute");
-    target = path.resolve(input);
-    if (!isInsideTempRoot(target)) throw new Error("path is not inside the canonical temporary directory");
-    if (!namePattern.test(path.basename(target))) throw new Error("name does not match the codexpro- fixture pattern");
-    let stat;
-    try { stat = fs.lstatSync(target, { bigint: true }); } catch (error) {
-      if (error?.code === "ENOENT") throw new Error("path does not exist");
-      throw error;
-    }
-    if (stat.isSymbolicLink()) throw new Error("path is a symbolic link or junction");
-    if (!stat.isDirectory()) throw new Error("path is not a directory");
-    if (stat.ino === 0n) throw new Error("path has no filesystem identity");
-    if (!equalPath(fs.realpathSync.native(target), target)) throw new Error("path is linked or noncanonical");
-    identity = { dev: stat.dev, ino: stat.ino, birth: stat.birthtimeNs };
-    // Recursive removal unlinks links without following them: the link itself is
-    // removed, not its target.
-    fs.rmSync(target, { recursive: true, force: true, maxRetries: 20, retryDelay: 150 });
-    if (fs.existsSync(target) || fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined) {
-      throw new Error("target still present after removal");
-    }
-    removed += 1;
-    console.log(`[fixture-maintenance] removed=${target} dev=${identity.dev} ino=${identity.ino} birth=${identity.birth}`);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (identity === null) {
-      refused += 1;
-      console.log(`[fixture-maintenance] refused=${target ?? input} reason=${message}`);
-    } else {
-      failed += 1;
-      console.log(`[fixture-maintenance] failed=${target} reason=${message}`);
-    }
-  }
-}
-console.log(`[fixture-maintenance] done removed=${removed} refused=${refused} failed=${failed}`);
-process.exitCode = refused + failed > 0 ? 1 : 0;

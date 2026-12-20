@@ -28,6 +28,11 @@ export function saveOpenAiRuntimeKey(homeDir, secret) {
   if (!value) throw new Error('OpenAI runtime API key cannot be empty.');
   const filePath = openAiRuntimeKeyFile(homeDir);
   const dir = path.dirname(filePath);
+  // A reparse point at the secrets-directory level would redirect the
+  // protected location; refuse instead of writing through the link.
+  let dirStat = null;
+  try { dirStat = fs.lstatSync(dir); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  if (dirStat?.isSymbolicLink()) throw new Error(`Refusing to save through a non-regular secrets directory: ${dir}`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (process.platform === 'win32') hardenWindowsSecretPath(dir, true);
   else fs.chmodSync(dir, 0o700);
@@ -37,7 +42,7 @@ export function saveOpenAiRuntimeKey(homeDir, secret) {
     fs.writeFileSync(tmp, `${value}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     if (process.platform === 'win32') hardenWindowsSecretPath(tmp, false);
     else fs.chmodSync(tmp, 0o600);
-    if (process.platform === 'win32') fs.rmSync(filePath, { force: true });
+    // Replace without deleting first; a refused rename preserves the old value.
     fs.renameSync(tmp, filePath);
     if (process.platform === 'win32') hardenWindowsSecretPath(filePath, false);
   } finally {
@@ -121,6 +126,17 @@ export function resolveOpenAiRuntimeKey(homeDir, env = process.env) {
   }
 
   const filePath = openAiRuntimeKeyFile(homeDir);
+  const secretsDir = path.dirname(filePath);
+  try {
+    // The directory itself must be the real protected location, not a link.
+    const dirStat = fs.lstatSync(secretsDir);
+    if (dirStat.isSymbolicLink()) return { reference: '', description: `refusing non-regular secrets directory: ${secretsDir}` };
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return { reference: '', description: 'run codexpro openai-key save once' };
+    }
+    return { reference: '', description: error instanceof Error ? error.message : String(error) };
+  }
   try {
     const stat = fs.lstatSync(filePath);
     if (!stat.isFile() || stat.isSymbolicLink()) {

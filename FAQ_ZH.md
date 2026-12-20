@@ -8,6 +8,10 @@
 
 需要账号及工作区具备自定义 MCP 权限。参见 [OpenAI 连接指南](https://developers.openai.com/plugins/deploy/connect-chatgpt)。CodexPro Full 不会解锁模型或绕过使用限制。
 
+### CodexPro Full 支持哪些客户端？
+
+ChatGPT（通过 OpenAI Secure MCP Tunnel）、Claude Desktop 和 ZCode（均通过本地 stdio 配置连接）。Grok 与 Gemini 为未来目标，目前并非受支持的客户端。
+
 ### 支持哪些 Node.js 版本？如何升级旧版？
 
 必须使用 Node.js 22 或更高版本，推荐 Node.js 24 LTS。启动旧版自动更新器前先升级 Node.js。参见[迁移步骤](GETTING_STARTED.md#nodejs-compatibility-migration)。

@@ -8,6 +8,10 @@
 
 You need custom MCP access in your account and workspace. Check [OpenAI's connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt). CodexPro Full does not unlock models or bypass limits.
 
+### Which clients does CodexPro Full support?
+
+ChatGPT (through the OpenAI Secure MCP Tunnel), Claude Desktop and ZCode (both through local stdio configuration). Grok and Gemini are future targets, not supported clients today.
+
 ### Which Node.js versions are supported, and how do I upgrade an old installation?
 
 Node.js 22+ is required; Node.js 24 LTS is recommended. Upgrade Node before launching an old automatic updater. Follow [migration steps](GETTING_STARTED.md#nodejs-compatibility-migration).

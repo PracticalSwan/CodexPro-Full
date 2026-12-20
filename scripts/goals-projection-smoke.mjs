@@ -20,7 +20,7 @@ let projectionFinished=false;
 // Detached worker startup and state-store retries can take longer on hosted Windows.
 // Wait for observed state, never assume completion or remove an active worktree.
 async function awaitReviewBoundary(store,id,label) {
-  const deadline=Date.now()+30000;
+  const deadline=Date.now()+60000;
   let record;
   do {
     record=await store.require(id);
@@ -28,6 +28,23 @@ async function awaitReviewBoundary(store,id,label) {
     if(Date.now()>=deadline) break;
     await new Promise(resolve=>setTimeout(resolve,100));
   } while(true);
+  if(record.state!=="awaiting_review"){
+    // A detached worker that died or never claimed is otherwise invisible
+    // (stdio is ignored): dump the durable evidence so the CI log alone
+    // shows whether the worker started, claimed, or never spawned.
+    let evidence="";
+    try{ evidence+=` schedulerClaim=${(await fs.readFile(path.join(goalBase,"locks",`${id}.scheduler.lock`),"utf8")).slice(0,600)}`; }
+    catch(error){ evidence+=` schedulerClaim read failed: ${error.code??error.message}`; }
+    try{ evidence+=` workerError=${(await fs.readFile(path.join(goalBase,"runtime",`${id}.worker-error.json`),"utf8")).slice(0,500)}`; }
+    catch{ /* no startup failure recorded */ }
+    try{ evidence+=` runtime=${(await fs.readFile(path.join(goalBase,"runtime",`${id}.json`),"utf8")).slice(0,600)}`; }
+    catch(error){ evidence+=` runtime read failed: ${error.code??error.message}`; }
+    try{ evidence+=` locks=[${(await fs.readdir(path.join(goalBase,"locks"))).join(",")}]`; }
+    catch(error){ evidence+=` locks read failed: ${error.code??error.message}`; }
+    try{ const wt=await fs.stat(path.join(goalBase,"worktrees",id)); evidence+=` worktree=${wt.isDirectory()?"present":"other"}`; }
+    catch(error){ evidence+=` worktree=${error.code??error.message}`; }
+    console.error(`[goals-projection] ${label} worker evidence:${evidence}`);
+  }
   assert.equal(record.state,"awaiting_review",`${label}: ${record.error??JSON.stringify({state:record.state,tasks:record.tasks.map(task=>({id:task.id,state:task.state})),schedulerAlive:await store.schedulerOwnerAlive(id)})}`);
   const releaseDeadline=Date.now()+10000;
   while(await store.schedulerOwnerAlive(id)) {

@@ -8,7 +8,8 @@ export function terminateHostProcessTree(child: ChildProcess, signal: NodeJS.Sig
   if (process.platform === "win32") {
     const result = spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
       stdio: "ignore",
-      windowsHide: true
+      windowsHide: true,
+      timeout: 3_000
     });
     if (result.status !== 0) child.kill(signal);
     return;

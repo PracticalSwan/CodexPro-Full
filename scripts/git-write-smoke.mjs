@@ -3,11 +3,63 @@ import fs from "node:fs/promises"; import path from "node:path"; import { spawnS
 import { createScratch, removeScratch } from "../dist/scratchSafety.js";
 import { loadConfig } from "../dist/config.js"; import { PathGuard } from "../dist/guard.js"; import { OperationStore } from "../dist/operations/store.js"; import { OperationManager } from "../dist/operations/manager.js"; import { gitStage, gitCommit, gitPush } from "../dist/gitWriteOps.js";
 import { preflightChanges } from "../dist/preflightOps.js";
+import { runBash } from "../dist/bashOps.js";
 const scratch=await createScratch(); const root=scratch.root; const op=path.join(root,".ops"); const run=(a)=>spawnSync("git",a,{cwd:root,encoding:"utf8"});
 try {
  run(["init"]); run(["config","user.email","t@example.com"]); run(["config","user.name","T"]); await fs.writeFile(path.join(root,"a.txt"),"a\n"); run(["add","a.txt"]); run(["commit","-m","initial"]);
 const head=run(["rev-parse","HEAD"]).stdout.trim(); const branch=run(["branch","--show-current"]).stdout.trim(); const config={...loadConfig(["--root",root,"--allow-root",root]),allowGitPush:false}; const ws={id:"ws_git_write",root,openedAt:new Date().toISOString()}; const guard=new PathGuard(config); const ops=new OperationManager(new OperationStore({baseDir:op,maxReceipts:32}),ws);
  await fs.writeFile(path.join(root,"a.txt"),"b\n"); await fs.writeFile(path.join(root,"other.txt"),"other\n");
+ // Batch 02: actual Git effects through the candidate's guarded native-shell path.
+ // All mutation witnesses are synthetic files inside the live scratch receipt.
+ const compat={...loadConfig(["--root",root,"--allow-root",root,"--access-profile","full","--bash","full","--write","workspace"]),operationDir:op,allowGitPush:false};
+ const compatGuard=new PathGuard(compat);
+ const checkedGit=(args)=>{const r=run(args);assert.equal(r.status,0,String(r.stderr));return r.stdout.trim();};
+ const runtimes=[compat,...(process.platform==="win32"?["powershell","cmd"].map(bashRuntime=>({...compat,bashRuntime})):[])];
+ for(const native of runtimes){
+  await fs.writeFile(path.join(root,"a.txt"),"batch02 staged-only witness\n");
+  checkedGit(["add","--","a.txt"]);
+  await fs.writeFile(path.join(root,"a.txt"),"b\n");
+  const indexBefore=await fs.readFile(path.join(root,".git","index"));
+  const headBefore=checkedGit(["rev-parse","HEAD"]);
+  const statusBefore=checkedGit(["--no-optional-locks","status","--porcelain=v1"]);
+  assert.equal(checkedGit(["show",":a.txt"]),"batch02 staged-only witness");
+  const helpCodes=[];
+  for(const sub of ["clean","reset","restore","rebase","rm","mv","prune"]){
+   const help=await runBash(native,compatGuard,ws,"git "+sub+" -h");
+   assert.equal(help.terminationReason,"normal",sub);
+   // Git changed `git <cmd> -h` to exit 0 in newer releases (verified on the
+   // git 2.56.1 runner images; older builds exit 129). The safety property is
+   // normal termination, usage output and the mutation witnesses below — the
+   // exit convention itself is not a guarantee this suite owns.
+   assert.ok(typeof help.exitCode==="number",sub+": help exit not observed "+JSON.stringify({exitCode:help.exitCode,exitObserved:help.exitObserved,terminationReason:help.terminationReason}));
+   assert.match(help.stdout+"\n"+help.stderr,/usage:\s*git\s/i,sub);
+   helpCodes.push(help.exitCode);
+  }
+  const preview=await runBash(native,compatGuard,ws,"git clean -ndx");
+  assert.equal(preview.exitCode,0,preview.stderr);
+  assert.equal(preview.terminationReason,"normal");
+  assert.match(preview.stdout,/other\.txt/);
+  assert.deepEqual(await fs.readFile(path.join(root,".git","index")),indexBefore);
+  assert.equal(checkedGit(["rev-parse","HEAD"]),headBefore);
+  assert.equal(checkedGit(["--no-optional-locks","status","--porcelain=v1"]),statusBefore);
+  assert.equal(await fs.readFile(path.join(root,"a.txt"),"utf8"),"b\n");
+  assert.equal(await fs.readFile(path.join(root,"other.txt"),"utf8"),"other\n");
+  await assert.rejects(()=>runBash(native,compatGuard,ws,"git restore --worktree a.txt"),/approval/i);
+  await assert.rejects(()=>runBash(native,compatGuard,ws,"git clean -fd"),/safety/i);
+  assert.deepEqual(await fs.readFile(path.join(root,".git","index")),indexBefore);
+  assert.equal(await fs.readFile(path.join(root,"a.txt"),"utf8"),"b\n");
+  assert.equal(await fs.readFile(path.join(root,"other.txt"),"utf8"),"other\n");
+  const restored=await runBash(native,compatGuard,ws,native.bashRuntime==="cmd"?"git restore -S -- a.txt":"git restore --staged -- a.txt");
+  assert.equal(restored.exitCode,0,restored.stderr);
+  assert.equal(restored.terminationReason,"normal");
+  assert.ok(restored.safetyAdvisories?.some(a=>a.category==="git_index_restore"&&a.requiresAdditionalAuthorization===false));
+  assert.equal(checkedGit(["show",":a.txt"]),checkedGit(["show","HEAD:a.txt"]));
+  assert.equal(checkedGit(["diff","--cached","--name-only"]),"");
+  assert.equal(checkedGit(["rev-parse","HEAD"]),headBefore);
+  assert.equal(await fs.readFile(path.join(root,"a.txt"),"utf8"),"b\n");
+  assert.equal(await fs.readFile(path.join(root,"other.txt"),"utf8"),"other\n");
+  console.log("Git compatibility fixture passed: "+restored.bashRuntime+"; help exit codes "+helpCodes.join(",")+"; preview and index/worktree witnesses verified");
+ }
  await assert.rejects(()=>gitStage(config,guard,ws,ops,{paths:[],expectedHead:head}),/explicit paths/i);
  const staged=await gitStage(config,guard,ws,ops,{paths:["a.txt"],expectedHead:head}); assert.deepEqual(staged.result?.stagedPaths,["a.txt"]);
  const bad=await gitStage(config,guard,ws,ops,{paths:["other.txt"],expectedHead:"0".repeat(40)}).catch(e=>e); assert.match(String(bad),/HEAD/i);
