@@ -13,15 +13,22 @@ function hardenWindowsSecretPath(target, directory = false) {
     : spawnSync('whoami', [], { encoding: 'utf8', windowsHide: true }).stdout.trim();
   if (!identity) throw new Error('Could not determine the current Windows user for secret-file ACLs.');
   const access = directory ? '(OI)(CI)F' : 'F';
-  const result = spawnSync('icacls', [
+  const args = [
     target, '/inheritance:r', '/grant:r',
     `${identity}:${access}`,
     `*S-1-5-18:${access}`,
     `*S-1-5-32-544:${access}`
-  ], { encoding: 'utf8', windowsHide: true });
-  if (result.status !== 0) {
-    throw new Error(`Could not restrict secret-file ACLs: ${result.stderr || result.stdout || `exit ${result.status}`}`);
+  ];
+  let result;
+  // Concurrent rotations harden the same directory: icacls can transiently
+  // fail while another process still holds handles on it. Retry once after a
+  // short delay before failing the save; the grant is idempotent.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    result = spawnSync('icacls', args, { encoding: 'utf8', windowsHide: true });
+    if (result.status === 0) return;
   }
+  throw new Error(`Could not restrict secret-file ACLs: ${result.stderr || result.stdout || `exit ${result.status}`}`);
 }
 export function saveOpenAiRuntimeKey(homeDir, secret) {
   const value = String(secret ?? '').trim();

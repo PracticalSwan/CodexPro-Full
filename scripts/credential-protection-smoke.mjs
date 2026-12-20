@@ -268,14 +268,17 @@ try {
       }
     })());
     const rotations = [VALUE_B, VALUE_C].map(value => new Promise(resolve => {
-      const child = spawn(process.execPath, ['--input-type=module', '-e', script, home, value], { stdio: 'ignore' });
-      child.on('exit', (code, signal) => { childrenExit.push({ status: code, signal, error: null }); resolve(code); });
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script, home, value], { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', c => { stderr += c; });
+      child.on('exit', (code, signal) => { childrenExit.push({ status: code, signal, error: null, stderr: stderr.slice(-400) }); resolve(code); });
       child.on('error', () => { childrenExit.push({ status: null, signal: null, error: new Error('rotation child failed to start') }); resolve(null); });
     }));
     const rotationCodes = await Promise.all(rotations);
     reading.value = false;
     await Promise.all(readers);
-    assert(rotationCodes.every(code => code === 0), 'both rotation children must exit cleanly');
+    assert(rotationCodes.every(code => code === 0),
+      'both rotation children must exit cleanly: ' + JSON.stringify(childrenExit.filter(entry => entry.status !== 0)));
     assert(observations.length > 0, 'concurrent readers must have observed the key during rotation');
     for (const observed of observations) {
       if (observed.startsWith('file:')) continue;
