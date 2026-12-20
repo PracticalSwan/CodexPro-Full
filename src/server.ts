@@ -476,7 +476,7 @@ function registerWrappedToolCompat(
   options: Record<string, unknown>,
   handler: (args: any, extra?: { signal?: AbortSignal }) => Promise<any> | any
 ): void {
-  const wrapped = async (args: any, extra?: { signal?: AbortSignal; mcpReq?: { id?: string | number } }) => {
+  const wrapped = async (args: any, extra?: { signal?: AbortSignal; mcpReq?: { id?: string | number; signal?: AbortSignal } }) => {
     const started = Date.now();
     const releaseTool = activeToolByServer.get(server as object)?.();
     const telemetry = telemetryByServer.get(server as object);
@@ -484,12 +484,24 @@ function registerWrappedToolCompat(
     telemetry?.record({ stage: "dispatch", status: "ok", tool: name, backend: "mcp_tool" });
     // Own abort controller keyed by the JSON-RPC request id: the transport
     // interceptor for notifications/cancelled aborts it (see wireToolCancellation).
+    // Cancellation: the SDK aborts a per-request signal when the client sends
+    // notifications/cancelled (Protocol._oncancel). Where that signal surfaces
+    // depends on the negotiated era: `extra.signal` on the 2025-era HTTP path,
+    // `extra.mcpReq.signal` on the 2026-era dispatch — prefer whichever is
+    // present; a server-owned fallback controller keyed by the request id
+    // covers paths where neither is exposed (the transport interceptor aborts
+    // it — see wireToolCancellation).
     const requestId = extra?.mcpReq?.id;
+    const sdkSignal = extra?.signal instanceof AbortSignal
+      ? extra.signal
+      : extra?.mcpReq?.signal instanceof AbortSignal ? extra.mcpReq.signal : undefined;
+    if (process.env.CODEXPRO_TRACE_CANCEL) console.error(`[trace-tool] ${name} requestId=${String(requestId)} extraKeys=[${extra ? Object.keys(extra).join(",") : "none"}] signal=${extra?.signal instanceof AbortSignal ? "abortsignal" : String(extra?.signal ?? "none")} mcpReqSignal=${extra?.mcpReq?.signal instanceof AbortSignal ? "abortsignal" : String(extra?.mcpReq?.signal ?? "none")}`);
     const abortController = new AbortController();
     const controllers = toolAbortControllersByServer.get(server as object);
-    if (typeof requestId !== "undefined" && controllers) controllers.set(String(requestId), abortController);
+    if (typeof requestId !== "undefined" && controllers && !sdkSignal) controllers.set(String(requestId), abortController);
+    const executionSignal = sdkSignal ?? abortController.signal;
     try {
-      const original = tagToolResult(await handler(args ?? {}, { signal: abortController.signal }), name, options);
+      const original = tagToolResult(await handler(args ?? {}, { signal: executionSignal }), name, options);
       const originalBytes = Buffer.byteLength(JSON.stringify(original ?? {}), "utf8");
       const budget = resultBudgetByServer.get(server as object);
       const result = budget ? boundSerializedResult(original, name, options, budget, originalBytes) : original;

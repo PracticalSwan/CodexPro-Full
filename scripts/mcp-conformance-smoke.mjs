@@ -60,6 +60,7 @@ function baseEnv(root, extra = {}) {
     CODEXPRO_TOOL_MODE: "full",
     CODEXPRO_BASH_MODE: "full",
     CODEXPRO_WRITE_MODE: "workspace",
+    CODEXPRO_TRACE_CANCEL: "1",
     CODEXPRO_CODEX_SESSIONS: "off",
     CODEX_HOME: `${root}/codex`,
     CODEXPRO_CODEX_DIR: `${root}/codex`,
@@ -337,12 +338,12 @@ const main = async () => {
       record("http", "invalid_params", response.body?.error ? `code ${response.body.error.code}` : "isError result");
     });
 
-    await conformanceCase("cancellation", async () => {
+    await conformanceCase("cancellation_accepted", async () => {
       const response = await client.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 999999 } }, session);
       assert.ok([202, 200].includes(response.status), `a cancellation notification must be accepted on a live session, got ${response.status}`);
       const healthy = await client.post({ jsonrpc: "2.0", id: 6, method: "tools/list", params: {} }, session);
       assert.equal(healthy.status, 200, "server stays healthy after cancellation traffic");
-      record("http", "cancellation", "notifications/cancelled accepted; server healthy");
+      record("http", "cancellation_accepted", "notifications/cancelled accepted; server healthy");
     });
 
     await conformanceCase("malformed_json", async () => {
@@ -371,6 +372,43 @@ const main = async () => {
         assert.ok(response.body.result?.structuredContent, "each concurrent invocation returns structured evidence");
       }
       record("http", "concurrent_sessions", "3 parallel sessions completed discovery+invocation");
+    });
+
+    await conformanceCase("cancellation", async () => {
+      // Streamable HTTP proof, mirroring the stdio case: the verifiable truth
+      // is server-side — the running child must terminate and its durable
+      // receipt must record the cancelled termination. A client that never
+      // delivers notifications/cancelled (as observed for the ChatGPT tunnel)
+      // gets none of this; the command runs to completion with a truthful
+      // receipt instead.
+      const caseStartedMs = Date.now();
+      const callStarted = Date.now();
+      const callPromise = client.post({ jsonrpc: "2.0", id: 91, method: "tools/call", params: { name: "bash", arguments: { command: "sleep 20", timeout_ms: 30000 } } }, session);
+      callPromise.catch(() => { /* a cancelled request may or may not answer */ });
+      await delay(300);
+      const cancelled = await client.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 91, reason: "conformance cancellation" } }, session);
+      assert.ok([202, 200].includes(cancelled.status), `the cancellation notification must be accepted on HTTP, got ${cancelled.status}`);
+      const receiptDeadline = Date.now() + 10000;
+      let receiptFile = null;
+      const walk = (dir) => {
+        for (const entry of fsSync.readdirSync(dir, { withFileTypes: true })) {
+          const p = path.join(dir, entry.name);
+          if (entry.isDirectory()) walk(p);
+          else if (receiptFile === null && fsSync.statSync(p).mtimeMs > caseStartedMs - 1000) {
+            let text = "";
+            try { text = fsSync.readFileSync(p, "utf8"); } catch { continue; }
+            if (/"terminationReason":\s*"cancelled"/.test(text)) receiptFile = p;
+          }
+        }
+      };
+      while (Date.now() < receiptDeadline && receiptFile === null) {
+        await delay(250);
+        walk(path.join(root, "operation"));
+      }
+      assert.ok(receiptFile, `a cancelled HTTP bash command must record a cancelled termination within 10 s (trace: ${httpStderr.split("\n").filter(l => l.includes("trace-cancel")).join(" | ") || "none"})`);
+      const healthy = await client.post({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} }, session);
+      assert.equal(healthy.status, 200, "server stays healthy after cancellation traffic");
+      record("http", "cancellation", `child terminated with a cancelled receipt after ${Date.now() - callStarted}ms (receipt ${path.basename(receiptFile)})`);
     });
 
     await conformanceCase("session_recovery", async () => {
