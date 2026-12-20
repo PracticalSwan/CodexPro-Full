@@ -76,6 +76,24 @@ try {
     assert.equal(result.stdout.trim(), release.version, `${command} reported the wrong version.`);
   }
 
+  // npm's cmd-shim only generates node-invoking Windows shims for targets it
+  // recognizes as JavaScript (a .js extension or a `#!/usr/bin/env node`
+  // shebang). The launcher entry is an .mjs file: without that shebang the
+  // generated codexpro.cmd/ps1 executed the file directly, which Windows
+  // resolved through its default .mjs file association — `codexpro start`
+  // opened an editor instead of running the CLI (the 0.38.0 Windows defect).
+  // Every generated Windows shim must reference node.
+  if (process.platform === "win32") {
+    const binDir = join(consumerDir, "node_modules", ".bin");
+    for (const command of Object.keys(manifest.bin ?? {})) {
+      const cmdShim = readFileSync(join(binDir, `${command}.cmd`), "utf8");
+      assert.match(cmdShim, /node/, `${command}.cmd shim must invoke node, not execute the target directly`);
+      const ps1Shim = readFileSync(join(binDir, `${command}.ps1`), "utf8");
+      assert.match(ps1Shim, /node/, `${command}.ps1 shim must invoke node, not execute the target directly`);
+    }
+    console.log(`✓ Windows bin shims invoke node for ${Object.keys(manifest.bin ?? {}).join(", ")}`);
+  }
+
   const localSettingsModule = pathToFileURL(join(packageDir, "scripts", "local-project-settings.mjs")).href;
   const localSettings = requireSuccess(spawnSync(process.execPath, ["--input-type=module", "-e", "const m = await import(" + JSON.stringify(localSettingsModule) + "); if (typeof m.startLocalProjectSettings !== 'function') process.exit(1);"], { cwd: consumerDir, encoding: "utf8" }), "installed local settings editor import");
   assert.equal(localSettings.status, 0);

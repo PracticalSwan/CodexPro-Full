@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';

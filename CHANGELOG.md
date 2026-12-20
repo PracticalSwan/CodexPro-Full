@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.38.1 (2026-12-20)
+
+- Fix the Windows `codexpro` bin shim: npm's cmd-shim generates node-invoking shims only for JavaScript targets it recognizes, so the `.mjs` launcher entry produced a shim that executed the file directly — Windows resolved it through the default `.mjs` file association and `codexpro start` opened an editor instead of running the CLI. The launcher entry now carries the `#!/usr/bin/env node` shebang, and the install smoke asserts every generated Windows shim invokes node.
+
 ## 0.38.0 (2026-12-20)
 
 Safety modernization (Batches 01–13), the corrective audit round (AUD-01..09) and the provider-independent MCP modernization (PI-1..3):
