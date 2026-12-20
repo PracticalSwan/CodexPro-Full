@@ -900,8 +900,12 @@ export function wireToolCancellation(server: McpServer, transport: unknown): voi
     if (message && typeof message === "object" && (message as { method?: string }).method === "notifications/cancelled") {
       const params = (message as { params?: { requestId?: string | number; reason?: string } }).params;
       if (params && typeof params.requestId !== "undefined") {
+        if (process.env.CODEXPRO_TRACE_CANCEL) console.error(`[trace-cancel] notification requestId=${String(params.requestId)} reason=${String(params.reason ?? "")}`);
         const controller = controllers.get(String(params.requestId));
-        if (controller && !controller.signal.aborted) controller.abort(params.reason ?? "cancelled");
+        if (controller && !controller.signal.aborted) {
+          if (process.env.CODEXPRO_TRACE_CANCEL) console.error(`[trace-cancel] aborting tracked request ${String(params.requestId)}`);
+          controller.abort(params.reason ?? "cancelled");
+        }
       }
     }
     inner?.(message);

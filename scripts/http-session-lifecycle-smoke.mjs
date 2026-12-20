@@ -96,7 +96,7 @@ try{
   const controller = new AbortController();
   const disconnected = fetch(url+"/mcp", {
     method:"POST", headers:{...headers,"Mcp-Session-Id":id,"MCP-Protocol-Version":"2025-03-26"},
-    body:JSON.stringify({jsonrpc:"2.0",id:91,method:"tools/call",params:{name:"bash",arguments:{command:"node -e \"require('node:fs').appendFileSync('disconnect.marker','started;'); const gate=setInterval(()=>{if(require('node:fs').existsSync('release.marker')){clearInterval(gate);require('node:fs').appendFileSync('disconnect.marker','finished;')}},50);setTimeout(()=>{clearInterval(gate)},12000).unref()\""}}}),
+    body:JSON.stringify({jsonrpc:"2.0",id:91,method:"tools/call",params:{name:"bash",arguments:{command:"node -e \"require('node:fs').appendFileSync('disconnect.marker','started;'); const gate=setInterval(()=>{if(require('node:fs').existsSync('release.marker')){clearInterval(gate);require('node:fs').appendFileSync('disconnect.marker','finished;')}},50);setTimeout(()=>{clearInterval(gate)},90000).unref()\""}}}),
     signal:controller.signal
   }).then(response=>response.text()).catch(()=>null);
   for(let i=0;i<100;i++){if(await fs.stat(path.join(workspace,"disconnect.marker")).catch(()=>null))break;await delay(50);}
@@ -121,14 +121,19 @@ try{
   assert.equal(activeDelete.status,405,"active session deletion must not remove the executing session");
   assert.match(deleteBody,/active|execution/i);
   const afterDelete=await init();await afterDelete.text();assert.equal(afterDelete.status,503,"active DELETE must not release capacity");
-  const cancelled=await post({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:91,reason:"fixture cancellation"}},id);await cancelled.text();
-  assert.equal(cancelled.status,202,"explicit cancellation notification must be accepted");
   await fs.writeFile(path.join(workspace,"release.marker"),"release");
   for(let i=0;i<100;i++){
     if((await fs.readFile(path.join(workspace,"disconnect.marker"),"utf8"))==="started;finished;")break;
     await delay(50);
   }
   assert.equal(await fs.readFile(path.join(workspace,"disconnect.marker"),"utf8"),"started;finished;","lost response did not cause duplicate execution");
+  // Explicit cancellation is exercised AFTER the controlled completion: a
+  // cancelled in-flight mutation now terminates its child (the conformance
+  // matrix proves that via the durable receipt), so cancelling mid-run here
+  // would contradict the lost-response contract this block asserts — the
+  // mutation with a lost response must complete and be recorded, never killed.
+  const lateCancelled=await post({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:91,reason:"fixture cancellation"}},id);await lateCancelled.text();
+  assert.equal(lateCancelled.status,202,"explicit cancellation notification must be accepted");
   const replayed=await post({jsonrpc:"2.0",id:91,method:"tools/list",params:{}},id);await replayed.text();assert.equal(replayed.status,400,"completed/disconnected request ID cannot be reused");
   let next;
   for(let i=0;i<100;i++){
