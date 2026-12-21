@@ -183,10 +183,13 @@ try{
   // finish callback records it. Wait for the bounded telemetry sample, not
   // a fixed delay or a weaker health expectation.
   let recoveredHealth;
-  for (let attempt = 0; attempt < 40; attempt++) {
+  // Slow hosted runners (macos-15-intel) can lag the server's finish-callback
+  // recording for several seconds; wait for the bounded telemetry sample over
+  // a window wide enough for them while still exiting as soon as it converges.
+  for (let attempt = 0; attempt < 300; attempt++) {
     recoveredHealth = await diagnostics();
     if (recoveredHealth.state === "healthy" && recoveredHealth.recent_session_or_transport_failures === 0) break;
-    await delay(50);
+    await delay(100);
   }
   assert.equal(recoveredHealth.state, "healthy", JSON.stringify(recoveredHealth));
   assert.equal(recoveredHealth.recent_session_or_transport_failures, 0);

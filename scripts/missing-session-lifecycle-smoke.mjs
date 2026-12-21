@@ -287,7 +287,7 @@ try {
   let connection = await waitFor(async () => {
     const current = await instance1.diagnostics();
     return current.state === "healthy" ? current : null;
-  }, { tries: 40 });
+  }, { tries: 300, pauseMs: 100 });
   assert.ok(connection, "after known-removed churn plus a healthy reconnect the verdict must be healthy");
   assert.equal(connection.http_failure_reasons.session_expired, 1);
   assert.equal(connection.http_failure_reasons.session_history_exhausted, 2);
@@ -316,7 +316,7 @@ try {
   connection = await waitFor(async () => {
     const current = await instance1.diagnostics();
     return current.state === "degraded" ? current : null;
-  }, { tries: 40 });
+  }, { tries: 300, pauseMs: 100 });
   assert.ok(connection, "three never-seen stale-id POSTs must degrade the verdict");
   assert.deepEqual(failureDeltas(before, connection), { unknown_session: 3 }, "never-seen ids must count exactly as unknown_session failures");
   assert.equal(detailDelta(before, connection, "POST:never_seen"), 3, "F4 must classify the forged ids as POST:never_seen");
@@ -339,7 +339,7 @@ try {
   connection = await waitFor(async () => {
     const current = await instance1.diagnostics();
     return current.state === "degraded" ? current : null;
-  }, { tries: 40 });
+  }, { tries: 300, pauseMs: 100 });
   assert.ok(connection, "no-header genuine failures must keep the verdict degraded (no_session stays suspect)");
   assert.deepEqual(failureDeltas(before, connection), { missing_session_reinitialize: 1, missing_session: 1 },
     "F8 must count the no-header POST as missing_session_reinitialize and the no-header DELETE as missing_session");
