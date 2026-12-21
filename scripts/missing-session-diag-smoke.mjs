@@ -178,7 +178,7 @@ try {
   assert.equal(connection.sessionless_arrivals, 6, "exactly the six sessionless-but-expected arrivals are counted informationally");
   assert.deepEqual(connection.sessionless_kinds, { sessionless_get: 5, sessionless_notification: 1 });
   assert.deepEqual(connection.http_failure_reasons, {
-    auth_failure: 0, auth_rate_limited: 0, origin_denied: 0, host_denied: 0,
+    auth_failure: 0, auth_rate_limited: 0, origin_denied: 0, host_denied: 0, admin_local_only: 0,
     missing_session: 0, missing_session_reinitialize: 1, invalid_session: 0, unknown_session: 0, session_expired: 0,
     session_evicted: 0, session_history_exhausted: 0, capacity_rejected: 0,
     malformed_request: 0, payload_too_large: 0, transport_interrupted: 0,

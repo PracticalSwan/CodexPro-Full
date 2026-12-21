@@ -25,6 +25,8 @@ export interface ConnectionDiagnostics extends Partial<SessionOccupancy> {
   http_failure_reasons: Record<string, number>;
   sessionless_arrivals: number;
   sessionless_kinds: Record<string, number>;
+  missing_session_details: number;
+  missing_session_kinds: Record<string, number>;
   last_http_failure_reason?: string;
   active_sessions: number;
   session_capacity?: number;
@@ -32,12 +34,22 @@ export interface ConnectionDiagnostics extends Partial<SessionOccupancy> {
   recent_http_responses: number;
   recent_http_failures: number;
   recent_session_or_transport_failures: number;
+  recent_expected_session_churn: number;
   response_evidence: "local_http_only_not_client_delivery";
   last_request_id?: string;
   last_event_at?: string;
 }
 
-const HTTP_FAILURE_REASONS = ["auth_failure", "auth_rate_limited", "origin_denied", "host_denied", "missing_session", "missing_session_reinitialize", "invalid_session", "unknown_session", "session_expired", "session_evicted", "session_history_exhausted", "capacity_rejected", "malformed_request", "payload_too_large", "transport_interrupted", "protocol_rejected", "internal_error"] as const;
+const HTTP_FAILURE_REASONS = ["auth_failure", "auth_rate_limited", "origin_denied", "host_denied", "admin_local_only", "missing_session", "missing_session_reinitialize", "invalid_session", "unknown_session", "session_expired", "session_evicted", "session_history_exhausted", "capacity_rejected", "malformed_request", "payload_too_large", "transport_interrupted", "protocol_rejected", "internal_error"] as const;
+
+// Sanitized stale-session detail counters recorded by the HTTP admission path
+// (event:missing_session_detail:<METHOD>:<retirement-reason|never_seen|no_session>).
+const MISSING_SESSION_DETAIL_PREFIX = "event:missing_session_detail:";
+// Sessions this runtime itself retired (TTL expiry, capacity eviction,
+// request-ID history exhaustion) are authoritative known-removed evidence:
+// replaying such an id is expected client-lifecycle churn after restarts and
+// reconnects, not service degradation. Never-seen ids stay suspect.
+const KNOWN_REMOVED_SESSION_REASONS = new Set(["session_expired", "session_evicted", "session_history_exhausted"]);
 
 const RUNTIME_TRANSPORT_STATES = new Set(["ready", "unavailable", "unknown"]);
 
@@ -68,6 +80,15 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
   // session) are informational, not failures; they are reported separately.
   const sessionlessKinds = Object.fromEntries(["sessionless_get", "sessionless_notification", "sessionless_discovery_probe"].map(kind => [kind, count(snapshot, "event:sessionless_arrival:" + kind)]));
   const sessionlessArrivals = Object.values(sessionlessKinds).reduce((total, value) => total + value, 0);
+  // Stale-session arrivals (a well-formed Mcp-Session-Id this runtime does not
+  // hold) are split additively by sanitized dimensions; the underlying
+  // http_failure_reasons classification is unchanged.
+  const missing_session_kinds = Object.fromEntries(
+    Object.entries(snapshot.counters)
+      .filter(([key]) => key.startsWith(MISSING_SESSION_DETAIL_PREFIX))
+      .map(([key, value]) => [key.slice(MISSING_SESSION_DETAIL_PREFIX.length), value])
+  );
+  const missing_session_details = Object.values(missing_session_kinds).reduce((total, value) => total + value, 0);
   const lastHttpFailure = [...snapshot.events].reverse().find(event => event.stage === "response" && event.status === "error" && HTTP_FAILURE_REASONS.some(reason => event.reason === reason));
   const latestArrival = [...snapshot.events].reverse().find((event) => event.stage === "request_arrival");
   const latestResponse = [...snapshot.events].reverse().find((event) => event.stage === "response");
@@ -78,8 +99,19 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
   const recentHttp = snapshot.events.filter(event => event.stage === "response" && event.backend === "http").slice(-32);
   const recentFailures = recentHttp.filter(event => failed(event.status));
   const sessionOrTransport = recentFailures.filter(event => ["missing_session", "missing_session_reinitialize", "unknown_session", "session_expired", "session_evicted", "session_history_exhausted", "capacity_rejected", "transport_interrupted", "internal_error"].includes(event.reason ?? ""));
+  // Known-removed churn stays fully counted in http_failure_reasons,
+  // recent_session_or_transport_failures and missing_session_kinds; only the
+  // verdict weights it as expected client-lifecycle churn. Never-seen ids
+  // (unknown_session), client-must-reinitialize POSTs
+  // (missing_session_reinitialize; the client sent a response-expecting
+  // request with no session at all, so nothing authoritative explains it),
+  // capacity rejections, interruptions and internal errors remain degradation
+  // signals. Genuine capacity pressure still degrades through
+  // capacity_rejected, which stays in the degradation set.
+  const degradationFailures = sessionOrTransport.filter(event => !KNOWN_REMOVED_SESSION_REASONS.has(event.reason ?? ""));
+  const recentExpectedSessionChurn = sessionOrTransport.length - degradationFailures.length;
   const capacityReached = sessionCapacity !== undefined && activeSessions >= sessionCapacity;
-  const recentDegradation = sessionOrTransport.length >= 3 || ((occupancy?.session_capacity_blocked ?? capacityReached) && sessionOrTransport.length > 0);
+  const recentDegradation = degradationFailures.length >= 3 || ((occupancy?.session_capacity_blocked ?? capacityReached) && degradationFailures.length > 0);
   let state: ConnectionDiagnostics["state"];
   if (!arrivals) state = "no_requests";
   else if (!dispatches) state = "arrived_not_dispatched";
@@ -100,6 +132,8 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
     http_failure_reasons,
     sessionless_arrivals: sessionlessArrivals,
     sessionless_kinds: sessionlessKinds,
+    missing_session_details,
+    missing_session_kinds,
     ...(lastHttpFailure?.reason ? { last_http_failure_reason: lastHttpFailure.reason } : {}),
     active_sessions: Math.max(0, Math.floor(activeSessions)),
     ...(sessionCapacity !== undefined ? { session_capacity: sessionCapacity } : {}),
@@ -108,6 +142,7 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
     recent_http_responses: recentHttp.length,
     recent_http_failures: recentFailures.length,
     recent_session_or_transport_failures: sessionOrTransport.length,
+    recent_expected_session_churn: recentExpectedSessionChurn,
     response_evidence: "local_http_only_not_client_delivery",
     ...(latestArrival?.entityId ? { last_request_id: latestArrival.entityId } : {}),
     ...(snapshot.events.at(-1)?.timestamp ? { last_event_at: snapshot.events.at(-1)!.timestamp } : {})

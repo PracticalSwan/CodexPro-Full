@@ -377,7 +377,7 @@ const registeredToolHandlersByServer = new WeakMap<object, Map<string, CodexTool
 // automatic cancellation, so the transport-level notifications/cancelled
 // interceptor aborts the matching controller and long-running tools observe
 // it (the bash child terminates by signal with a truthful receipt).
-const toolAbortControllersByServer = new WeakMap<object, Map<string, AbortController>>();
+const toolAbortControllersByServer = new WeakMap<object, Map<string | number, AbortController>>();
 const workspaceToolPolicyByServer = new WeakMap<object, (name: string, args: any, bindWorkspace: boolean) => void | ((result: any) => any)>();
 const telemetryByServer = new WeakMap<object, TelemetryRegistry>();
 const activeToolByServer = new WeakMap<object, () => () => void>();
@@ -482,24 +482,35 @@ function registerWrappedToolCompat(
     const telemetry = telemetryByServer.get(server as object);
     telemetry?.record({ stage: "request_arrival", status: "ok", tool: name, backend: "mcp_tool" });
     telemetry?.record({ stage: "dispatch", status: "ok", tool: name, backend: "mcp_tool" });
-    // Own abort controller keyed by the JSON-RPC request id: the transport
-    // interceptor for notifications/cancelled aborts it (see wireToolCancellation).
-    // Cancellation: the SDK aborts a per-request signal when the client sends
-    // notifications/cancelled (Protocol._oncancel). Where that signal surfaces
-    // depends on the negotiated era: `extra.signal` on the 2025-era HTTP path,
-    // `extra.mcpReq.signal` on the 2026-era dispatch — prefer whichever is
-    // present; a server-owned fallback controller keyed by the request id
-    // covers paths where neither is exposed (the transport interceptor aborts
-    // it — see wireToolCancellation).
+
+    // Cancellation: the bundled SDK (server 2.4.0) natively aborts a
+    // per-request signal (Protocol._onrequest builds ctx.mcpReq.signal on
+    // every transport) when the client sends notifications/cancelled
+    // (Protocol._oncancel); `extra.signal` surfaces on some dispatch paths.
+    // The server-owned controller below is authoritative: every request
+    // registers in the fallback map keyed by the raw request id (numeric and
+    // string JSON-RPC ids stay distinct; a duplicate id never replaces a live
+    // owner), so the transport notifications/cancelled interceptor
+    // (wireToolCancellation) can always abort the first owner even where the
+    // SDK's internal per-request map is last-write-wins. When the SDK also
+    // provides a per-request signal, its cancellation mirrors onto this
+    // controller so both paths converge on one execution signal: the first
+    // owner keeps notification-path cancellation, a duplicate id keeps
+    // SDK-path cancellation, and neither can abort the other.
     const requestId = extra?.mcpReq?.id;
     const sdkSignal = extra?.signal instanceof AbortSignal
       ? extra.signal
       : extra?.mcpReq?.signal instanceof AbortSignal ? extra.mcpReq.signal : undefined;
-    if (process.env.CODEXPRO_TRACE_CANCEL) console.error(`[trace-tool] ${name} requestId=${String(requestId)} extraKeys=[${extra ? Object.keys(extra).join(",") : "none"}] signal=${extra?.signal instanceof AbortSignal ? "abortsignal" : String(extra?.signal ?? "none")} mcpReqSignal=${extra?.mcpReq?.signal instanceof AbortSignal ? "abortsignal" : String(extra?.mcpReq?.signal ?? "none")} mcpReqId=${String(extra?.mcpReq?.id ?? "none")}`);
     const abortController = new AbortController();
+    if (sdkSignal) {
+      if (sdkSignal.aborted) abortController.abort(sdkSignal.reason);
+      else sdkSignal.addEventListener("abort", () => abortController.abort(sdkSignal.reason), { once: true });
+    }
     const controllers = toolAbortControllersByServer.get(server as object);
-    if (typeof requestId !== "undefined" && controllers && !sdkSignal) controllers.set(String(requestId), abortController);
-    const executionSignal = sdkSignal ?? abortController.signal;
+    if (controllers && (typeof requestId === "string" || typeof requestId === "number") && !controllers.has(requestId)) {
+      controllers.set(requestId, abortController);
+    }
+    const executionSignal = abortController.signal;
     try {
       const original = tagToolResult(await handler(args ?? {}, { signal: executionSignal }), name, options);
       const originalBytes = Buffer.byteLength(JSON.stringify(original ?? {}), "utf8");
@@ -528,7 +539,7 @@ function registerWrappedToolCompat(
       return result;
     } finally {
       releaseTool?.();
-      if (typeof requestId !== "undefined" && controllers) controllers.delete(String(requestId));
+      if (requestId !== undefined && controllers?.get(requestId) === abortController) controllers.delete(requestId);
     }
   };
   registerToolCompat(server, name, options, wrapped);
@@ -906,21 +917,20 @@ function registerCodexTool(
 export function wireToolCancellation(server: McpServer, transport: unknown): void {
   const controllers = toolAbortControllersByServer.get(server as object);
   if (!controllers) return;
-  const channel = transport as { onmessage?: (message: unknown) => void };
+  const channel = transport as { onmessage?: (message: unknown, ...context: unknown[]) => unknown };
   const inner = channel.onmessage;
-  channel.onmessage = (message: unknown) => {
+  channel.onmessage = (message: unknown, ...context: unknown[]) => {
     if (message && typeof message === "object" && (message as { method?: string }).method === "notifications/cancelled") {
       const params = (message as { params?: { requestId?: string | number; reason?: string } }).params;
-      if (params && typeof params.requestId !== "undefined") {
-        if (process.env.CODEXPRO_TRACE_CANCEL) console.error(`[trace-cancel] notification requestId=${String(params.requestId)} reason=${String(params.reason ?? "")}`);
-        const controller = controllers.get(String(params.requestId));
+      if (params && (typeof params.requestId === "string" || typeof params.requestId === "number")) {
+        if (process.env.CODEXPRO_TRACE_CANCEL) console.error("[trace-cancel] cancellation received");
+        const controller = controllers.get(params.requestId);
         if (controller && !controller.signal.aborted) {
-          if (process.env.CODEXPRO_TRACE_CANCEL) console.error(`[trace-cancel] aborting tracked request ${String(params.requestId)}`);
-          controller.abort(params.reason ?? "cancelled");
+          controller.abort("cancelled");
         }
       }
     }
-    inner?.(message);
+    return inner?.call(channel, message, ...context);
   };
 }
 
@@ -2887,8 +2897,8 @@ export function createCodexProServer(
             filesTouched.push(probePath);
             check(
               "write/edit probe",
-              scopedFiles.length && scopedFiles.every((line) => line.includes(probePath)) ? "pass" : "warn",
-              scopedFiles.length ? `path-scoped status: ${scopedFiles.join(", ")}` : "path-scoped status clean after write/edit"
+              scopedFiles.every((line) => line.includes(probePath)) ? "pass" : "warn",
+              scopedFiles.length ? `path-scoped status: ${scopedFiles.join(", ")}` : "edit verified by readback; no path-scoped Git changes reported"
             );
           } catch (error) {
             check("write/edit probe", "fail", errorText(error));

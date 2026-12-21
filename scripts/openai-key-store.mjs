@@ -50,7 +50,23 @@ export function saveOpenAiRuntimeKey(homeDir, secret) {
     if (process.platform === 'win32') hardenWindowsSecretPath(tmp, false);
     else fs.chmodSync(tmp, 0o600);
     // Replace without deleting first; a refused rename preserves the old value.
-    fs.renameSync(tmp, filePath);
+    // Windows renames can transiently fail with EPERM/EACCES/EBUSY when a
+    // concurrent reader or an on-access scanner (or the sibling rotation's
+    // ACL hardening) still holds the destination open; retry briefly instead
+    // of failing a save that must succeed.
+    let renameError = null;
+    for (let renameAttempt = 0; renameAttempt < 4; renameAttempt++) {
+      if (renameAttempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      try {
+        fs.renameSync(tmp, filePath);
+        renameError = null;
+        break;
+      } catch (error) {
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) throw error;
+        renameError = error;
+      }
+    }
+    if (renameError) throw renameError;
     if (process.platform === 'win32') hardenWindowsSecretPath(filePath, false);
   } finally {
     try { fs.rmSync(tmp, { force: true }); } catch {}

@@ -147,6 +147,26 @@ const main = async () => {
   await fs.mkdir(`${root}/workspace/inner`, { recursive: true });
   await fs.writeFile(`${root}/workspace/marker.txt`, "conformance fixture\n");
 
+  // The cancellation interceptor must be transparent to the SDK transport.
+  const { createCodexProServer, wireToolCancellation } = await import("../dist/server.js");
+  const { loadConfig } = await import("../dist/config.js");
+  const server = createCodexProServer(loadConfig(["--root", root, "--allow-root", root]));
+  const context = { marker: "fixture" };
+  const channel = {
+    onmessage(message, extra) {
+      assert.equal(this, channel);
+      assert.equal(extra, context);
+      return message;
+    }
+  };
+  wireToolCancellation(server, channel);
+  for (const requestId of [1, "1", 0]) {
+    const message = { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } };
+    assert.equal(channel.onmessage(message, context), message);
+  }
+  await server.close();
+  record("protocol", "transport_context", "receiver, context and return value preserved");
+
   // 12. unsupported capabilities are documented, not silently omitted.
   assert.deepEqual(compat.mcpRuntimeCapabilities(), {
     sdkLine: "v2",

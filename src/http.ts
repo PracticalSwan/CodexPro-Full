@@ -2339,6 +2339,22 @@ async function main(): Promise<void> {
     next();
   }
 
+  // Tunnel-class credentials authenticate the delegated MCP client only. The
+  // admin surface configures the local runtime and (on profile save) may
+  // persist the local bearer token to protected storage, so state-changing
+  // admin requests stay local-credential only (D-045). Reads stay allowed:
+  // they are redacted and expose no credential material.
+  function localCredentialAdminWrite(req: Request, res: Response, next: NextFunction): void {
+    const authClass = (req as { codexproAuthClass?: "http-local" | "http-tunnel" }).codexproAuthClass ?? "http-local";
+    if (authClass === "http-tunnel") {
+      telemetry.record({ stage: "backend", status: "degraded", backend: "http", event: "admin_local_only" });
+      failure(res, "admin_local_only");
+      jsonError(res, 403, "admin_local_only", "Admin configuration writes require the local credential.");
+      return;
+    }
+    next();
+  }
+
   // The admin endpoint is reachable from any page the operator's browser visits, so a
   // browser-issued cross-origin write is rejected outright. Requests without an Origin
   // header (curl, the CLI, other non-browser clients) are still allowed; a browser cannot
@@ -2368,7 +2384,7 @@ async function main(): Promise<void> {
     next();
   }
 
-  type HttpFailureReason = "auth_failure" | "auth_rate_limited" | "origin_denied" | "host_denied" | "missing_session" | "missing_session_reinitialize" | "invalid_session" | "unknown_session" | "session_expired" | "session_evicted" | "session_history_exhausted" | "capacity_rejected" | "malformed_request" | "payload_too_large" | "transport_interrupted" | "protocol_rejected" | "internal_error";
+  type HttpFailureReason = "auth_failure" | "auth_rate_limited" | "origin_denied" | "host_denied" | "admin_local_only" | "missing_session" | "missing_session_reinitialize" | "invalid_session" | "unknown_session" | "session_expired" | "session_evicted" | "session_history_exhausted" | "capacity_rejected" | "malformed_request" | "payload_too_large" | "transport_interrupted" | "protocol_rejected" | "internal_error";
   const responseReasons = new WeakMap<Response, HttpFailureReason>();
   function failure(res: Response, reason: HttpFailureReason): void { responseReasons.set(res, reason); }
   // Sessionless-but-expected arrivals (GET /mcp probes without a session
@@ -2589,11 +2605,41 @@ async function main(): Promise<void> {
     });
   }
 
-  function sendSessionError(res: Response, sessionId: string | undefined, expectedSessionless?: SessionlessArrivalKind, missingReason: HttpFailureReason = "missing_session"): void {
+  // Sanitized method dimension for the stale-session detail counters: only the
+  // three wire methods are named; anything else aggregates under OTHER.
+  function missingSessionMethod(httpMethod: string | undefined): "POST" | "GET" | "DELETE" | "OTHER" {
+    return httpMethod === "POST" || httpMethod === "GET" || httpMethod === "DELETE" ? httpMethod : "OTHER";
+  }
+
+  function sendSessionError(res: Response, sessionId: string | undefined, expectedSessionless?: SessionlessArrivalKind, missingReason: HttpFailureReason = "missing_session", httpMethod?: string): void {
     const missing = sessionId === undefined;
     const malformed = !missing && !sessionIdPattern.test(sessionId!);
     if (expectedSessionless) markSessionless(res, expectedSessionless);
-    else failure(res, missing ? missingReason : malformed ? "invalid_session" : removedSessions.get(sessionId!)?.reason ?? "unknown_session");
+    else {
+      const removed = missing || malformed ? undefined : removedSessions.get(sessionId!);
+      failure(res, missing ? missingReason : malformed ? "invalid_session" : removed?.reason ?? "unknown_session");
+      // Additive sanitized missing-session diagnostics: HTTP method times the
+      // failure class, aggregated counters only - the session id, tokens and
+      // payload contents are never recorded (same redaction rules as
+      // HttpFailureReason and removedSessions above). A session this runtime
+      // itself retired carries its authoritative retirement reason; a
+      // well-formed id it never held is never_seen; a request with no session
+      // header at all is no_session (the live ChatGPT-era missing_session
+      // traffic is predominantly this no-header bucket, so method-level
+      // attribution must cover it too). These event:missing_session_detail:*
+      // markers surface additively as missing_session_details/
+      // missing_session_kinds next to the sessionless fields; the genuine
+      // http_failure_reasons classification is unchanged, and stage:"backend"
+      // keeps them out of the arrival/dispatch/response totals (the same
+      // pure-marker pattern as event:auth_failure). Malformed ids keep only
+      // their invalid_session failure classification.
+      const classification = missing ? "no_session" : malformed ? undefined : removed ? removed.reason : "never_seen";
+      if (classification) {
+        telemetry.record({ stage: "backend", status: "degraded", backend: "http",
+          event: `missing_session_detail:${missingSessionMethod(httpMethod)}:${classification}`,
+          sessionState: classification });
+      }
+    }
     res.status(missing || malformed ? 400 : 404).json({
       jsonrpc: "2.0",
       error: missing
@@ -2640,11 +2686,12 @@ async function main(): Promise<void> {
     return true;
   }
 
-  function getTransport(sessionId: string | undefined): TransportRecord | undefined {
+  function getTransport(req: express.Request, sessionId: string | undefined): TransportRecord | undefined {
     if (!sessionId || !sessionIdPattern.test(sessionId)) return undefined;
     pruneTransports();
     const record = transports.get(sessionId);
-    if (record?.closing) return undefined;
+    const source = (req as { codexproAuthClass?: TransportRecord["identitySource"] }).codexproAuthClass ?? "http-local";
+    if (!record || record.closing || record.identitySource !== source) return undefined;
     if (record) record.lastSeenAt = Date.now();
     return record;
   }
@@ -2671,7 +2718,7 @@ async function main(): Promise<void> {
   // SDK dispatch, including after a disconnected response. Bound the history
   // without evicting old IDs that might otherwise silently execute twice.
   const maxSessionRequestIds = 4096;
-  function admitRequestIds(record: TransportRecord, body: unknown, res: Response, sessionId?: string): boolean {
+  function admitRequestIds(record: TransportRecord, body: unknown, res: Response, sessionId?: string, httpMethod?: string): boolean {
     // A transport-level rejection happens before dispatch. Reject an oversized
     // batch here so its request IDs are never burned from the session history
     // and the same IDs can be admitted again.
@@ -2699,7 +2746,7 @@ async function main(): Promise<void> {
         // A terminated MCP session returns 404, which directs conforming clients
         // to initialize again. No request beyond this limit was dispatched.
         removeIdle(sessionId, record, "session_history_exhausted");
-        sendSessionError(res, sessionId);
+        sendSessionError(res, sessionId, undefined, "missing_session", httpMethod);
       } else {
         failure(res, "protocol_rejected");
         res.setHeader("Retry-After", "1");
@@ -2825,7 +2872,7 @@ async function main(): Promise<void> {
     res.json({ ...profileResponse(config, status.providerStatuses, status.currentConfig), policy_snapshot: status.policyStatus });
   });
 
-  app.post("/admin/profile", sameOriginAdminRequest, adminRateLimit, adminBodyLimit, express.json({ limit: "32kb" }), async (req, res) => {
+  app.post("/admin/profile", localCredentialAdminWrite, sameOriginAdminRequest, adminRateLimit, adminBodyLimit, express.json({ limit: "32kb" }), async (req, res) => {
     if (!req.is("application/json")) {
       jsonError(res, 415, "unsupported_media_type", "Profile settings require application/json.");
       return;
@@ -2872,9 +2919,9 @@ async function main(): Promise<void> {
       const sessionId = requestSessionId(req);
       let transport: NodeStreamableHTTPServerTransport;
 
-      const existingTransport = getTransport(sessionId);
+      const existingTransport = getTransport(req, sessionId);
       if (existingTransport) {
-        if (!admitRequestIds(existingTransport, req.body, res, sessionId)) return;
+        if (!admitRequestIds(existingTransport, req.body, res, sessionId, req.method)) return;
         transport = existingTransport.transport;
         settleRequest = protectRequest(existingTransport, res);
       } else if (sessionId === undefined && isInitializeRequestCompat(req.body)) {
@@ -2903,7 +2950,7 @@ async function main(): Promise<void> {
         const connectionId = randomUUID();
         const identitySource = (req as { codexproAuthClass?: "http-local" | "http-tunnel" }).codexproAuthClass ?? "http-local";
         newRecord = { transport, connectionId, identitySource, createdAt: Date.now(), lastSeenAt: Date.now(), activeRequests: 0, activeTools: 0, requestIds: new Set() };
-        if (!admitRequestIds(newRecord, req.body, res)) return;
+        if (!admitRequestIds(newRecord, req.body, res, undefined, req.method)) return;
         settleRequest = protectRequest(newRecord, res);
         (transport as any).onclose = () => {
           const closedSessionId = (transport as any).sessionId;
@@ -2932,7 +2979,8 @@ async function main(): Promise<void> {
           sessionId === undefined && isEraNegotiationProbeRequest(req.body) ? "sessionless_discovery_probe"
           : sessionId === undefined && isNotificationOnlyRequest(req.body) ? "sessionless_notification"
           : undefined,
-          sessionId === undefined && hasResponseExpectingItem(req.body) ? "missing_session_reinitialize" : "missing_session");
+          sessionId === undefined && hasResponseExpectingItem(req.body) ? "missing_session_reinitialize" : "missing_session",
+          req.method);
         return;
       }
 
@@ -2961,9 +3009,9 @@ async function main(): Promise<void> {
   const handleSessionRequest = async (req: express.Request, res: express.Response) => {
     const requestId = requestCorrelationId(req);
     const sessionId = requestSessionId(req);
-    const record = getTransport(sessionId);
+    const record = getTransport(req, sessionId);
     if (!record) {
-      sendSessionError(res, sessionId, sessionId === undefined && req.method === "GET" ? "sessionless_get" : undefined);
+      sendSessionError(res, sessionId, sessionId === undefined && req.method === "GET" ? "sessionless_get" : undefined, undefined, req.method);
       return;
     }
     if (req.method === "DELETE" && (record.activeRequests || record.activeTools)) {

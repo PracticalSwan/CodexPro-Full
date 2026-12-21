@@ -185,7 +185,7 @@ child.stderr.on('data', (chunk) => { serverStderr += String(chunk); });
 try {
   await waitForHealth(`http://127.0.0.1:${port}/healthz`, serverStderr);
   const { chromium } = await import(pathToFileURL(playwrightModule).href);
-  const browser = await chromium.launch({ executablePath: chromiumExecutable, headless: true });
+  const browser = await chromium.launch({ executablePath: chromiumExecutable, headless: process.env.CODEXPRO_SETTINGS_HEADED !== '1' });
   const failures = [];
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });

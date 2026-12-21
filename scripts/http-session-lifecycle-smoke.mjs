@@ -20,7 +20,7 @@ const port = await new Promise((resolve, reject) => {
 const credential = randomBytes(32).toString("hex");
 const env = Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^CODEXPRO_|^CODEBASE_BRIDGE_|^CODEX_HOME$/i.test(k)));
 Object.assign(env,{CODEXPRO_HOME:path.join(root,"home"),CODEXPRO_ROOT:workspace,CODEXPRO_HOST:"127.0.0.1",CODEXPRO_PORT:String(port),
-  CODEXPRO_HTTP_TOKEN:credential,CODEXPRO_MCP_ALLOW_QUERY_TOKEN:"0",CODEXPRO_MAX_HTTP_SESSIONS:"1",
+  CODEXPRO_HTTP_TOKEN:credential,CODEXPRO_TUNNEL_MCP_TOKEN:randomBytes(32).toString("hex"),CODEXPRO_MCP_ALLOW_QUERY_TOKEN:"0",CODEXPRO_MAX_HTTP_SESSIONS:"1",
   CODEXPRO_TUNNEL:"openai",CODEXPRO_MAX_READ_BYTES:"2000000",
   CODEXPRO_HTTP_SESSION_TTL_MS:"60000",CODEXPRO_BASH_MODE:"full",CODEXPRO_WRITE_MODE:"workspace",
   CODEXPRO_TOOL_MODE:"full",CODEXPRO_CODEX_SESSIONS:"off",CODEX_HOME:path.join(root,"codex"),
@@ -51,6 +51,26 @@ try{
   client=new Client({name:"active-request-fixture",version:"1.0"});
   await client.connect(transport);
   const id=transport.sessionId;assert(id);
+  // Exercise isolation with disposable local and tunnel credentials only.
+  const otherHeaders={...headers,Authorization:"Bearer "+env.CODEXPRO_TUNNEL_MCP_TOKEN,"Mcp-Session-Id":id};
+  for(const method of ["POST","GET","DELETE"]){
+    const response=await fetch(url+"/mcp",{method,headers:otherHeaders,
+      body:method==="POST"?JSON.stringify({jsonrpc:"2.0",id:randomUUID(),method:"ping"}):undefined,
+      signal:AbortSignal.timeout(5000)});
+    assert.equal(response.status,404,method+" must respect the session credential class");
+    await response.text();
+  }
+  // D-045: the admin write surface stays local-credential only. A tunnel-class
+  // settings save would otherwise persist the local bearer token to protected
+  // storage; a 403 closes that path without restricting delegated tool use.
+  const tunnelProfileWrite=await fetch(url+"/admin/profile",{method:"POST",headers:{...otherHeaders,"Content-Type":"application/json"},
+    body:JSON.stringify({}),signal:AbortSignal.timeout(5000)});
+  assert.equal(tunnelProfileWrite.status,403,"tunnel-class admin writes must be refused");
+  const tunnelProfileBody=await tunnelProfileWrite.json();
+  assert.equal(tunnelProfileBody.error&&tunnelProfileBody.error.code,"admin_local_only");
+  const localProfileRead=await fetch(url+"/admin/profile",{method:"GET",headers,signal:AbortSignal.timeout(5000)});
+  assert.equal(localProfileRead.status,200,"local-class admin reads must stay allowed");
+  await localProfileRead.text();
   // Verify both native image bytes and explicit compact evidence over actual HTTP MCP.
   const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQaLoDAAJcAYcx120PAAAAAElFTkSuQmCC", "base64");
   await fs.writeFile(path.join(workspace, "pixel.png"), pixel);
