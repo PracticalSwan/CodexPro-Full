@@ -1,11 +1,92 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { CodexProError } from "../guard.js";
 import { captureStartIdentity, processStartIdentity } from "../processIdentity.js";
 import type { BackendProcessHandle, BackendStartRequest, ExecutionBackend, ExecutionBackendStatus } from "./types.js";
 
+// The Git-for-Windows msys fork layer breaks the OS parent chain: bash's
+// real children (and grandchildren) are spawned through an intermediate
+// process that exits immediately, so the Win32 parent of a surviving
+// `sleep` is a dead PID no OS tree walk can traverse, and the survivor
+// holds the child's inherited stdio handles — the close event then waits
+// out the survivor's full natural lifetime. The MSYS process table (ps -ef)
+// preserves the LOGICAL ancestry, so the sweep matches our spawn's command
+// text, walks the logical tree and terminates every descendant msys PID.
+function msysDescendantSweep(child: ChildProcess): void {
+  const spawnfile = (child as unknown as { spawnfile?: string }).spawnfile ?? "";
+  const spawnargs = (child as unknown as { spawnargs?: string[] }).spawnargs ?? [];
+  const bashIndex = spawnfile.toLowerCase().lastIndexOf("\\bin\\bash.exe");
+  if (bashIndex <= 0) return;
+  const gitUsrBin = spawnfile.slice(0, bashIndex) + "\\usr\\bin";
+  const psPath = gitUsrBin + "\\ps.exe";
+  const killPath = gitUsrBin + "\\kill.exe";
+  if (!fs.existsSync(psPath) || !fs.existsSync(killPath)) return;
+  const commandText = spawnargs[spawnargs.length - 1] ?? "";
+  if (!commandText.trim()) return;
+  const listing = spawnSync(psPath, ["-ef"], {
+    encoding: "utf8",
+    timeout: 10_000,
+    windowsHide: true,
+    cwd: path.dirname(spawnfile)
+  });
+  type Row = { pid: string; ppid: string; command: string };
+  const rows: Row[] = [];
+  for (const line of String(listing.stdout ?? "").split(/\r?\n/)) {
+    // ps -ef columns: UID PID PPID TTY STIME COMMAND.
+    const match = line.trim().match(/^(\S+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
+    if (match) rows.push({ pid: match[2], ppid: match[3], command: match[6] });
+  }
+  const matched = rows.filter((row) => row.command.includes(commandText));
+  if (!matched.length) return;
+  // A forked msys shell carries the same command text as its parent; only
+  // treat unrelated same-command processes as ambiguity. Topmost rows whose
+  // own command-matched parent is absent are the tree roots.
+  const matchedPids = new Set(matched.map((row) => row.pid));
+  const roots = matched.filter((row) => !matchedPids.has(row.ppid));
+  // Two independent identical commands would produce two unrelated roots;
+  // the sweep cannot tell them apart, so it stands down rather than killing
+  // a sibling's descendants.
+  if (roots.length !== 1) {
+    if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep matched=${matched.length} roots=${roots.length} — standing down`);
+    return;
+  }
+  const byPpid = new Map<string, Row[]>();
+  for (const row of rows) {
+    const list = byPpid.get(row.ppid) ?? [];
+    list.push(row);
+    byPpid.set(row.ppid, list);
+  }
+  const descendants: string[] = [];
+  const queue = [roots[0].pid];
+  const seen = new Set<string>();
+  while (queue.length) {
+    const current = queue.shift()!;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    for (const next of byPpid.get(current) ?? []) {
+      descendants.push(next.pid);
+      queue.push(next.pid);
+    }
+  }
+  if (!descendants.length) return;
+  if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep root=${roots[0].pid} descendants=${descendants.length}`);
+  // msys kill accepts MSYS PIDs directly; already-exited PIDs report an
+  // error that is expected and ignored.
+  spawnSync(killPath, ["-f", "-9", ...descendants], {
+    stdio: "ignore",
+    windowsHide: true,
+    timeout: 3_000
+  });
+}
+
 export function terminateHostProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (!child.pid) return;
   if (process.platform === "win32") {
+    // Sweep BEFORE the kill: a terminated process leaves the MSYS table
+    // immediately, so the logical descendants are only enumerable while the
+    // child is still alive.
+    msysDescendantSweep(child);
     const result = spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
       stdio: "ignore",
       windowsHide: true,
@@ -62,7 +143,14 @@ export class HostExecutionBackend implements ExecutionBackend {
     if (!pid) return;
     const state = hostSpawnIdentities.get(handle.child);
     if (!state || state.pid !== pid || handle.child.exitCode !== null || handle.child.signalCode !== null) {
-      handle.cleanupError = `Stop refused: PID ${pid} does not belong to a live recorded spawn.`;
+      // A previous termination attempt may already have killed the process;
+      // that is a race between the manager's bounded attempts, not an identity
+      // refusal, and the record must say so.
+      if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
+        handle.cleanupError = "Process already exited before this termination attempt; no signal was sent.";
+      } else {
+        handle.cleanupError = `Stop refused: PID ${pid} does not belong to a live recorded spawn.`;
+      }
       return;
     }
     const recorded = state.identity;

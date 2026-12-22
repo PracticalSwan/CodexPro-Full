@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fixtureDir } from './smoke-fixtures.mjs';
+import { resolveBashRuntime } from '../dist/bashOps.js';
 import { loadConfig } from '../dist/config.js';
 import { PathGuard } from '../dist/guard.js';
 import { OperationStore } from '../dist/operations/store.js';
@@ -162,6 +164,54 @@ try {
   assert.equal(actualExit.state, 'exited', 'later actual exit was lost');
   assert.equal(actualExit.exitCode, 0);
   assert.equal(actualExit.terminationReason, 'exit', 'refused stop was reported as successful termination');
+  // A managed stop must terminate the whole spawned tree. On Windows the
+  // msys fork layer orphans grandchildren — their OS parent chain breaks at
+  // an intermediate that exits immediately — so taskkill /t alone leaves a
+  // survivor holding the inherited stdio handles, and keying the record to
+  // the close event made a successful stop report a full-command duration
+  // with unverified-exit errors. The stop must settle on the OS exit event
+  // with a truthful "stopped" record, and the MSYS-table sweep must kill the
+  // survivor the OS walk cannot reach.
+  const stopMarker = `stop-tree-${Date.now()}`;
+  const sleeper = await manager.start({ command: `sleep 30 && echo NEVER-PRINTED # ${stopMarker}` });
+  const runtime = resolveBashRuntime(config);
+  assert.ok(runtime.available && runtime.executable, 'bash runtime unavailable for the stop-tree regression');
+  const psPath = runtime.executable.replace(/[\\/]bin[\\/]bash\.exe$/i, '\\usr\\bin\\ps.exe');
+  const countMarkerRows = () => (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
+    .split(/\r?\n/).filter((line) => line.includes(stopMarker)).length;
+  let beforeRows = 0;
+  const treeDeadline = Date.now() + 8000;
+  while (Date.now() < treeDeadline && (beforeRows = countMarkerRows()) < 1) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(beforeRows >= 1, `the spawned tree was not visible in the msys table (${beforeRows} rows)`);
+  // The sleep's own ps -ef row shows only its argv, so the survivor check
+  // counts "sleep 30" rows: our spawn adds exactly one.
+  const sleepRowsBefore = (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
+    .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
+  assert.ok(sleepRowsBefore >= 1, 'the sleep grandchild was not visible before the stop');
+  const stopStartMs = Date.now();
+  const stoppedSleeper = await manager.stop(sleeper.id);
+  const stopDurationMs = Date.now() - stopStartMs;
+  assert.equal(stoppedSleeper.state, 'exited', `managed stop did not settle the record: ${JSON.stringify(stoppedSleeper)}`);
+  assert.equal(stoppedSleeper.terminationReason, 'stopped', 'a successful stop must record the requested termination');
+  assert.equal(stoppedSleeper.cleanupError, undefined, `a successful stop must not carry a refusal: ${stoppedSleeper.cleanupError}`);
+  assert.equal(stoppedSleeper.error, undefined, `a successful stop must not report an unverified exit: ${stoppedSleeper.error}`);
+  assert.ok(stopDurationMs < 15_000, `managed stop took ${stopDurationMs}ms — the record waited out a survivor instead of the OS exit`);
+  const sleepRowsAfter = (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
+    .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
+  assert.ok(sleepRowsAfter < sleepRowsBefore, `stop left the sleep grandchild alive (${sleepRowsAfter} rows after, ${sleepRowsBefore} before)`);
+  assert.equal(countMarkerRows(), 0, `stop left tree processes alive: ${countMarkerRows()} rows (survivor sweep failed)`);
+  // The receipt completion is an async write; poll for it within a bound
+  // instead of asserting on a snapshot that raced the write.
+  let stopReceipt = await operations.status(sleeper.operationId);
+  const receiptDeadline = Date.now() + 8000;
+  while (stopReceipt.state !== 'completed' && Date.now() < receiptDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    stopReceipt = await operations.status(sleeper.operationId);
+  }
+  assert.match(JSON.stringify(stopReceipt), /"terminationReason":"stopped"/, `stop receipt did not record the requested termination: ${JSON.stringify(stopReceipt).slice(0, 400)}`);
+  assert.equal(stopReceipt.state, 'completed', 'stop receipt did not finalize on the observed exit');
   await manager.close();
   // Direct shell timeout with refused termination: a finite owned child
   // must not force the request to wait for its eventual exit.

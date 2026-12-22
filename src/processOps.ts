@@ -214,7 +214,8 @@ export class WorkspaceProcessManager {
     child.stderr?.on("data", (chunk) => this.appendOutput(entry, "stderr", Buffer.from(chunk)));
     child.stdin?.on("error", () => { entry.record.inputOutcomeUnverified = true; });
     child.on("error", (error) => this.handleSpawnError(entry, error));
-    child.on("close", (exitCode, signal) => this.handleClose(entry, exitCode, signal));
+    child.on("exit", (exitCode, signal) => this.handleExit(entry, exitCode, signal));
+    child.on("close", () => this.handleClose(entry));
     return publicRecord(entry);
   }
   status(id: string): WorkspaceProcessRecord {
@@ -377,18 +378,25 @@ export class WorkspaceProcessManager {
     }
   }
 
-  private handleClose(entry: ProcessEntry, exitCode: number | null, signal: NodeJS.Signals | null): void {
-    if (entry.record.state === "failed") return;
+  // The OS exit event settles the record. The later close event only drains
+  // the retained output: on Windows a surviving msys fork-layer descendant
+  // can hold the inherited stdio handles long after the process itself died,
+  // and keying the record's lifetime to the close event made a successful
+  // stop report a full-command duration with unverified-exit errors.
+  private handleExit(entry: ProcessEntry, exitCode: number | null, signal: NodeJS.Signals | null): void {
+    if (entry.record.state === "failed" || entry.record.state === "exited") return;
     entry.record.state = "exited";
     entry.record.endedAt = new Date().toISOString();
     entry.record.exitCode = exitCode;
     entry.record.signal = signal;
     entry.record.terminationReason = (!entry.backendHandle.cleanupError && !entry.record.error ? entry.requestedTermination : undefined) ?? (signal ? "signal" : "exit");
-    this.trimExitedOutput(entry);
     if (entry.backendHandle.cleanupError) entry.record.cleanupError = entry.backendHandle.cleanupError;
     entry.resolveClosed();
     const durationMs = Math.max(0, Date.now() - Date.parse(entry.record.startedAt));
     void this.options.operationManager.complete(entry.record.operationId, { durationMs, exitCode, signal, terminationReason: entry.record.terminationReason, exitObserved: true, cleanupUnverified: Boolean(entry.record.cleanupError || entry.record.error) }).catch(() => { entry.record.error = "Exit observed; durable operation receipt update unverified."; });
+  }
+  private handleClose(entry: ProcessEntry): void {
+    if (entry.record.state === "failed" || entry.record.state === "exited") this.trimExitedOutput(entry);
   }
   private async terminate(id: string, reason: "stopped" | "shutdown"): Promise<WorkspaceProcessRecord> {
     const entry = this.requireEntry(id);
@@ -402,7 +410,7 @@ export class WorkspaceProcessManager {
 
   private async attemptTermination(entry: ProcessEntry): Promise<WorkspaceProcessRecord> {
     entry.backend.stop(entry.backendHandle, "SIGTERM");
-    if (entry.backendHandle.cleanupError) entry.record.cleanupError = entry.backendHandle.cleanupError;
+    if (entry.backendHandle.cleanupError && (entry.record.state === "running" || entry.record.state === "stopping")) entry.record.cleanupError = entry.backendHandle.cleanupError;
     const timeout = new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, 1_500);
       timer.unref();
@@ -410,7 +418,7 @@ export class WorkspaceProcessManager {
     await Promise.race([entry.closed, timeout]);
     if (["running", "stopping"].includes(entry.record.state)) {
       entry.backend.stop(entry.backendHandle, "SIGKILL");
-      if (entry.backendHandle.cleanupError) entry.record.cleanupError = entry.backendHandle.cleanupError;
+      if (entry.backendHandle.cleanupError && (entry.record.state === "running" || entry.record.state === "stopping")) entry.record.cleanupError = entry.backendHandle.cleanupError;
       await Promise.race([entry.closed, new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 1_000);
         timer.unref();
