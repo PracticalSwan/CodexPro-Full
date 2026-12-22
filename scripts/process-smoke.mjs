@@ -216,6 +216,28 @@ try {
   }
   assert.match(JSON.stringify(stopReceipt), /"terminationReason":"stopped"/, `stop receipt did not record the requested termination: ${JSON.stringify(stopReceipt).slice(0, 400)}`);
   assert.equal(stopReceipt.state, 'completed', 'stop receipt did not finalize on the observed exit');
+  // Live-acceptance regression (nested invocation): a nested bash forks the
+  // sleeps, so the survivors are grandchildren of the recorded spawn, and ps
+  // renders the spawn's argv without its quote characters — the sweep must
+  // still find the recorded root and clear every descendant before the stop
+  // reports a plain "stopped" record.
+  const nestedSleeper = await manager.start({ command: 'bash -c "sleep 30 & sleep 30"' });
+  const nestedRows = () => (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
+    .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
+  let nestedBefore = 0;
+  const nestedDeadline = Date.now() + 8000;
+  while (Date.now() < nestedDeadline && (nestedBefore = nestedRows()) < 1) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(nestedBefore >= 1, `the nested sleep tree was not visible before the stop (${nestedBefore} rows)`);
+  const nestedStopStartMs = Date.now();
+  const stoppedNested = await manager.stop(nestedSleeper.id);
+  assert.equal(stoppedNested.state, 'exited', `nested managed stop did not settle the record: ${JSON.stringify(stoppedNested)}`);
+  assert.equal(stoppedNested.terminationReason, 'stopped', 'a successful nested stop must record the requested termination');
+  assert.equal(stoppedNested.cleanupError, undefined, `a successful nested stop must not carry a refusal: ${stoppedNested.cleanupError}`);
+  assert.ok(Date.now() - nestedStopStartMs < 15_000, `nested managed stop took ${Date.now() - nestedStopStartMs}ms — the record waited out a survivor`);
+  const nestedAfter = nestedRows();
+  assert.equal(nestedAfter, 0, `nested stop left sleep survivors alive (${nestedAfter} rows)`);
   await manager.close();
   // Direct shell timeout with refused termination: a finite owned child
   // must not force the request to wait for its eventual exit.
