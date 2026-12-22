@@ -17,6 +17,7 @@ import { redactSensitiveText } from "./redact.js";
 import type { SafetyAdvisory } from "./fullAccessSafety.js";
 import { resolveExecutionBackend, type BackendProcessHandle, type ExecutionBackend } from "./execution/index.js";
 import type { OperationManager } from "./operations/manager.js";
+import type { OperationSummary } from "./operations/types.js";
 
 export type WorkspaceProcessState = "running" | "stopping" | "exited" | "failed";
 export type WorkspaceProcessTerminationReason = "exit" | "signal" | "stopped" | "shutdown" | "spawn_error";
@@ -37,6 +38,8 @@ export interface WorkspaceProcessRecord {
   droppedOutputBytes: number;
   error?: string;
   cleanupError?: string;
+  cleanupDurationMs?: number;
+  settleDurationMs?: number;
   commandTransport?: BashInvocation["transport"];
   safetyAdvisories?: SafetyAdvisory[];
   interactive?: boolean;
@@ -86,6 +89,8 @@ interface ProcessEntry {
   retainedLimit: number;
   droppedBefore: number;
   requestedTermination?: WorkspaceProcessTerminationReason;
+  stopRequestedAt?: number;
+  cleanupDurationMs?: number;
   stopPromise?: Promise<WorkspaceProcessRecord>;
   inputPending?: boolean;
   closed: Promise<void>;
@@ -391,9 +396,21 @@ export class WorkspaceProcessManager {
     entry.record.signal = signal;
     entry.record.terminationReason = (!entry.backendHandle.cleanupError && !entry.record.error ? entry.requestedTermination : undefined) ?? (signal ? "signal" : "exit");
     if (entry.backendHandle.cleanupError) entry.record.cleanupError = entry.backendHandle.cleanupError;
+    // A stop-requested exit carries measured teardown timing: the accumulated
+    // signal/sweep work and the request-to-exit settle span. A self-exit with
+    // no stop request reports no timing — there was none to measure.
+    if (entry.stopRequestedAt !== undefined && entry.cleanupDurationMs !== undefined) {
+      entry.record.cleanupDurationMs = entry.cleanupDurationMs;
+      entry.record.settleDurationMs = Math.max(0, Date.parse(entry.record.endedAt) - entry.stopRequestedAt);
+    }
     entry.resolveClosed();
     const durationMs = Math.max(0, Date.now() - Date.parse(entry.record.startedAt));
-    void this.options.operationManager.complete(entry.record.operationId, { durationMs, exitCode, signal, terminationReason: entry.record.terminationReason, exitObserved: true, cleanupUnverified: Boolean(entry.record.cleanupError || entry.record.error) }).catch(() => { entry.record.error = "Exit observed; durable operation receipt update unverified."; });
+    const summary: OperationSummary = { durationMs, exitCode, signal, terminationReason: entry.record.terminationReason, exitObserved: true, cleanupUnverified: Boolean(entry.record.cleanupError || entry.record.error) };
+    if (entry.record.settleDurationMs !== undefined) {
+      summary.cleanupDurationMs = entry.record.cleanupDurationMs;
+      summary.settleDurationMs = entry.record.settleDurationMs;
+    }
+    void this.options.operationManager.complete(entry.record.operationId, summary).catch(() => { entry.record.error = "Exit observed; durable operation receipt update unverified."; });
   }
   private handleClose(entry: ProcessEntry): void {
     if (entry.record.state === "failed" || entry.record.state === "exited") this.trimExitedOutput(entry);
@@ -404,12 +421,13 @@ export class WorkspaceProcessManager {
     if (entry.stopPromise) return entry.stopPromise;
     entry.record.state = "stopping";
     entry.requestedTermination = reason;
+    entry.stopRequestedAt = Date.now();
     entry.stopPromise = this.attemptTermination(entry);
     return entry.stopPromise;
   }
 
   private async attemptTermination(entry: ProcessEntry): Promise<WorkspaceProcessRecord> {
-    entry.backend.stop(entry.backendHandle, "SIGTERM");
+    this.teardownAttempt(entry, "SIGTERM");
     if (entry.backendHandle.cleanupError && (entry.record.state === "running" || entry.record.state === "stopping")) entry.record.cleanupError = entry.backendHandle.cleanupError;
     const timeout = new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, 1_500);
@@ -417,7 +435,7 @@ export class WorkspaceProcessManager {
     });
     await Promise.race([entry.closed, timeout]);
     if (["running", "stopping"].includes(entry.record.state)) {
-      entry.backend.stop(entry.backendHandle, "SIGKILL");
+      this.teardownAttempt(entry, "SIGKILL");
       if (entry.backendHandle.cleanupError && (entry.record.state === "running" || entry.record.state === "stopping")) entry.record.cleanupError = entry.backendHandle.cleanupError;
       await Promise.race([entry.closed, new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 1_000);
@@ -427,8 +445,20 @@ export class WorkspaceProcessManager {
     if (entry.record.state === "stopping") {
       // Retain active ownership and the started receipt until an actual close.
       // Repeated stop calls must not initiate another blind signal sequence.
+      // The teardown work itself was still performed and measured; only the
+      // settle span stays unknown because no exit was observed.
+      if (entry.cleanupDurationMs !== undefined) entry.record.cleanupDurationMs = entry.cleanupDurationMs;
       entry.record.error = "Process exit unverified after bounded termination attempts; reconcile before retrying.";
     }
     return publicRecord(entry);
+  }
+
+  // Each signal attempt is measured wall time: the identity checks, the signal
+  // and (on Windows) the bounded msys descendant sweep all run synchronously
+  // inside backend.stop.
+  private teardownAttempt(entry: ProcessEntry, signal: NodeJS.Signals): void {
+    const attemptStartedAt = Date.now();
+    entry.backend.stop(entry.backendHandle, signal);
+    entry.cleanupDurationMs = (entry.cleanupDurationMs ?? 0) + Math.max(0, Date.now() - attemptStartedAt);
   }
 }

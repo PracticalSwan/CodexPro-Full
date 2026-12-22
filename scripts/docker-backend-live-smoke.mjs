@@ -93,6 +93,8 @@ try {
   const stopped = await manager.stop(proc.id);
   assert.equal(stopped.terminationReason, 'stopped');
   assert.equal(stopped.cleanupError, undefined);
+  assert.equal(typeof stopped.cleanupDurationMs, 'number', 'a docker-backend stop must report teardown timing');
+  assert.equal(typeof stopped.settleDurationMs, 'number', 'a docker-backend stop must report settle timing');
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(dockerNames(workspace.id).length, 0, 'managed container leaked');
   const shutdownProc = await manager.start({ command: 'printf shutdown-ready; sleep 30' });
@@ -101,6 +103,8 @@ try {
   const shutdown = manager.status(shutdownProc.id);
   assert.equal(shutdown.terminationReason, 'shutdown');
   assert.equal(shutdown.cleanupError, undefined);
+  assert.equal(typeof shutdown.cleanupDurationMs, 'number', 'a docker-backend shutdown must report teardown timing');
+  assert.equal(typeof shutdown.settleDurationMs, 'number', 'a docker-backend shutdown must report settle timing');
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(dockerNames(workspace.id).length, 0, 'shutdown container leaked');
   const transport = new StdioClientTransport({

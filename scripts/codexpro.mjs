@@ -2707,7 +2707,10 @@ function writeExecutionOutputs(root, contextDir, commandInfo, result, diffText, 
   const statusPath = resolveWorkspaceFile(root, path.join(contextDir, 'agent-status.md'));
   const diffPath = resolveWorkspaceFile(root, path.join(contextDir, 'implementation-diff.patch'));
   const logPath = resolveWorkspaceFile(root, path.join(contextDir, 'execution-log.jsonl'));
-  const commandText = executorCommandPreview(commandInfo);
+  // The command line may carry client-supplied tokens, so disk records redact
+  // it like every other persisted excerpt. The confirmation prompt stays raw
+  // on purpose: the operator approves exactly what runs.
+  const commandText = redactForLog(executorCommandPreview(commandInfo));
   const status = [
     '# Agent Execution Status',
     '',

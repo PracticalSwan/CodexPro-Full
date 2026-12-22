@@ -58,6 +58,8 @@ export function sanitizeOperationSummary(summary: OperationSummary | undefined):
     ...(Number.isFinite(summary.additions) ? { additions: Math.max(0, Math.floor(summary.additions!)) } : {}),
     ...(Number.isFinite(summary.deletions) ? { deletions: Math.max(0, Math.floor(summary.deletions!)) } : {}),
     ...(Number.isFinite(summary.durationMs) ? { durationMs: Math.max(0, Math.floor(summary.durationMs!)) } : {}),
+    ...(Number.isFinite(summary.cleanupDurationMs) ? { cleanupDurationMs: Math.max(0, Math.floor(summary.cleanupDurationMs!)) } : {}),
+    ...(Number.isFinite(summary.settleDurationMs) ? { settleDurationMs: Math.max(0, Math.floor(summary.settleDurationMs!)) } : {}),
     ...(summary.exitCode === null || Number.isInteger(summary.exitCode) ? { exitCode: summary.exitCode } : {}),
     ...(["normal", "timeout", "output_limit", "signal", "cancelled", "exit", "stopped", "shutdown", "spawn_error"].includes(summary.terminationReason ?? "") ? { terminationReason: summary.terminationReason } : {}),
     ...(summary.signal === null || (typeof summary.signal === "string" && /^SIG[A-Z0-9]{1,20}$/.test(summary.signal)) ? { signal: summary.signal } : {}),

@@ -26,6 +26,10 @@ for(const form of credentialForms){
   assert(!redactSensitiveText(form).includes(fixtureJwt),'JWT-shaped credential was returned without redaction');
 }
 assert(hasSecretValue(fixtureJwt),'raw JWT-shaped credential must be detected');
+// Two-segment alg:none form: credential-shaped without any signature segment.
+const fixtureJwtUnsigned = [Buffer.from(JSON.stringify({alg:'none'})).toString('base64url'),Buffer.from(JSON.stringify({sub:'fixture',exp:1})).toString('base64url')].join('.');
+assert(!redactSensitiveText(`bearer ${fixtureJwtUnsigned}`).includes(fixtureJwtUnsigned),'two-segment alg:none JWT-shaped credential was returned without redaction');
+assert(hasSecretValue(fixtureJwtUnsigned),'unsigned JWT-shaped credential must be detected');
 const longPayload = Buffer.from(JSON.stringify({note:'X'.repeat(1200)})).toString('base64url');
 const longJwt = [fixtureJwt.split('.')[0], longPayload, 'fixture-only-not-a-signature'].join('.');
 for (const form of [longJwt, 'access_token='+longJwt, JSON.stringify({accessToken:longJwt})]) {

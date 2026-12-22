@@ -16,6 +16,8 @@ export interface OperationSummary {
   signal?: NodeJS.Signals | null;
   exitObserved?: boolean;
   cleanupUnverified?: boolean;
+  cleanupDurationMs?: number;
+  settleDurationMs?: number;
   beforeHashes?: Record<string, string>;
   afterHashes?: Record<string, string>;
   note?: string;

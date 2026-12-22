@@ -14,13 +14,30 @@ import type { BackendProcessHandle, BackendStartRequest, ExecutionBackend, Execu
 // neither the recorded PID nor the raw spawn argument appears in the table.
 // The MSYS process table (ps -ef) still preserves the LOGICAL ancestry among
 // msys processes, so the sweep matches rows by the quote-normalized command
-// text, walks the logical tree, terminates every descendant msys PID, and
+// text (boundary-aware, so an ambient `sleep 300` never matches a child's
+// `sleep 30`), walks the logical tree, terminates every descendant msys PID, and
 // verifies within a bounded window that they actually left the table before
 // the stop may report a plain stopped record.
 type Row = { pid: string; ppid: string; command: string };
 
 function normalizeMsysCommandText(text: string): string {
   return text.replace(/["']/g, "");
+}
+
+// Boundary-aware containment for command-text matching: the child's command
+// text must not adopt an unrelated process whose command merely extends it
+// (`sleep 300` contains `sleep 30` as a raw substring). A match counts when
+// it ends at the row boundary or is followed by a non-token character; a
+// hyphen continues a token just like a word character does.
+function normalizedCommandContains(rowText: string, matchText: string): boolean {
+  if (!matchText) return false;
+  let index = rowText.indexOf(matchText);
+  while (index !== -1) {
+    const end = index + matchText.length;
+    if (end === rowText.length || !/[A-Za-z0-9_-]/.test(rowText[end])) return true;
+    index = rowText.indexOf(matchText, index + 1);
+  }
+  return false;
 }
 
 function msysDescendantSweep(child: ChildProcess): string | undefined {
@@ -38,7 +55,9 @@ function msysDescendantSweep(child: ChildProcess): string | undefined {
   const listRows = (): Row[] => {
     const listing = spawnSync(psPath, ["-ef"], {
       encoding: "utf8",
-      timeout: 10_000,
+      // A local msys ps answers in milliseconds; a hung listing must not
+      // stretch this synchronous stop path anywhere near its timeout.
+      timeout: 2_500,
       windowsHide: true,
       cwd: path.dirname(spawnfile)
     });
@@ -51,7 +70,11 @@ function msysDescendantSweep(child: ChildProcess): string | undefined {
     return rows;
   };
   const rows = listRows();
-  const matched = rows.filter((row) => normalizeMsysCommandText(row.command).includes(matchText));
+  if (!rows.length) {
+    if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep could not list the process table`);
+    return "msys descendant sweep could not list the process table; tree termination beyond the direct child is unverified.";
+  }
+  const matched = rows.filter((row) => normalizedCommandContains(normalizeMsysCommandText(row.command), matchText));
   if (!matched.length) return undefined;
   // A forked msys shell carries the same command text as its parent; only
   // treat unrelated same-command processes as ambiguity. Topmost rows whose
@@ -98,9 +121,10 @@ function msysDescendantSweep(child: ChildProcess): string | undefined {
   killDescendants(descendants);
   // A plain stopped record must mean the descendants are actually gone: probe
   // the table until the killed pids leave it, retrying between probes. Bounded
-  // and synchronous — the stop path already blocks on its taskkill probes —
-  // and persistence degrades the record through the returned note instead of
-  // claiming a clean tree.
+  // and synchronous — at most 4 probes of 250 ms plus ps listings capped at
+  // 2.5 s each (healthy listings answer in milliseconds) — and persistence
+  // degrades the record through the returned note instead of claiming a clean
+  // tree.
   const descendantSet = new Set(descendants);
   for (let attempt = 0; attempt < 4; attempt++) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);

@@ -109,10 +109,15 @@ function assertNoFragment(lines, secrets) {
 // 1g. Mechanism witness for the corrected defect: applying the same patterns
 // per raw chunk (pre-fix behavior) leaks the fragment that line buffering now
 // catches. This documents why the reassembly exists, using the real pattern.
+// The split sits three characters into the second segment: the two-segment
+// redaction form closed the "complete header.payload in one chunk" gap, but a
+// boundary inside a segment still leaves neither chunk with a matchable
+// credential-shaped literal while the credential's bytes leak across it.
 {
   const line = `Authorization: Bearer ${fixtureJwt}\n`;
-  const perChunkJoined = redactForLog(line.slice(0, 30)) + redactForLog(line.slice(30));
-  assert(perChunkJoined.includes(JWT_SEGMENTS[1]),
+  const splitAt = line.indexOf(fixtureJwt) + fixtureJwt.indexOf('.') + 1 + 3;
+  const perChunkJoined = redactForLog(line.slice(0, splitAt)) + redactForLog(line.slice(splitAt));
+  assert(perChunkJoined.includes(JWT_SEGMENTS[1].slice(3)),
     'expected the pre-fix per-chunk application to leak the split JWT (mechanism witness)');
   console.log('[credential] chunk-boundary defect mechanism witnessed against per-chunk redaction');
 }

@@ -67,6 +67,8 @@ try {
   const exited = manager.status(noisy.id);
   assert.equal(exited.state, 'exited');
   assert.equal(exited.exitCode, 0);
+  assert.equal(exited.cleanupDurationMs, undefined, 'a self-exit without any stop request must not report teardown timing');
+  assert.equal(exited.settleDurationMs, undefined, 'a self-exit without any stop request must not report settle timing');
   assert.ok(
     exited.retainedOutputBytes <= config.maxProcessReadBytes,
     `exited process retained ${exited.retainedOutputBytes} bytes beyond the live read cap ${config.maxProcessReadBytes}`
@@ -164,6 +166,8 @@ try {
   assert.equal(actualExit.state, 'exited', 'later actual exit was lost');
   assert.equal(actualExit.exitCode, 0);
   assert.equal(actualExit.terminationReason, 'exit', 'refused stop was reported as successful termination');
+  assert.equal(typeof actualExit.cleanupDurationMs, 'number', 'a refused stop still measured its teardown attempts');
+  assert.equal(typeof actualExit.settleDurationMs, 'number', 'the eventual exit after a refused stop still reports the settle span');
   // A managed stop must terminate the whole spawned tree. On Windows the
   // msys fork layer orphans grandchildren — their OS parent chain breaks at
   // an intermediate that exits immediately — so taskkill /t alone leaves a
@@ -202,6 +206,9 @@ try {
   assert.equal(stoppedSleeper.cleanupError, undefined, `a successful stop must not carry a refusal: ${stoppedSleeper.cleanupError}`);
   assert.equal(stoppedSleeper.error, undefined, `a successful stop must not report an unverified exit: ${stoppedSleeper.error}`);
   assert.ok(stopDurationMs < 15_000, `managed stop took ${stopDurationMs}ms — the record waited out a survivor instead of the OS exit`);
+  assert.equal(typeof stoppedSleeper.cleanupDurationMs, 'number', 'a stopped record must report the measured teardown duration');
+  assert.equal(typeof stoppedSleeper.settleDurationMs, 'number', 'a stopped record must report the request-to-exit settle span');
+  assert.ok(stoppedSleeper.settleDurationMs <= stopDurationMs + 50, 'settle span must fit inside the observed stop wall time');
   const sleepRowsAfter = (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
     .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
   assert.ok(sleepRowsAfter < sleepRowsBefore, `stop left the sleep grandchild alive (${sleepRowsAfter} rows after, ${sleepRowsBefore} before)`);
@@ -216,6 +223,8 @@ try {
   }
   assert.match(JSON.stringify(stopReceipt), /"terminationReason":"stopped"/, `stop receipt did not record the requested termination: ${JSON.stringify(stopReceipt).slice(0, 400)}`);
   assert.equal(stopReceipt.state, 'completed', 'stop receipt did not finalize on the observed exit');
+  assert.equal(typeof stopReceipt.summary?.cleanupDurationMs, 'number', 'the stop receipt must carry the measured teardown duration');
+  assert.equal(typeof stopReceipt.summary?.settleDurationMs, 'number', 'the stop receipt must carry the request-to-exit settle span');
   // Live-acceptance regression (nested invocation): a nested bash forks the
   // sleeps, so the survivors are grandchildren of the recorded spawn, and ps
   // renders the spawn's argv without its quote characters — the sweep must
@@ -236,8 +245,33 @@ try {
   assert.equal(stoppedNested.terminationReason, 'stopped', 'a successful nested stop must record the requested termination');
   assert.equal(stoppedNested.cleanupError, undefined, `a successful nested stop must not carry a refusal: ${stoppedNested.cleanupError}`);
   assert.ok(Date.now() - nestedStopStartMs < 15_000, `nested managed stop took ${Date.now() - nestedStopStartMs}ms — the record waited out a survivor`);
+  assert.equal(typeof stoppedNested.cleanupDurationMs, 'number', 'a stopped nested record must report teardown timing');
+  assert.equal(typeof stoppedNested.settleDurationMs, 'number', 'a stopped nested record must report settle timing');
   const nestedAfter = nestedRows();
   assert.equal(nestedAfter, 0, `nested stop left sleep survivors alive (${nestedAfter} rows)`);
+  // Ambient-superstring regression: an unrelated `sleep 300` contains the
+  // child's `sleep 30` command text as a raw substring. Boundary-aware match
+  // must reject it, or the sweep sees two tree roots, stands down, and
+  // degrades a stop that actually cleared the whole tree.
+  const shortSleeper = await manager.start({ command: 'sleep 30' });
+  const decoy = await manager.start({ command: 'sleep 300' });
+  const superstringRows = () => (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
+    .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
+  let superstringBefore = 0;
+  const superstringDeadline = Date.now() + 8000;
+  while (Date.now() < superstringDeadline && (superstringBefore = superstringRows()) < 2) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(superstringBefore >= 2, `the short sleeper and its superstring decoy were not both visible (${superstringBefore} rows)`);
+  const stoppedShort = await manager.stop(shortSleeper.id);
+  assert.equal(stoppedShort.state, 'exited', `the superstring decoy degraded the stop record: ${JSON.stringify(stoppedShort)}`);
+  assert.equal(stoppedShort.terminationReason, 'stopped', `an ambient superstring must not stand the sweep down: ${stoppedShort.cleanupError}`);
+  assert.equal(stoppedShort.cleanupError, undefined, `boundary matching must reject the ambient superstring row: ${stoppedShort.cleanupError}`);
+  assert.equal(typeof stoppedShort.settleDurationMs, 'number', 'the decoy-scenario stop must still report settle timing');
+  const superstringAfter = superstringRows();
+  assert.equal(superstringAfter, 1, `expected only the decoy sleep 300 to survive (got ${superstringAfter} rows — wrong-kill or survivor)`);
+  const stoppedDecoy = await manager.stop(decoy.id);
+  assert.equal(stoppedDecoy.state, 'exited', `the decoy did not stop cleanly: ${JSON.stringify(stoppedDecoy)}`);
   await manager.close();
   // Direct shell timeout with refused termination: a finite owned child
   // must not force the request to wait for its eventual exit.
@@ -270,6 +304,8 @@ try {
   const stopped = manager.status(long.id);
   assert.equal(stopped.state, 'exited', 'shutdown must observe owned process exit');
   assert.equal(stopped.terminationReason, 'shutdown');
+  assert.equal(typeof stopped.cleanupDurationMs, 'number', 'a shutdown termination must report teardown timing');
+  assert.equal(typeof stopped.settleDurationMs, 'number', 'a shutdown termination must report settle timing');
 
 } finally {
   console.log('[process smoke] test fixture teardown');
