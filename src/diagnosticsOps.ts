@@ -108,7 +108,15 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
   // capacity rejections, interruptions and internal errors remain degradation
   // signals. Genuine capacity pressure still degrades through
   // capacity_rejected, which stays in the degradation set.
-  const degradationFailures = sessionOrTransport.filter(event => !KNOWN_REMOVED_SESSION_REASONS.has(event.reason ?? ""));
+  // A DELETE that arrives with no session id at all is the OpenAI tunnel
+  // client's per-connection cleanup for a session it does not hold (23 of the
+  // 24 live failures on the operator's healthy ChatGPT session); nothing
+  // exists to remove, the 400 envelope is protocol-correct, and the traffic
+  // is expected client lifecycle rather than service degradation. It keeps
+  // counting in every failure counter and detail split; only the verdict
+  // weights it as churn. A response-expecting POST or GET with no session id
+  // stays suspect and keeps degrading.
+  const degradationFailures = sessionOrTransport.filter(event => !KNOWN_REMOVED_SESSION_REASONS.has(event.reason ?? "") && event.sessionState !== "DELETE:no_session");
   const recentExpectedSessionChurn = sessionOrTransport.length - degradationFailures.length;
   const capacityReached = sessionCapacity !== undefined && activeSessions >= sessionCapacity;
   const recentDegradation = degradationFailures.length >= 3 || ((occupancy?.session_capacity_blocked ?? capacityReached) && degradationFailures.length > 0);

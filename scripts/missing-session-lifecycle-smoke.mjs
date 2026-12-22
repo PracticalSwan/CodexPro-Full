@@ -309,6 +309,27 @@ try {
   assert.equal(connection.response_evidence, "local_http_only_not_client_delivery");
   note(`verdict after F1/F2/F3/F5/F6: state=${connection.state}, known-removed churn=${connection.recent_expected_session_churn} (healthy, not suppressed)`);
 
+  // ---- F9: no-session DELETE cleanup churn -> counted, not degrading ----
+  // Live evidence (0.38.3 operator session): the OpenAI tunnel client sends
+  // DELETE /mcp with NO session header 23 times during one healthy
+  // conversation as per-connection cleanup for sessions it does not hold.
+  // Nothing exists to remove and the 400 envelope is protocol-correct, so
+  // this traffic keeps every failure counter but must not degrade the
+  // verdict; a response-expecting POST without a session stays suspect.
+  before = await instance1.diagnostics();
+  for (let i = 1; i <= 4; i += 1) await instance1.rawNoSessionDelete();
+  await instance1.ping(sessionE); // trailing ok response so the verdict reflects the failure history
+  after = await instance1.diagnostics();
+  assert.deepEqual(failureDeltas(before, after), { missing_session: 4 }, "F9 no-session DELETEs must count as missing_session failures");
+  assert.equal(detailDelta(before, after, "DELETE:no_session"), 4, "F9 must attribute the no-session DELETEs by method");
+  connection = await waitFor(async () => {
+    const current = await instance1.diagnostics();
+    return current.state === "healthy" ? current : null;
+  }, { tries: 300, pauseMs: 100 });
+  assert.ok(connection, "four no-session DELETEs must not degrade a healthy verdict (expected client cleanup churn)");
+  assert.ok(connection.recent_expected_session_churn >= 4, "the DELETE churn must stay visible in the expected-churn counter");
+  note(`F9 no-session DELETE x4 -> counted as missing_session failures, verdict stays healthy, churn=${connection.recent_expected_session_churn}`);
+
   // ---- F4: never-seen ids -> never_seen and a degraded verdict ----
   before = await instance1.diagnostics();
   for (let i = 1; i <= 3; i += 1) await instance1.stalePost(randomUUID(), `f4-never-seen-${i}`);

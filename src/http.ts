@@ -2387,6 +2387,11 @@ async function main(): Promise<void> {
   type HttpFailureReason = "auth_failure" | "auth_rate_limited" | "origin_denied" | "host_denied" | "admin_local_only" | "missing_session" | "missing_session_reinitialize" | "invalid_session" | "unknown_session" | "session_expired" | "session_evicted" | "session_history_exhausted" | "capacity_rejected" | "malformed_request" | "payload_too_large" | "transport_interrupted" | "protocol_rejected" | "internal_error";
   const responseReasons = new WeakMap<Response, HttpFailureReason>();
   function failure(res: Response, reason: HttpFailureReason): void { responseReasons.set(res, reason); }
+  // Sanitized missing-session detail label (method:class, e.g. DELETE:no_session)
+  // carried on the failed response event so the connection verdict can weight
+  // known-benign client lifecycle traffic without suppressing the counters.
+  const responseSessionStates = new WeakMap<Response, string>();
+  function markSessionState(res: Response, label: string): void { responseSessionStates.set(res, label); }
   // Sessionless-but-expected arrivals (GET /mcp probes without a session
   // header, notification-only POSTs) get the same fail-closed 400 session-error
   // envelope, but a correct protocol rejection is handling, not an operational
@@ -2440,8 +2445,10 @@ async function main(): Promise<void> {
           return;
         }
         const reason = sessionlessKind && interrupted ? "transport_interrupted" : responseReasons.get(res) ?? (res.statusCode >= 500 ? "internal_error" : res.statusCode >= 400 ? "protocol_rejected" : interrupted ? "transport_interrupted" : undefined);
+        const failureSessionState = responseSessionStates.get(res);
         telemetry.record({ stage: "response", status: reason ? "error" : "ok", backend: "http", entityId: requestId,
-          ...(reason ? { event: "http_" + reason, reason } : req.method === "GET" && !res.writableFinished ? { sessionState: "stream_closed" } : {}) });
+          ...(reason ? { event: "http_" + reason, reason } : req.method === "GET" && !res.writableFinished ? { sessionState: "stream_closed" } : {}),
+          ...(reason && failureSessionState ? { sessionState: failureSessionState } : {}) });
       };
       res.once("finish", () => recordResponse(false));
       res.once("close", () => recordResponse(!res.writableFinished && !(req.method === "GET" && res.headersSent && res.statusCode < 400)));
@@ -2635,8 +2642,10 @@ async function main(): Promise<void> {
       // their invalid_session failure classification.
       const classification = missing ? "no_session" : malformed ? undefined : removed ? removed.reason : "never_seen";
       if (classification) {
+        const detailLabel = `${missingSessionMethod(httpMethod)}:${classification}`;
+        markSessionState(res, detailLabel);
         telemetry.record({ stage: "backend", status: "degraded", backend: "http",
-          event: `missing_session_detail:${missingSessionMethod(httpMethod)}:${classification}`,
+          event: `missing_session_detail:${detailLabel}`,
           sessionState: classification });
       }
     }
