@@ -176,7 +176,11 @@ try {
   const sleeper = await manager.start({ command: `sleep 30 && echo NEVER-PRINTED # ${stopMarker}` });
   const runtime = resolveBashRuntime(config);
   assert.ok(runtime.available && runtime.executable, 'bash runtime unavailable for the stop-tree regression');
-  const psPath = runtime.executable.replace(/[\\/]bin[\\/]bash\.exe$/i, '\\usr\\bin\\ps.exe');
+  // Windows derives the Git-for-Windows msys ps from the bash runtime; other
+  // platforms expose the same table through the native ps.
+  const psPath = process.platform === 'win32'
+    ? runtime.executable.replace(/[\\/]bin[\\/]bash\.exe$/i, '\\usr\\bin\\ps.exe')
+    : 'ps';
   const countMarkerRows = () => (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
     .split(/\r?\n/).filter((line) => line.includes(stopMarker)).length;
   let beforeRows = 0;

@@ -94,12 +94,27 @@ try {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert(staleHandle.child.exitCode !== null || staleHandle.child.signalCode !== null, 'stale fixture child did not exit');
-    // Simulate a stale handle: the recorded spawn identity belongs to a process
-    // that no longer holds this PID.
+    // Simulate a stale handle whose recorded child already exited: the PID may
+    // belong to an unrelated process now, but the stop must report the exit
+    // truthfully and send no signal to whoever owns the PID.
     staleHandle.child.pid = victim.pid;
     hostBackend.stop(staleHandle, 'SIGTERM');
-    assert.match(String(staleHandle.cleanupError), /refused/i, 'a stale handle identity must be refused before signaling');
+    assert.match(String(staleHandle.cleanupError), /Process already exited before this termination attempt; no signal was sent\./, 'a stop after the recorded child exited must report the exit instead of signaling');
     let victimAlive = true;
+    try { process.kill(victim.pid, 0); } catch (error) { victimAlive = error.code === 'EPERM'; }
+    assert(victimAlive, 'a refused stop must not signal the unrelated process now holding the PID');
+
+    // The identity refusal keeps covering the live-child case: a stale handle
+    // whose recorded child still runs must be refused before any signal, and
+    // neither the PID's current owner nor the recorded child may be harmed.
+    const liveStaleHandle = hostStart('setInterval(()=>{},250);');
+    fixtureChildren.push(liveStaleHandle.child);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert(liveStaleHandle.child.exitCode === null && liveStaleHandle.child.signalCode === null, 'live stale fixture child exited early');
+    liveStaleHandle.child.pid = victim.pid;
+    hostBackend.stop(liveStaleHandle, 'SIGTERM');
+    assert.match(String(liveStaleHandle.cleanupError), /refused/i, 'a stale live-child handle identity must be refused before signaling');
+    victimAlive = true;
     try { process.kill(victim.pid, 0); } catch (error) { victimAlive = error.code === 'EPERM'; }
     assert(victimAlive, 'a refused stop must not signal the unrelated process now holding the PID');
   } finally {
