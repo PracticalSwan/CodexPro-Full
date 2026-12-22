@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.38.4 (2026-12-22; release candidate)
+## 0.38.4 (2026-12-23)
 
 - Expose measured stop-receipt timing: stopping an owned workspace process now carries `cleanupDurationMs` (cumulative wall time across the bounded termination attempts — identity re-checks, signal delivery and the Windows msys descendant sweep) and `settleDurationMs` (stop request to observed exit) on both the process record and its durable operation receipt, persisted through the receipt sanitizer. A self-exit with no stop request reports no timing, and an exit unverified after bounded attempts reports only the measured teardown work — the record never fabricates a measurement.
 - Harden the msys descendant sweep against ambient command-text collisions: process-table rows now match the child's command text only at a token boundary, so an unrelated `sleep 300` can no longer make a `sleep 30` stop stand down as ambiguous (or, in the single-row corner case, adopt the wrong root); a sweep that cannot list the process table now degrades the record truthfully instead of silently skipping tree verification; and the ps listing timeout drops from 10 s to 2.5 s to bound the synchronous stop path. The suite stops a `sleep 30` beside a live `sleep 300` decoy and proves a plain `stopped` record with only the decoy surviving.
