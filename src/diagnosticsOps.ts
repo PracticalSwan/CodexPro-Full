@@ -7,6 +7,8 @@ import { explainCapabilities, type CapabilityExplanation, type CapabilityExplana
 export interface SessionOccupancy {
   busy_sessions: number;
   idle_sessions: number;
+  oldest_idle_session_ms: number | null;
+  http_session_ttl_ms: number;
   pending_initializations: number;
   session_capacity_blocked: boolean;
   session_initializations: number;

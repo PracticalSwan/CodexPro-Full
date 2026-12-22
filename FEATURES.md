@@ -127,7 +127,7 @@ The raw server has additional settings in [Resource limits](#resource-limits) an
 | Local services | `probe_local_service` |
 | Goals | `propose_goal`, `approve_goal`, `start_goal`, `goal_status`, `list_goals`, `pause_goal`, `resume_goal`, `cancel_goal`, `review_goal`, `project_goal` |
 | Handoffs | `handoff_to_agent`, `handoff_to_codex`, `read_handoff`, `wait_for_handoff`, `export_pro_context` |
-| Connection diagnostics | `connection_diagnostics`, `tool_surface_diagnostics`, `server_config`, `project_trust_status`, `local_telemetry`, `activity_log`, `codexpro_self_test`; `connection_diagnostics` reports arrivals, dispatches, failures by reason, sessionless-probe counts, and sanitized stale-session detail splits (`missing_session_kinds` by method and retirement origin, plus `recent_expected_session_churn`) that separate known-removed client-lifecycle churn from suspect traffic (see [connection verification](docs/usage-workflows.md#connection-verification)) |
+| Connection diagnostics | `connection_diagnostics`, `tool_surface_diagnostics`, `server_config`, `project_trust_status`, `local_telemetry`, `activity_log`, `codexpro_self_test`; `connection_diagnostics` reports arrivals, dispatches, failures by reason, sessionless-probe counts, and sanitized stale-session detail splits (`missing_session_kinds` by method and retirement origin, plus `recent_expected_session_churn`) that separate known-removed client-lifecycle churn from suspect traffic, with retention visibility (`http_session_ttl_ms`, `oldest_idle_session_ms`) for bounded session expiry (see [connection verification](docs/usage-workflows.md#connection-verification)) |
 
 ## Workspace identity and context
 

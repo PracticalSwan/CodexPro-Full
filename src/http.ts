@@ -2560,9 +2560,18 @@ async function main(): Promise<void> {
   function sessionOccupancy() {
     const busy = [...transports.values()].filter(record => record.activeRequests > 0 || record.activeTools > 0 || record.closing).length;
     const idle = transports.size - busy;
+    // Retention visibility: how close the oldest idle session sits to its TTL
+    // expiry, so a burst of client-minted sessions reads as bounded churn
+    // approaching retirement rather than an unbounded leak.
+    const now = Date.now();
+    const idleLastSeen = [...transports.values()]
+      .filter(record => !(record.activeRequests > 0 || record.activeTools > 0 || record.closing))
+      .map(record => record.lastSeenAt);
     return {
       busy_sessions: busy,
       idle_sessions: idle,
+      oldest_idle_session_ms: idleLastSeen.length ? Math.max(0, now - Math.min(...idleLastSeen)) : null,
+      http_session_ttl_ms: config.httpSessionTtlMs,
       pending_initializations: pendingInitializations,
       session_capacity_blocked: transports.size + pendingInitializations >= config.maxHttpSessions && idle === 0,
       session_initializations: sessionInitializations,

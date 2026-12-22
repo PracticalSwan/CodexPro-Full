@@ -111,6 +111,8 @@ try{
   assert.equal(busyCapacity.idle_sessions,0);
   assert.equal(busyCapacity.session_capacity_blocked,true);
   assert.equal(busyCapacity.pending_initializations,0);
+  assert.equal(busyCapacity.http_session_ttl_ms,60000);
+  assert.equal(busyCapacity.oldest_idle_session_ms,null,"a fully busy capacity state has no idle session to age");
   const done=await active;assert.equal(done.isError,undefined);assert.match(JSON.stringify(done.structuredContent),/finished/);
   // Abrupt response loss must be recorded without silently retrying the mutation.
   const controller = new AbortController();
@@ -196,6 +198,9 @@ try{
   assert.equal(recoveredHealth.busy_sessions,0);
   assert.equal(recoveredHealth.idle_sessions,1);
   assert.equal(recoveredHealth.session_capacity_blocked,false);
+  assert.equal(recoveredHealth.http_session_ttl_ms,60000);
+  assert.equal(typeof recoveredHealth.oldest_idle_session_ms,"number");
+  assert(recoveredHealth.oldest_idle_session_ms>=0&&recoveredHealth.oldest_idle_session_ms<60000,"the retained idle session must read as inside its TTL window");
   // A transport-level rejection happens before dispatch; its admitted request
   // IDs must be released instead of burning the session history.
   const batchIds=Array.from({length:101},(_,i)=>5000+i);
@@ -213,6 +218,7 @@ try{
     const expiredEvidence=await diagnostics();
     assert(expiredEvidence.http_failure_reasons?.session_expired>=1);
     assert(expiredEvidence.session_retirements.expired>=1);
+    assert.equal(expiredEvidence.oldest_idle_session_ms,null,"no idle session remains after the TTL expiry");
     const reconnect=await init();assert.equal(reconnect.status,200);await reconnect.text();
   }
   if(process.argv.includes("--history")){
