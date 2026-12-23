@@ -12,13 +12,20 @@ import {
 } from "./fullAccessSafety.js";
 import { redactSensitiveText } from "./redact.js";
 
-// Three-verdict command classification for Full/Unrestricted Bash. The engine is
+// Command classification for Full/Unrestricted Bash. The engine is
 // consultative: it is only consulted when the caller has decided the verdict
 // path is active (bashMode "full" with an expanded access profile). Safe and
 // legacy-full behavior never changes because they never reach this module.
 // Static accident prevention, not authorization: containment is enforced by the
 // caller's PathGuard at execution time, not here.
-export type CommandVerdict = "allow" | "require_approval" | "hard_deny";
+// Tier decision (2026-12-23 operator directive): hard denies are reserved for
+// what must be blocked (structural/transport refusals, the 16-target integrity
+// bound, opaque nesting). Irreversible, broad or high-impact content-policy
+// risks ask the operator (require_approval, with a warn-first risk context);
+// routine-destructive risks execute with a nonblocking double-check warning
+// ("warn"); recoverable-by-design risks execute with a plain advisory
+// ("allow"). No deny tier, no risk scores.
+export type CommandVerdict = "allow" | "warn" | "require_approval" | "hard_deny";
 
 export interface CommandClassification {
   verdict: CommandVerdict;
@@ -74,7 +81,7 @@ export function commandHardDenial(classification: CommandClassification): Error 
 }
 
 interface Outcome {
-  verdict: "require_approval" | "hard_deny";
+  verdict: "allow" | "warn" | "require_approval" | "hard_deny";
   category: string;
   reason: string;
   /** Declared consequences for the approval binding; undefined means repo-level (resolved to "."). */
@@ -86,6 +93,90 @@ function requireApproval(category: string, reason: string, affected?: CommandAff
 }
 function hardDeny(category: string, reason: string): Outcome {
   return { verdict: "hard_deny", category, reason };
+}
+// Nonblocking double-check warning: the command executes, and the reason rides
+// the advisory stream so the caller can verify before relying on the result.
+function warn(category: string, reason: string, affected?: CommandAffectedEntry[]): Outcome {
+  return { verdict: "warn", category, reason, ...(affected !== undefined ? { affected } : {}) };
+}
+// Plain allow with a stated advisory (recoverable-by-design consequences).
+function allowAdvisory(category: string, reason: string, affected?: CommandAffectedEntry[]): Outcome {
+  return { verdict: "allow", category, reason, ...(affected !== undefined ? { affected } : {}) };
+}
+
+/** Operator-facing risk context for an approval-class category (2026-12-23 tier decision). */
+export interface ApprovalRiskContext {
+  /** One-sentence statement of what the approved command can destroy or change. */
+  risk: string;
+  /** How the effect is undone, or a plain statement that it is not reversible. */
+  reversibility: string;
+  /** 2-3 imperative checks the operator performs before approving. */
+  verify: string[];
+}
+
+// Plain sentences keyed by the classifier categories that reach the ASK tier.
+// Reversible categories say how (reflog, re-set value, restartable service);
+// irreversible ones say so plainly. No scores, no links.
+const approvalRiskContexts: Record<string, ApprovalRiskContext> = {
+  file_removal: {
+    risk: "Clearing the target erases its content in place; the item remains but its content does not.",
+    reversibility: "Cleared file content is not recoverable unless a copy or a Git-tracked version exists.",
+    verify: ["Confirm the bound path is the exact item to clear.", "Check no unbacked work lives only in that content.", "Prefer a reviewed exact-file removal when the whole item is expendable."]
+  },
+  directory_cleanup: {
+    risk: "Recursive removal deletes the target directory and everything beneath it in one step.",
+    reversibility: "Removed untracked content cannot be restored; Git-tracked files can be restored from the repository.",
+    verify: ["List the directory contents and confirm every entry is expendable.", "Confirm the exact bound directory is the intended sweep root.", "Prefer enumerated per-file removal for anything you have not reviewed."]
+  },
+  git_maintenance: {
+    risk: "Rewrites or discards Git history or working-tree state (reset, clean, restore, rebase, stash discard, forced push or reflog removal).",
+    reversibility: "Committed states stay recoverable through the reflog until it expires; uncommitted and untracked content is gone once discarded.",
+    verify: ["Run git status and confirm what would be discarded or rewritten.", "Note the current HEAD so the reflog window is usable.", "Confirm no stash, worktree or untracked path in scope is still needed."]
+  },
+  destructive_synchronization: {
+    risk: "Mirror or purge synchronization deletes destination files that are absent from the source.",
+    reversibility: "Deleted destination content is recoverable only from backups.",
+    verify: ["Preview the transfer first (robocopy /L or rsync --dry-run).", "Confirm the destination tree holds nothing unique.", "Verify source and destination are not swapped."]
+  },
+  storage_destruction: {
+    risk: "Destroys filesystem or disk contents (format, wipe, recycle-bin discard); destruction at this level does not keep copies.",
+    reversibility: "Destroyed storage content is unrecoverable without an existing backup.",
+    verify: ["Confirm the exact device, volume or bin is the intended target.", "Verify a current backup exists outside the destroyed scope.", "Confirm no mounted volume or active session depends on the target."]
+  },
+  windows_config_registry: {
+    risk: "Persists a registry or environment change that survives the session and affects every process that reads it.",
+    reversibility: "Re-set the previous value (or re-import a reg export) to undo the change.",
+    verify: ["Record the current value or export the key first (reg export).", "Confirm the exact key path, value name and hive.", "Prefer HKCU scope over machine-wide scope when both work."]
+  },
+  system_administration: {
+    risk: "Changes system-wide state: uninstalling packages, terminating processes or reconfiguring services outside any workspace.",
+    reversibility: "Packages can be reinstalled, services restarted and processes relaunched; unsaved process state is lost.",
+    verify: ["Record the package, process or service being changed so it can be restored.", "Confirm the target is not needed by a running service or session.", "Prefer the least destructive verb available."]
+  },
+  security_state: {
+    risk: "Touches system-critical processes or security software (Defender, firewall, security center); the change can disable protection or destabilize Windows.",
+    reversibility: "Reverting the exact setting or restarting the service restores protection, but the unprotected window already happened.",
+    verify: ["Verify the exact image, service or unit name before approving.", "Confirm the change is required and scoped as narrowly as possible.", "Plan the explicit revert (re-enable, restart) before approving."]
+  },
+  protected_state: {
+    risk: "The operation targets credential or security-state material (.env, .ssh, .gnupg, .aws, .kube, key material) or reserved runtime state.",
+    reversibility: "Deleted or overwritten credential material is not recoverable.",
+    verify: ["Confirm the exact target really is expendable.", "Verify no alternate credential copy exists before proceeding.", "Re-check the command for a typo in the target path."]
+  },
+  unresolved_target: {
+    risk: "The command's real targets are dynamic, wildcarded or otherwise unenumerable, so static inspection cannot bound the effect.",
+    reversibility: "Unknown targets may include unrecoverable content.",
+    verify: ["Enumerate the exact literal targets first and resubmit them.", "Dry-run the expansion (echo, -print, -WhatIf) to see the real set.", "Do not approve a set you have not seen listed."]
+  },
+  package_cache_pruning: {
+    risk: "Discards local package caches or build outputs.",
+    reversibility: "Cache contents are re-downloadable; builds may re-fetch and rebuild.",
+    verify: ["Confirm offline work does not depend on the cache right now.", "Accept the re-fetch cost on the next build."]
+  }
+};
+
+export function approvalRiskContext(category: string): ApprovalRiskContext | undefined {
+  return approvalRiskContexts[category];
 }
 function redact(text: string): string {
   return redactSensitiveText(text);
@@ -119,7 +210,8 @@ function displayTarget(workspacePath: string, word: string): string {
 
 // Protected-state quick check, following the SAFE_BLOCKED_PATTERNS credential
 // precedent (src/bashOps.ts): .env, .ssh, .gnupg, .aws, .kube, credentials,
-// id_rsa*, .pem/.pfx/.p12 targets are never approvable.
+// id_rsa*, .pem/.pfx/.p12 targets ask with the protected_state category instead
+// of riding the ordinary removal tiers (2026-12-23 tier decision).
 function isProtectedPathValue(value: string): boolean {
   const lower = value.toLowerCase();
   for (const segment of lower.split(/[\\/]/)) {
@@ -137,7 +229,7 @@ function protectedTarget(workspacePath: string, word: string): boolean {
 }
 
 const PROTECTED_REASON =
-  "target matches a protected credential or security-state location (.env/.ssh/.gnupg/.aws/.kube/key material); these targets are never approvable";
+  "target matches a protected credential or security-state location (.env/.ssh/.gnupg/.aws/.kube/key material); approve only after confirming the exact target and that expendable credential material is intended";
 
 // Shared option/operand splitting for target analysis. Options stop at "--";
 // dialect-specific option syntax is handled by the caller-provided predicates.
@@ -184,61 +276,61 @@ function shRecursive(option: string): boolean {
 function analyzeRemoval(context: { exe: string; dialect: SafetyDialect; argv: readonly SafetyWord[]; stdinFed: boolean }, workspacePath: string): Outcome {
   const { exe, dialect, argv } = context;
   if (context.stdinFed) {
-    return hardDeny("unresolved_target", "xargs appends unenumerable stdin items to the removal operands");
+    return requireApproval("unresolved_target", "xargs appends unenumerable stdin items to the removal operands; enumerate and verify every item in a reviewed list first");
   }
   if (["clear-item", "clear-content", "clc"].includes(exe)) {
-    return hardDeny("file_removal", "raw removal command");
+    return requireApproval("file_removal", "raw removal command clears the target item's content in place; cleared file content is not recoverable, so confirm the exact target before approving");
   }
   const isDirectoryForm = exe === "rmdir" || exe === "rd";
   const valueOptions = dialect === "ps" ? (option: string) => /^-(?:p|pa|pat|path|l|li|lit|lite|liter|litera|literpa|literalpath|ps|psp|pspa|pspat|pspath)$/i.test(option) : () => false;
   const split = splitOperands(argv, dialect, valueOptions, dialect === "ps");
   if (split.sawDynamic || split.operands.some(word => word.dynamic)) {
-    return hardDeny("unresolved_target", "removal target is dynamic; enumerate the exact literal target first");
+    return requireApproval("unresolved_target", "removal target is dynamic; enumerate the exact literal target first and confirm it before approving");
   }
-  // Recursion is never approvable: recursive sweeps without prior enumeration
-  // cannot be bounded statically (decision recorded in the classification plan).
+  // Recursive sweeps without prior enumeration cannot be bounded statically;
+  // they ask instead of hard-denying (2026-12-23 tier decision).
   for (const word of argv) {
     const text = word.text;
     if (dialect === "sh" && text.startsWith("-") && shRecursive(text)) {
-      return hardDeny("directory_cleanup", "recursive directory removal cannot be bounded statically; enumerate the contents and remove exactly what was reviewed");
+      return requireApproval("directory_cleanup", "recursive directory removal deletes everything under the target; list the contents first and confirm the exact directory before approving");
     }
     if (dialect === "ps" && /^-(?:r|re|rec|recu|recur|recurse)(?::\S+)?$/i.test(text)) {
-      return hardDeny("directory_cleanup", "recursive Remove-Item cannot be bounded statically; enumerate the contents and remove exactly what was reviewed");
+      return requireApproval("directory_cleanup", "recursive Remove-Item deletes everything under the target; list the contents first and confirm the exact directory before approving");
     }
     if (dialect === "cmd" && /^\/s(?:[a-z0-9:]*)?$/i.test(text)) {
-      return hardDeny("directory_cleanup", "recursive rd/del cannot be bounded statically; enumerate the contents and remove exactly what was reviewed");
+      return requireApproval("directory_cleanup", "recursive rd/del deletes everything under the target; list the contents first and confirm the exact directory before approving");
     }
     if (dialect === "ps" && /^-(?:fi|filter|inc|include|exc|exclude)(?::\S+)?$/i.test(text)) {
-      return hardDeny("unresolved_target", "pattern-based removal selects an unenumerable target set");
+      return requireApproval("unresolved_target", "pattern-based removal selects an unenumerable target set; enumerate the exact files first");
     }
     if (dialect === "sh" && exe === "rmdir" && /^-[^-]*p/.test(text)) {
-      return hardDeny("unresolved_target", "rmdir -p removes parent directories as well; remove one exact empty directory at a time");
+      return requireApproval("unresolved_target", "rmdir -p removes parent directories as well; remove one exact empty directory at a time");
     }
   }
   if (split.operands.length === 0) {
-    return hardDeny("unresolved_target", "removal has no enumerable literal target");
+    return requireApproval("unresolved_target", "removal has no enumerable literal target; state the exact target explicitly");
   }
   if (split.operands.length > 1) {
-    return hardDeny("unresolved_target", "multiple removal targets cannot be approved as a set; remove one exact target at a time");
+    return requireApproval("unresolved_target", "multiple removal targets cannot be approved as a set; remove one exact target at a time");
   }
   const operand = split.operands[0];
   if (!literalWord(operand)) {
-    return hardDeny("unresolved_target", "removal target is a wildcard pattern; enumerate the exact literal target first");
+    return requireApproval("unresolved_target", "removal target is a wildcard pattern; enumerate the exact literal target first");
   }
   if (protectedTarget(workspacePath, operand.text)) {
-    return hardDeny("protected_state", PROTECTED_REASON);
+    return requireApproval("protected_state", PROTECTED_REASON);
   }
   if (isDirectoryForm) {
     const kind = dialect === "sh" ? "non-recursive empty-directory removal" : "non-recursive directory removal";
-    return requireApproval(
+    return allowAdvisory(
       "directory_cleanup",
-      `${kind} of ${displayTarget(workspacePath, operand.text)}; the command fails harmlessly while the directory still contains entries`,
+      `${kind} of ${displayTarget(workspacePath, operand.text)}; the command fails harmlessly while the directory still contains entries — verify the removed directory was empty and intended`,
       pathWords(operand.text)
     );
   }
-  return requireApproval(
+  return allowAdvisory(
     "file_removal",
-    `single exact removal of ${displayTarget(workspacePath, operand.text)}; Git-tracked content stays recoverable, untracked content does not`,
+    `single exact removal of ${displayTarget(workspacePath, operand.text)} — confirm the removed path was the intended exact file (Git-tracked content stays recoverable, untracked content does not)`,
     pathWords(operand.text)
   );
 }
@@ -247,40 +339,48 @@ function analyzeGit(context: { sub: string; rest: readonly SafetyWord[] }, works
   const { sub, rest } = context;
   const category = "git_maintenance";
   if (sub === "reset") {
-    return requireApproval(
+    return warn(
       category,
-      "git reset moves branch pointers; commits stay recoverable through the reflog until it expires, and --hard also discards uncommitted working-tree changes"
+      "git reset discards uncommitted working-tree changes under --hard, and they are lost; committed states stay recoverable through the reflog until it expires"
     );
   }
   if (["rebase", "filter-branch", "filter-repo"].includes(sub)) {
-    return hardDeny(category, "history or working-tree rewriting Git operation");
+    return requireApproval(category, "history or working-tree rewriting Git operation; rewritten commits leave the reflog window unusable, so verify the branch and range before approving");
+  }
+  if (sub === "push") {
+    // Reached only through the force/deletion/mirror deny site in the safety
+    // inspector; ordinary pushes never produce a denial event.
+    return requireApproval(category, "force, deletion or mirror push rewrites or removes remote history; recoverable only from the remote's own backups, so verify the remote and refspec before approving");
+  }
+  if (sub === "reflog") {
+    return requireApproval(category, "reflog expire/delete/drop discards recovery entries; after the next prune the affected commits are unreachable and unrecoverable, so verify the expiry scope before approving");
   }
   if (sub === "clean") {
     const texts = wordList(rest);
     // Short clusters carrying -x/-X (e.g. -x, -fx, -fdx, -X): ignored-file sweeps
     // reach outside the tracked tree and cannot be bounded by a pathspec alone.
     if (texts.some(v => /^-[^-]*x/i.test(v))) {
-      return hardDeny(category, "git clean sweeps that include ignored files cannot be bounded");
+      return requireApproval(category, "git clean sweeps that include ignored files cannot be bounded by a pathspec alone; verify the sweep scope before approving");
     }
     const split = splitOperands(rest, "sh", option => ["-e", "--exclude", "--pathspec-from-file"].includes(option));
     const pathspecs = split.operands;
     if (pathspecs.length === 0 || pathspecs.some(word => !literalWord(word))) {
-      return hardDeny(category, "destructive Git clean without an exact literal pathspec cannot be bounded");
+      return requireApproval(category, "destructive Git clean without an exact literal pathspec cannot be bounded; verify the exact pathspec before approving");
     }
     if (pathspecs.some(word => protectedTarget(workspacePath, word.text))) {
-      return hardDeny("protected_state", PROTECTED_REASON);
+      return requireApproval("protected_state", PROTECTED_REASON);
     }
     return requireApproval(
       category,
-      `git clean deletes untracked files under the exact pathspec ${pathspecs.map(word => displayTarget(workspacePath, word.text)).join(", ")}; untracked content has no Git recovery`,
+      `git clean deletes untracked files under the exact pathspec ${pathspecs.map(word => displayTarget(workspacePath, word.text)).join(", ")}; untracked content has no Git recovery, so confirm the sweep is intended`,
       pathWords(...pathspecs.map(word => word.text))
     );
   }
   if (sub === "branch") {
-    return requireApproval(category, "forced branch deletion; deleted branch commits stay reflog-reachable until expiry");
+    return warn(category, "forced branch deletion; deleted branch commits stay reflog-reachable until expiry — recover them with git reflog before it expires");
   }
   if (sub === "commit") {
-    return requireApproval(category, "commit --amend replaces the tip commit; the original stays reachable via ORIG_HEAD and the reflog");
+    return warn(category, "commit --amend replaces the tip commit; the original stays reachable via ORIG_HEAD and the reflog");
   }
   if (sub === "checkout" || sub === "switch") {
     return requireApproval(
@@ -293,10 +393,10 @@ function analyzeGit(context: { sub: string; rest: readonly SafetyWord[] }, works
     const split = splitOperands(rest, "sh", option => ["-s", "--source"].includes(option));
     const pathspecs = split.operands;
     if (split.sawDynamic || pathspecs.length === 0 || pathspecs.some(word => !literalWord(word))) {
-      return hardDeny(category, "working-tree Git restore with an unresolved pathspec cannot be bounded");
+      return requireApproval(category, "working-tree Git restore with an unresolved pathspec cannot be bounded; verify the exact pathspec before approving");
     }
     if (pathspecs.some(word => protectedTarget(workspacePath, word.text))) {
-      return hardDeny("protected_state", PROTECTED_REASON);
+      return requireApproval("protected_state", PROTECTED_REASON);
     }
     return requireApproval(
       category,
@@ -307,26 +407,26 @@ function analyzeGit(context: { sub: string; rest: readonly SafetyWord[] }, works
   if (sub === "rm") {
     const split = splitOperands(rest, "sh", option => false);
     if (split.operands.length === 0 || split.operands.some(word => !literalWord(word))) {
-      return hardDeny(category, "working-tree Git removal with an unresolved pathspec cannot be bounded");
+      return requireApproval(category, "working-tree Git removal with an unresolved pathspec cannot be bounded; verify the exact pathspec before approving");
     }
     if (split.operands.some(word => protectedTarget(workspacePath, word.text))) {
-      return hardDeny("protected_state", PROTECTED_REASON);
+      return requireApproval("protected_state", PROTECTED_REASON);
     }
     return requireApproval(category, "git rm removes tracked files from the index and worktree; deletions stay recoverable via Git while the history holds", pathWords(...split.operands.map(word => word.text)));
   }
   if (sub === "stash") {
     const actions = wordList(rest).filter(v => ["clear", "drop", "pop"].includes(v));
-    if (actions.includes("clear")) return hardDeny(category, "git stash clear destroys every stash at once");
-    if (actions.includes("pop")) return hardDeny(category, "Git stash discard or pop");
-    return requireApproval(category, "drops a single stash; the stash commit stays recoverable via its SHA until gc prunes it");
+    if (actions.includes("clear")) return requireApproval(category, "git stash clear destroys every stash at once; stashes are unrecoverable after clearing, so confirm no needed stash remains before approving");
+    if (actions.includes("pop")) return requireApproval(category, "Git stash discard or pop; a conflicting pop drops the stash entry, so confirm the stash is expendable before approving");
+    return warn(category, "drops a single stash; the stash commit stays recoverable via its SHA until gc prunes it");
   }
   if (sub === "worktree") {
-    return requireApproval(category, "worktree removal or prune; remove refuses dirty worktrees unless forced, prune clears administrative metadata only");
+    return warn(category, "worktree removal or prune; remove refuses dirty worktrees unless forced, prune clears administrative metadata only — verify the worktree path is expendable");
   }
   if (sub === "tag") {
-    return requireApproval(category, "forced or deleted tag; the previous tag object stays locally reflog-reachable until expiry");
+    return warn(category, "forced or deleted tag; the previous tag object stays locally reflog-reachable until expiry");
   }
-  return hardDeny(category, "unresolved Git operation");
+  return requireApproval(category, "unresolved Git operation; inspect the intended subcommand and resubmit a bounded, enumerable form before approving");
 }
 
 function analyzeSync(context: { exe: string; argv: readonly SafetyWord[] }, workspacePath: string): Outcome {
@@ -334,14 +434,14 @@ function analyzeSync(context: { exe: string; argv: readonly SafetyWord[] }, work
   const optionLike = (text: string) => exe === "robocopy" ? /^\/[A-Za-z]/.test(text) : text.startsWith("-");
   const operands = argv.filter(word => !optionLike(word.text));
   if (operands.length !== 2 || operands.some(word => word.dynamic || !literalWord(word))) {
-    return hardDeny("unresolved_target", "destructive synchronization needs exactly two literal wildcard-free operands (source and destination)");
+    return requireApproval("unresolved_target", "destructive synchronization needs exactly two literal wildcard-free operands (source and destination); enumerate the exact source and destination before approving");
   }
   if (operands.some(word => protectedTarget(workspacePath, word.text))) {
-    return hardDeny("protected_state", PROTECTED_REASON);
+    return requireApproval("protected_state", PROTECTED_REASON);
   }
-  return requireApproval(
+  return warn(
     "destructive_synchronization",
-    `mirror/purge synchronization from ${displayTarget(workspacePath, operands[0].text)} to ${displayTarget(workspacePath, operands[1].text)} deletes extra destination files; recoverable only from backups`,
+    `mirror/purge synchronization from ${displayTarget(workspacePath, operands[0].text)} to ${displayTarget(workspacePath, operands[1].text)} deletes destination files absent from the source; recoverable only from backups — preview the set first (robocopy /L or rsync --dry-run)`,
     pathWords(operands[0].text, operands[1].text)
   );
 }
@@ -357,7 +457,25 @@ function analyzeDenial(event: SafetyDenialEvent, workspacePath: string): Outcome
     case "git": return analyzeGit(context, workspacePath);
     case "sync": return analyzeSync(context, workspacePath);
     case "recycle_bin":
-      return requireApproval("storage_destruction", "Clear-RecycleBin permanently discards recycle-bin contents; the discarding is irreversible", displayWords("the Recycle Bin contents"));
+      return requireApproval("storage_destruction", "Clear-RecycleBin permanently discards recycle-bin contents; the discarding is irreversible, so confirm nothing needed remains in the Recycle Bin", displayWords("the Recycle Bin contents"));
+    case "storage_destruction":
+      return requireApproval("storage_destruction", "storage operation destroys filesystem or disk contents (format, wipe, partition or shadow-copy removal); destroyed data is unrecoverable without an existing backup, so verify the exact device or volume and confirm a current backup before approving");
+    case "variable_mutation":
+      return context.scope === "reserved"
+        ? requireApproval("protected_state", "reserved PowerShell variable mutation would overwrite session or runtime state the shell depends on (e.g. $error, $args, $pid); restate the operation with a custom variable name")
+        : requireApproval("unresolved_target", "PowerShell variable mutation target is dynamic or a wildcard; name the exact literal variable first");
+    case "opaque_file_delete":
+      return requireApproval("unresolved_target", "direct PowerShell filesystem deletion bypasses enumerable operands; state the exact literal file path in a reviewed removal instead");
+    case "find_deletion":
+      return requireApproval("unresolved_target", "find -delete removes every matched path without enumeration; dry-run the same predicate with -print first and verify the match set before approving");
+    case "dynamic_evaluation":
+      return requireApproval("unresolved_target", "dynamic shell evaluation executes a value computed at runtime; inspect the resolved payload and submit the literal command instead");
+    case "encoded_command":
+      return requireApproval("unresolved_target", "encoded PowerShell command hides its payload from inspection; decode the payload and submit the readable command instead");
+    case "env_split":
+      return requireApproval("unresolved_target", "env split-string builds a command from an opaque runtime string; submit the literal command with explicit arguments instead");
+    case "dynamic_invocation":
+      return requireApproval("unresolved_target", "PowerShell call-operator invocation resolves a command dynamically at runtime; submit the literal command instead");
   }
 }
 
@@ -384,27 +502,29 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
   const { exe, argv, dialect } = invocation;
   const args = wordList(argv);
   const dynamicArg = argv.some(word => word.dynamic);
-  // Package/cache pruning (recoverable by design).
+  // Package/cache pruning (recoverable by design): plain allow with a stated
+  // advisory (2026-12-23 tier decision).
   if (exe === "npm" && args[0] === "cache" && args[1] === "clean") {
-    return requireApproval("package_cache_pruning", "npm cache clean discards the local package cache; reinstalling refills it", displayWords("the local npm package cache"));
+    return allowAdvisory("package_cache_pruning", "npm cache clean discards the local package cache; cache contents are re-downloadable and builds may re-fetch them", displayWords("the local npm package cache"));
   }
   if (exe === "pnpm" && args[0] === "store" && args[1] === "prune") {
-    return requireApproval("package_cache_pruning", "pnpm store prune discards unreferenced packages from the local store; installs refill it", displayWords("the local pnpm store"));
+    return allowAdvisory("package_cache_pruning", "pnpm store prune discards unreferenced packages from the local store; installs refill it", displayWords("the local pnpm store"));
   }
   if (exe === "cargo" && args[0] === "clean") {
-    return requireApproval("package_cache_pruning", "cargo clean deletes the target build directory; rebuildable from source", pathWords("./target"));
+    return allowAdvisory("package_cache_pruning", "cargo clean deletes the target build directory; it rebuilds from source", pathWords("./target"));
   }
   if ((exe === "pip" || exe === "pip3") && args[0] === "cache" && args[1] === "purge") {
-    return requireApproval("package_cache_pruning", "pip cache purge discards the local wheel cache; reinstalling refills it", displayWords("the local pip wheel cache"));
+    return allowAdvisory("package_cache_pruning", "pip cache purge discards the local wheel cache; reinstalling refills it", displayWords("the local pip wheel cache"));
   }
-  // Global/system package uninstall mutates state outside any workspace.
+  // Global/system package uninstall mutates state outside any workspace;
+  // recorded versions make it re-installable, so it asks instead of blocking.
   if (["npm", "pnpm", "yarn", "bun"].includes(exe) && ["uninstall", "remove", "rm", "un"].includes(args[0]) &&
       args.some(arg => arg === "-g" || arg === "--global")) {
-    return hardDeny("system_administration", "global package uninstall mutates system-wide state outside the workspace");
+    return requireApproval("system_administration", "global package uninstall mutates system-wide state outside the workspace; record the installed version first so it can be reinstalled");
   }
   if (["apt", "apt-get", "dnf", "yum", "pacman", "brew"].includes(exe) &&
       ["remove", "uninstall", "erase", "purge", "autoremove"].includes(args[0] ?? "")) {
-    return hardDeny("system_administration", "system package uninstall mutates system-wide state outside the workspace");
+    return requireApproval("system_administration", "system package uninstall mutates system-wide state outside the workspace; record the package and version first so it can be reinstalled");
   }
   // Windows registry and persisted configuration.
   if (exe === "reg") {
@@ -412,24 +532,24 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     if (verb === "add" || verb === "delete") {
       const keyName = args[1] ?? "";
       const root = keyName.split(/[\\/]/)[0] ?? "";
-      if (!keyName || dynamicArg || argv[1]?.dynamic) return hardDeny("unresolved_target", "registry mutation with an unresolved root key");
-      if (/^\\\\/.test(keyName)) return hardDeny("windows_config_registry", "remote-registry mutation is never approvable");
+      if (!keyName || dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "registry mutation with an unresolved root key; resolve the literal hive name first");
+      if (/^\\\\/.test(keyName)) return requireApproval("windows_config_registry", "remote-registry mutation targets a machine outside this one; verify the intended host and hive before approving", displayWords(keyName));
       if (/^(?:hkcu|hkey_current_user)$/i.test(root)) {
-        return requireApproval("windows_config_registry", "HKCU registry change; export the key first (reg export) so the change can be reverted", displayWords(keyName));
+        return warn("windows_config_registry", "HKCU registry change; export the key first (reg export) so it can be reverted by re-importing the exported file", displayWords(keyName));
       }
       if (REGISTRY_ROOT.test(root)) {
-        return hardDeny("windows_config_registry", "machine-wide registry hive mutation is never approvable");
+        return requireApproval("windows_config_registry", "machine-wide registry hive mutation affects every user of this machine; export the key first and confirm the exact key path before approving", displayWords(keyName));
       }
-      return hardDeny("unresolved_target", "unresolved registry root key");
+      return requireApproval("unresolved_target", "unresolved registry root key; resolve the literal hive name first");
     }
   }
   if (exe === "setx") {
     if (args.length === 0) return null;
-    if (dynamicArg) return hardDeny("unresolved_target", "setx with a dynamic value cannot be classified");
+    if (dynamicArg) return requireApproval("unresolved_target", "setx with a dynamic value cannot be classified; submit the exact literal name and value");
     if (args.some(arg => /^\/m$/i.test(arg))) {
-      return hardDeny("windows_config_registry", "machine-wide environment mutation (setx /M) is never approvable");
+      return requireApproval("windows_config_registry", "machine-wide environment mutation (setx /M) persists a variable for every user; record the previous value first so it can be restored");
     }
-    return requireApproval("windows_config_registry", "setx persists a user environment variable in the registry; record the previous value first so it can be restored", displayWords(args[0]));
+    return warn("windows_config_registry", "setx persists a user environment variable in the registry; record the previous value first so it can be restored by re-running setx with it", displayWords(args[0]));
   }
   if ((exe === "set-itemproperty" || exe === "sp") && dialect === "ps") {
     const direct = args.find(arg => REGISTRY_PATH.test(arg));
@@ -437,11 +557,12 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     const targetText = direct ?? attached?.[1];
     if (!targetText) return null; // Filesystem-provider property writes stay on the unchanged allow path.
     if (/^(?:hkcu|hkey_current_user):/i.test(targetText)) {
-      return requireApproval("windows_config_registry", "HKCU registry change via Set-ItemProperty; export the key first so the change can be reverted", displayWords(targetText));
+      return warn("windows_config_registry", "HKCU registry change via Set-ItemProperty; export the key first so it can be reverted by re-importing the exported file", displayWords(targetText));
     }
-    return hardDeny("windows_config_registry", "machine-wide or unknown-hive registry mutation via Set-ItemProperty is never approvable");
+    return requireApproval("windows_config_registry", "machine-wide or unknown-hive registry mutation via Set-ItemProperty affects every user; export the key first and confirm the exact hive path before approving", displayWords(targetText));
   }
-  // Ordinary services and processes; security-state mutations stay denied.
+  // Ordinary services and processes execute with a warning; security-state
+  // mutations and unenumerable targets ask (2026-12-23 tier decision).
   if (exe === "taskkill") {
     const targets: string[] = [];
     for (let i = 0; i < args.length; i++) {
@@ -450,52 +571,72 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
         if (attached[1] !== undefined) targets.push(attached[1]);
         else if (args[i + 1] !== undefined) targets.push(args[++i]);
       }
-      if (/^\/fi(?:\s|:|$)/i.test(args[i])) return hardDeny("unresolved_target", "taskkill filters select an unenumerable process set");
+      if (/^\/fi(?:\s|:|$)/i.test(args[i])) return requireApproval("unresolved_target", "taskkill filters select an unenumerable process set; enumerate the exact process ids or image names first");
     }
-    if (dynamicArg) return hardDeny("unresolved_target", "taskkill with a dynamic target cannot be classified");
+    if (dynamicArg) return requireApproval("unresolved_target", "taskkill with a dynamic target cannot be classified; submit the exact literal image name or pid");
     if (targets.length === 0) return null;
     if (targets.some(target => WINDOWS_SYSTEM_IMAGES.test(target.replace(/^\*$/, "")))) {
-      return hardDeny("security_state", "system-critical process termination is never approvable");
+      return requireApproval("security_state", `terminates a system-critical process (${targets.join(", ")}); termination can crash or destabilize Windows and lose session state, so verify the image name before approving`, displayWords(...targets));
     }
-    return requireApproval("system_administration", `terminates ${targets.join(", ")}; unsaved state in the terminated process is lost`, displayWords(...targets));
+    return warn("system_administration", `terminates ${targets.join(", ")}; unsaved state in the terminated process is lost — relaunch the process afterwards if it is needed`, displayWords(...targets));
   }
   if (exe === "sc") {
     const verb = args[0]?.toLowerCase();
     if (verb === "config") {
       const service = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return hardDeny("unresolved_target", "service configuration with an unresolved service name");
+      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service configuration with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
-        return hardDeny("security_state", "security-service reconfiguration (Defender/firewall/security center) is never approvable");
+        return requireApproval("security_state", `reconfigures a security service (${service}); disabling protection persists until reverted, so verify the service name before approving`, displayWords(service));
       }
-      return requireApproval("system_administration", `changes the configuration of service ${service}; re-run sc config with the previous value to revert`, displayWords(service));
+      return warn("system_administration", `changes the configuration of service ${service}; re-run sc config with the previous value to revert`, displayWords(service));
     }
   }
   if (exe === "net") {
     const verb = args[0]?.toLowerCase();
     if (verb === "stop") {
       const service = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return hardDeny("unresolved_target", "service stop with an unresolved service name");
+      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service stop with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
-        return hardDeny("security_state", "stopping a security service (Defender/firewall/security center) is never approvable");
+        return requireApproval("security_state", `stops a security service (${service}); protection stays off until the service starts again, so verify the service name before approving`, displayWords(service));
       }
-      return requireApproval("system_administration", `stops service ${service}; start it again to restore`, displayWords(service));
+      return warn("system_administration", `stops service ${service}; start it again to restore`, displayWords(service));
     }
   }
   if (exe === "systemctl") {
     const verb = args[0]?.toLowerCase();
     if (verb === "restart") {
       const unit = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return hardDeny("unresolved_target", "systemctl with an unresolved unit name");
+      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "systemctl with an unresolved unit name; submit the exact literal unit name");
       if (LINUX_SECURITY_UNITS.test(unit)) {
-        return hardDeny("security_state", "restarting a security unit (firewall/anti-malware/audit) is never approvable");
+        return requireApproval("security_state", `restarting a security unit (${unit}) can leave the system unprotected while it is down; verify the unit name before approving`, displayWords(unit));
       }
-      return requireApproval("system_administration", `restart of systemd unit ${unit}; brief service interruption until the unit returns`, displayWords(unit));
+      return warn("system_administration", `restart of systemd unit ${unit}; brief service interruption until the unit returns`, displayWords(unit));
     }
   }
   if (dialect === "ps" && /^(?:add|set)-mppreference$/.test(exe)) {
-    return hardDeny("security_state", "Defender policy mutation (exclusions/preferences) is never approvable");
+    return requireApproval("security_state", "Defender policy mutation (exclusions/preferences) weakens malware protection until reverted; verify the exclusion scope before approving");
   }
   return null;
+}
+
+// Preview downgrade (2026-12-23 tier decision): engine-enforced dry-run flags
+// make a destructive command a no-op, so a command whose every invocation is
+// preview-flagged allows with the preview advisory instead of asking or
+// denying. Only these flags are recognized, nothing per-tool beyond them:
+// PowerShell -WhatIf and robocopy /L (git clean -n is already excluded from
+// denial upstream in the safety inspector).
+function detectPreviewFlags(invocation: SafetyCommandInvocation): boolean {
+  const { exe, argv, dialect } = invocation;
+  if (exe === "robocopy") return argv.some(word => /^\/l$/i.test(word.text));
+  return dialect === "ps" && argv.some(word => /^-whatif$/i.test(word.text));
+}
+function previewAdvisory(): SafetyAdvisory {
+  return { category: "preview_dry_run", severity: "advisory", reason: "preview/dry-run execution; no destructive effect observed", requiresAdditionalAuthorization: false };
+}
+// Nonblocking risk advisories for warn/allow outcomes ride the existing
+// advisory stream (one entry per outcome, classifier category preserved).
+function outcomeAdvisory(outcome: Outcome): SafetyAdvisory {
+  return { category: outcome.category, severity: "advisory", reason: redact(outcome.reason), requiresAdditionalAuthorization: false };
 }
 
 /**
@@ -522,6 +663,13 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
     // Unremappable denial (opaque nesting, parse failure, kept deny site).
     return { verdict: "hard_deny", category: blockedCategory(inspection.blockedReason), reason: inspection.blockedReason, affected: [], advisories: [] };
   }
+  // Preview downgrade: consulted before denial mapping. Only when EVERY
+  // parsed invocation (nested included) carries a recognized preview flag can
+  // the command have no destructive effect; anything else takes the normal
+  // analysis path below.
+  if (inspection.invocations.length > 0 && inspection.invocations.every(detectPreviewFlags)) {
+    return { verdict: "allow", category: "none", reason: "preview/dry-run execution; no destructive effect observed", affected: [], advisories: [...inspection.advisories, previewAdvisory()] };
+  }
   const outcomes: Outcome[] = [];
   // Git documents the exact standalone built-in -h form as usage-only.
   // Keep the full inspection and every other denial; do not generalize
@@ -535,10 +683,11 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
   for (const invocation of inspection.invocations) {
     const detected = detectInvocation(invocation, workspacePath);
     if (!detected) continue;
-    // xargs appends unenumerable stdin items to any approval-class command.
+    // xargs appends unenumerable stdin items to the command operands, so any
+    // detected outcome under xargs asks instead of executing or warning.
     outcomes.push(
-      invocation.wrappers.includes("xargs") && detected.verdict === "require_approval"
-        ? hardDeny("unresolved_target", "xargs appends unenumerable stdin items to the command operands")
+      invocation.wrappers.includes("xargs")
+        ? requireApproval(detected.category, `${detected.reason}; xargs appends unenumerable stdin items to the command operands, so verify every appended item before approving`, detected.affected)
         : detected
     );
   }
@@ -547,10 +696,12 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
     return { verdict: "hard_deny", category: hard.category, reason: hard.reason, affected: [], advisories: [] };
   }
   if (outcomes.length > 0) {
-    // Compound commands aggregate the consequences of EVERY approval-class
-    // part; deduplication is per binding kind and word, and the set is
+    // Compound commands aggregate the consequences of EVERY detected part;
+    // deduplication is per binding kind and word, and the set is
     // bounded — exceeding the bound is a hard denial, never a silent
-    // truncation that would approve an incomplete target set.
+    // truncation that would approve an incomplete target set. The bound is an
+    // integrity bound (2026-12-23 tier decision): it stays hard regardless of
+    // the winning verdict class.
     const aggregated: CommandAffectedEntry[] = [];
     const seen = new Set<string>();
     for (const outcome of outcomes) {
@@ -572,12 +723,49 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
         advisories: []
       };
     }
+    // Aggregation precedence: any approval wins over any warning, which wins
+    // over advisory-only outcomes — exactly today's hard > approval order,
+    // extended with the two execute-class verdicts.
+    const approvals = outcomes.filter(outcome => outcome.verdict === "require_approval");
+    if (approvals.length > 0) {
+      return {
+        verdict: "require_approval",
+        category: approvals[0].category,
+        reason: redact(approvals.map(outcome => outcome.reason).join("; ")),
+        affected: aggregated,
+        advisories: [...inspection.advisories, ...outcomes.filter(outcome => outcome.verdict !== "require_approval").map(outcomeAdvisory)]
+      };
+    }
+    const warnOutcome = outcomes.find(outcome => outcome.verdict === "warn");
+    if (warnOutcome) {
+      const warns = outcomes.filter(outcome => outcome.verdict === "warn");
+      return {
+        verdict: "warn",
+        category: warns[0].category,
+        reason: redact(warns.map(outcome => outcome.reason).join("; ")),
+        affected: aggregated,
+        advisories: [...inspection.advisories, ...outcomes.map(outcomeAdvisory)]
+      };
+    }
+    const allowOutcomes = outcomes.filter(outcome => outcome.verdict === "allow");
+    if (allowOutcomes.length > 0) {
+      // An advisory-allow outcome states what was allowed and names the bound
+      // target: the reason must reach the caller, not collapse to the generic
+      // no-risk text.
+      return {
+        verdict: "allow",
+        category: allowOutcomes[0].category,
+        reason: redact(allowOutcomes.map(outcome => outcome.reason).join("; ")),
+        affected: aggregated,
+        advisories: [...inspection.advisories, ...outcomes.map(outcomeAdvisory)]
+      };
+    }
     return {
-      verdict: "require_approval",
-      category: outcomes[0].category,
-      reason: redact(outcomes.map(outcome => outcome.reason).join("; ")),
+      verdict: "allow",
+      category: "none",
+      reason: "Static inspection found no denial-level or approval-level risk.",
       affected: aggregated,
-      advisories: inspection.advisories
+      advisories: [...inspection.advisories, ...outcomes.map(outcomeAdvisory)]
     };
   }
   return { verdict: "allow", category: "none", reason: "Static inspection found no denial-level or approval-level risk.", affected: [], advisories: inspection.advisories };

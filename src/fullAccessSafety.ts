@@ -17,7 +17,15 @@ export type SafetyDenialContext =
   | { readonly kind: "removal"; readonly exe: string; readonly dialect: SafetyDialect; readonly argv: readonly SafetyWord[]; readonly stdinFed: boolean }
   | { readonly kind: "git"; readonly sub: string; readonly rest: readonly SafetyWord[] }
   | { readonly kind: "sync"; readonly exe: string; readonly argv: readonly SafetyWord[] }
-  | { readonly kind: "recycle_bin" };
+  | { readonly kind: "recycle_bin" }
+  | { readonly kind: "storage_destruction"; readonly exe: string }
+  | { readonly kind: "variable_mutation"; readonly scope: "reserved" | "unresolved" }
+  | { readonly kind: "opaque_file_delete" }
+  | { readonly kind: "find_deletion" }
+  | { readonly kind: "dynamic_evaluation" }
+  | { readonly kind: "encoded_command" }
+  | { readonly kind: "env_split" }
+  | { readonly kind: "dynamic_invocation" };
 export interface SafetyDenialEvent {
   readonly reason: string;
   readonly context?: SafetyDenialContext;
@@ -48,7 +56,10 @@ const advisoryReasons = {
 } as const;
 type AdvisoryCategory = keyof typeof advisoryReasons;
 export interface SafetyAdvisory {
-  category: AdvisoryCategory;
+  // Inspector findings use the AdvisoryCategory keys; the command classifier
+  // additionally emits warning/preview advisories keyed by its own risk
+  // categories (e.g. git_maintenance, preview_dry_run).
+  category: AdvisoryCategory | (string & {});
   severity: "advisory";
   reason: string;
   requiresAdditionalAuthorization: false;
@@ -68,8 +79,8 @@ function inspectVariableMutation(argv: Word[]): void {
     }
   }
   target ??= argv[0]?.text.startsWith("-") ? undefined : argv[0];
-  if (!target || target.dynamic || !target.text || /[*?\[\]]/.test(target.text)) deny("unresolved PowerShell variable mutation target");
-  if (target.text.split(",").some(name => reservedVariables.test(name.trim()))) deny("reserved PowerShell variable mutation");
+  if (!target || target.dynamic || !target.text || /[*?\[\]]/.test(target.text)) denyOrRecord("unresolved PowerShell variable mutation target", { kind: "variable_mutation", scope: "unresolved" });
+  if (target && target.text && target.text.split(",").some(name => reservedVariables.test(name.trim()))) denyOrRecord("reserved PowerShell variable mutation", { kind: "variable_mutation", scope: "reserved" });
 }
 function inspectDestructiveUtility(exe: string, argv: Word[]): void {
   const args = argv.map(word => word.text);
@@ -82,9 +93,18 @@ function inspectDestructiveUtility(exe: string, argv: Word[]): void {
   if (["format", "format-volume", "diskpart", "clear-disk", "remove-partition", "initialize-disk", "wipefs", "blkdiscard"].includes(exe) ||
       /^mkfs(?:\.[\w-]+)?$/.test(exe) ||
       (["vssadmin", "wbadmin", "cipher"].includes(exe) && args.some(arg => /^(?:delete|clean|wipe)$|^\/w:/i.test(arg)))) {
-    deny("potentially destructive storage operation");
+    denyOrRecord("potentially destructive storage operation", { kind: "storage_destruction", exe });
   }
 }
+// Tier decision (2026-12-23 operator directive): hard deny() is reserved for
+// STRUCTURAL/transport refusals the command classifier cannot map — parse and
+// quoting failures, dynamic command/Git-subcommand positions, missing shell or
+// WSL payloads, and (via denyOrRecord at nesting depth > 0) opaque nesting.
+// Every CONTENT-POLICY risk records a structured denial event through
+// denyOrRecord instead, so the command classifier routes it to an operator
+// approval (irreversible, broad or high-impact) or a nonblocking warning
+// (routine-destructive). assertFullAccessSafety still throws at the recorded
+// sites because no deny recorder is installed on the Safe/legacy-full paths.
 function deny(reason: string): never {
   if (denyRecorder) blockedDenial ??= reason;
   throw new CodexProError("Full Access safety: " + reason + ". Use a guarded exact-file mutation or an ownership-validated cleanup/reviewed maintenance procedure.");
@@ -154,7 +174,7 @@ function inspectGit(findings: Set<AdvisoryCategory>, words: Word[]): void {
   const force = () => options.some(v => /^--force(?:-|=|$)/.test(v)) || short("f");
   if (["reset", "rebase", "filter-branch", "filter-repo"].includes(sub ?? "")) denyOrRecord("history or working-tree rewriting Git operation", gitContext());
   if (sub === "clean" && !has("--dry-run", "-n") && !short("n")) denyOrRecord("destructive Git clean", gitContext());
-  if (sub === "push" && (force() || rest.some(v => /^[+:]/.test(v)) || has("--delete", "--mirror", "-d"))) deny("force or deletion Git push");
+  if (sub === "push" && (force() || rest.some(v => /^[+:]/.test(v)) || has("--delete", "--mirror", "-d"))) denyOrRecord("force or deletion Git push", gitContext());
   if (sub === "branch" && (short("D") || force())) denyOrRecord("forced Git branch mutation", gitContext());
   if (sub === "commit" && has("--amend")) denyOrRecord("Git commit history rewrite", gitContext());
   if ((sub === "checkout" || sub === "switch") && (force() || (optionEnd !== -1 || has("--discard-changes", "-B", "-C", ".")))) denyOrRecord("destructive Git checkout or switch", gitContext());
@@ -171,7 +191,7 @@ function inspectGit(findings: Set<AdvisoryCategory>, words: Word[]): void {
   if (sub === "rm" && !has("--cached", "--dry-run", "-n") && !short("n")) denyOrRecord("working-tree Git removal", gitContext());
   if (sub === "stash" && rest.some(v => ["clear", "drop", "pop"].includes(v))) denyOrRecord("Git stash discard or pop", gitContext());
   if (sub === "worktree" && rest.some(v => ["remove", "prune"].includes(v)) && !has("--dry-run", "-n") && !short("n")) denyOrRecord("Git worktree removal", gitContext());
-  if (sub === "reflog" && rest.some(v => ["expire", "delete", "drop"].includes(v)) && !has("--dry-run", "-n") && !short("n")) deny("Git reflog removal");
+  if (sub === "reflog" && rest.some(v => ["expire", "delete", "drop"].includes(v)) && !has("--dry-run", "-n") && !short("n")) denyOrRecord("Git reflog removal", gitContext());
   if (sub === "tag" && (force() || short("d") || has("--delete"))) denyOrRecord("forced or deletion Git tag mutation", gitContext());
 }
 
@@ -192,12 +212,12 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     const exe = executable(token.text);
     if (dialect === "sh" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(token.text)) { i++; continue; }
     if (dialect === "ps" && /^\$[\w:]+(?:\[[^\]]*\])?$/.test(token.text) && /^(?:[+*/%-]?=|\+\+|--)$/.test(words[i + 1]?.text ?? "")) {
-      if (reservedVariables.test(token.text.slice(1))) deny("reserved PowerShell variable assignment");
+      if (reservedVariables.test(token.text.slice(1))) denyOrRecord("reserved PowerShell variable assignment", { kind: "variable_mutation", scope: "reserved" });
       return;
     }
     if (prefixes.has(exe) || (dialect === "cmd" && exe === "call")) { i++; continue; }
     if (exe === "command" && ["-v", "-V"].includes(words[i + 1]?.text)) return;
-    if (exe === "env" && words.slice(i + 1).some(w => /^(?:-S|--split-string)(?:$|=|[^-])/.test(w.text))) deny("opaque env split-string wrapper");
+    if (exe === "env" && words.slice(i + 1).some(w => /^(?:-S|--split-string)(?:$|=|[^-])/.test(w.text))) denyOrRecord("opaque env split-string wrapper", { kind: "env_split" });
     if (["command", "exec", "builtin", "nohup", "time", "env", "sudo", "timeout", "nice", "xargs", "busybox"].includes(exe)) {
       findings.add("shell_wrapper");
       if (exe === "sudo") findings.add("system_utility");
@@ -216,7 +236,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   const head = words[i], exe = executable(head.text), argv = words.slice(i + 1), args = argv.map(w => w.text);
   if (head.dynamic && dialect === "ps" && !invoked && head.text.startsWith("$")) {
     const assignment = /^\$([\w:]+)(?:[+*/%-]?=|\+\+|--)/.exec(head.text);
-    if (assignment && reservedVariables.test(assignment[1])) deny("reserved PowerShell variable assignment");
+    if (assignment && reservedVariables.test(assignment[1])) denyOrRecord("reserved PowerShell variable assignment", { kind: "variable_mutation", scope: "reserved" });
     return; // PowerShell variable expressions do not invoke a command without a call operator.
   }
   if (invocationRecorder) invocationRecorder({ exe, head: head.text, dialect, argv, nested: nestedInspection > 0, wrappers: [...wrapperChain] });
@@ -228,7 +248,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   // xargs appends unenumerable stdin items to the removal operands, so the
   // target set is never statically bounded when xargs wraps a removal.
   if (removal.has(exe)) denyOrRecord("raw removal command", { kind: "removal", exe, dialect, argv, stdinFed: wrapperChain.includes("xargs") });
-  if (dialect === "ps" && !head.quoted && /^\[(?:system\.)?io\.(?:file|directory)\]::delete$/i.test(head.text)) deny("direct PowerShell filesystem deletion");
+  if (dialect === "ps" && !head.quoted && /^\[(?:system\.)?io\.(?:file|directory)\]::delete$/i.test(head.text)) denyOrRecord("direct PowerShell filesystem deletion", { kind: "opaque_file_delete" });
   if (exe === "wsl" && ["-e", "--exec"].includes(args[0])) {
     if (argv.length < 2) deny("missing WSL command payload");
     nestedInspection++;
@@ -239,7 +259,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   if (exe === "git") inspectGit(findings, argv);
   if (exe === "find") {
     for (let j = 0; j < args.length; j++) {
-      if (args[j] === "-delete") deny("raw find deletion");
+      if (args[j] === "-delete") denyOrRecord("raw find deletion", { kind: "find_deletion" });
       if (["-exec", "-execdir", "-ok", "-okdir"].includes(args[j])) {
         let end = j + 1;
         while (end < args.length && ![";", "+"].includes(args[end])) end++;
@@ -250,7 +270,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     }
   }
   if (exe === "eval" || (dialect === "ps" && ["invoke-expression", "iex"].includes(exe))) {
-    if (argv.some(w => w.dynamic)) deny("dynamic shell evaluation");
+    if (argv.some(w => w.dynamic)) denyOrRecord("dynamic shell evaluation", { kind: "dynamic_evaluation" });
     nestedInspection++;
     try { inspect(findings, args.join(" "), depth + 1, dialect); } finally { nestedInspection--; }
   }
@@ -260,7 +280,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     if (ps && args.some(a => {
       const option = a.toLowerCase().split(":")[0];
       return option === "-ec" || (option.length >= 2 && "-encodedcommand".startsWith(option));
-    })) deny("opaque encoded PowerShell command");
+    })) denyOrRecord("opaque encoded PowerShell command", { kind: "encoded_command" });
     const payload = args.findIndex(a => ps ? /^-(?:c|com|comm|comma|comman|command|commandwithargs)$/i.test(a) : cmd ? /^\/\/?[ck]$/i.test(a) : /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
     if (payload >= 0) {
       if (payload + 1 >= args.length) deny("missing shell command payload");
@@ -376,7 +396,7 @@ function inspect(findings: Set<AdvisoryCategory>, input: string, depth = 0, dial
     }
     const brace = (c === "{" || c === "}") && !started && (!next || /[\s;]/.test(next));
     if (";&|()\n\r".includes(c) || brace) {
-      if (dialect === "ps" && invoked && c === "(" && !started && words.length === 0) deny("dynamic PowerShell invocation");
+      if (dialect === "ps" && invoked && c === "(" && !started && words.length === 0) denyOrRecord("dynamic PowerShell invocation", { kind: "dynamic_invocation" });
       if (";&|()".includes(c) || brace) findings.add("compound_command");
       end();
       if (dialect === "ps" && c === "&") invoked = true;

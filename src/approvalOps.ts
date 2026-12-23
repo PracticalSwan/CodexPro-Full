@@ -7,6 +7,7 @@ import { isFullyQualifiedNativePath } from "../scripts/native-path.mjs";
 import { assertStateRecordKey, readStateJson, withStateRecordLock, writeStateJsonAtomic } from "./stateRecord.js";
 import { assertWorkspaceRootIdentity, captureDirectoryIdentity, captureFileObjectIdentity } from "./guard.js";
 import { MAX_BASH_COMMAND_UTF16 } from "./fullAccessSafety.js";
+import { redactSensitiveText } from "./redact.js";
 
 // Pending command approvals for classified RequireApproval verdicts. Each
 // approval is one atomic state record under the CodexPro state home
@@ -95,6 +96,14 @@ export interface HookCommandApprovalRecord {
   connectionId?: string;
   category: string;
   reason: string;
+  /**
+   * Optional redacted double-check context (risk, reversibility, verify
+   * checklist) composed from the classification at creation; bounded at 600
+   * characters. Informational only — never part of the binding comparison.
+   */
+  riskContext?: string;
+  /** Advisory categories carried by the classification (deduped, at most 8). */
+  advisories?: string[];
   createdAt: string;
   expiresAt: string;
   confirmPath: string;
@@ -148,6 +157,10 @@ export interface CreateHookCommandApprovalInput {
   ttlMs?: number;
   category: string;
   reason: string;
+  /** Redacted double-check context for the confirmation page; bounded at 600 characters. */
+  riskContext?: string;
+  /** Advisory categories shown beside the risk context (at most 8). */
+  advisories?: string[];
 }
 
 /** Bounded normalized execution-argument values hashed into the binding. */
@@ -200,6 +213,8 @@ const MAX_TARGET_FULL_HASH_BYTES = 268_435_456;
 const MAX_ARGUMENTS_JSON_BYTES = 2048;
 const MAX_CATEGORY_LENGTH = 120;
 const MAX_REASON_LENGTH = 2000;
+const MAX_RISK_CONTEXT_LENGTH = 600;
+const MAX_ADVISORY_CATEGORIES = 8;
 const MAX_SWEEP_ENTRIES = 1024;
 const CONFIRMATION_BODY_LIMIT = 4096;
 const CONFIRMATION_GRACE_MS = 60_000;
@@ -487,6 +502,8 @@ function validateCreateInput(input: CreateHookCommandApprovalInput): {
   ttlMs: number;
   category: string;
   reason: string;
+  riskContext?: string;
+  advisories?: string[];
 } {
   if (!isFullyQualifiedNativePath(input.root)) throw approvalError("workspace root must be a fully qualified native directory path.");
   const root = path.resolve(input.root);
@@ -540,8 +557,24 @@ function validateCreateInput(input: CreateHookCommandApprovalInput): {
     ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}),
     ttlMs,
     category: boundedText(input.category, MAX_CATEGORY_LENGTH, "consequence category"),
-    reason: boundedText(input.reason, MAX_REASON_LENGTH, "classification reason")
+    reason: boundedText(input.reason, MAX_REASON_LENGTH, "classification reason"),
+    ...(input.riskContext !== undefined ? { riskContext: redactSensitiveText(boundedText(input.riskContext, MAX_RISK_CONTEXT_LENGTH, "risk context")) } : {}),
+    ...(input.advisories !== undefined ? { advisories: validateAdvisoryCategories(input.advisories) } : {})
   };
+}
+
+// Advisory categories are short display labels (system_utility, git_maintenance,
+// ...); deduplicated and bounded so the record and the confirmation page stay
+// small regardless of how many advisories a compound classification produced.
+function validateAdvisoryCategories(values: string[]): string[] {
+  if (!Array.isArray(values)) throw approvalError("advisory categories must be an array.");
+  const deduped: string[] = [];
+  for (const value of values) {
+    const category = boundedText(value, MAX_CATEGORY_LENGTH, "advisory category");
+    if (!deduped.some(existing => existing === category)) deduped.push(category);
+    if (deduped.length > MAX_ADVISORY_CATEGORIES) throw approvalError(`at most ${MAX_ADVISORY_CATEGORIES} advisory categories are allowed.`);
+  }
+  return deduped;
 }
 
 function isExpired(record: { expiresAt: string }): boolean {
@@ -572,6 +605,8 @@ function sanitizePendingRecord(raw: unknown, approvalId: string): HookCommandApp
     accessProfile: value.accessProfile as string,
     ...(value.operationId !== undefined ? { operationId: value.operationId as string } : {}),
     ...(value.connectionId !== undefined ? { connectionId: value.connectionId as string } : {}),
+    ...(value.riskContext !== undefined ? { riskContext: value.riskContext as string } : {}),
+    ...(value.advisories !== undefined ? { advisories: value.advisories as string[] } : {}),
     category: value.category as string,
     reason: value.reason as string
   });
@@ -626,6 +661,8 @@ function sanitizePendingRecord(raw: unknown, approvalId: string): HookCommandApp
     ...(base.connectionId !== undefined ? { connectionId: base.connectionId } : {}),
     category: base.category,
     reason: base.reason,
+    ...(base.riskContext !== undefined ? { riskContext: base.riskContext } : {}),
+    ...(base.advisories !== undefined ? { advisories: base.advisories } : {}),
     createdAt: value.createdAt as string,
     expiresAt: value.expiresAt as string,
     confirmPath: value.confirmPath as string,
@@ -727,6 +764,8 @@ export async function createHookCommandApproval(input: CreateHookCommandApproval
     ...(validated.connectionId !== undefined ? { connectionId: validated.connectionId } : {}),
     category: validated.category,
     reason: validated.reason,
+    ...(validated.riskContext !== undefined ? { riskContext: validated.riskContext } : {}),
+    ...(validated.advisories !== undefined ? { advisories: validated.advisories } : {}),
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + validated.ttlMs).toISOString(),
     confirmPath: `/approvals/${approvalId}/confirm/${confirmToken}`,
@@ -1107,6 +1146,14 @@ function confirmationPage(record: HookCommandApprovalRecord): string {
     return `      <li><code>${escapeHtml(target.path)}</code> <span class="note">(${escapeHtml(pins)})</span></li>`;
   }).join("\n");
   const affected = record.affected.map(word => `      <li><code>${escapeHtml(word)}</code></li>`).join("\n");
+  // Risk context (2026-12-23 tier decision): the double-check block travels
+  // with the approval so the operator sees the risk, its reversibility and the
+  // verification checklist on the page itself, above category and reason.
+  const advisoryList = record.advisories?.length
+    ? `\n    <ul>${record.advisories.map(category => `\n      <li>Advisory: ${escapeHtml(category)}</li>`).join("")}\n    </ul>`
+    : "";
+  const riskContextSection = record.riskContext === undefined && !record.advisories?.length ? "" :
+    `  <dt>Risk context</dt><dd>${record.riskContext !== undefined ? `<pre>${escapeHtml(record.riskContext)}</pre>` : ""}${advisoryList}</dd>\n`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CodexPro Full · Command approval</title><style>body{font:14px/1.5 system-ui,sans-serif;margin:0;background:#f5f6f8;color:#172230}main{max-width:720px;margin:auto;padding:24px 16px}h1{font-size:20px}dl{display:grid;grid-template-columns:140px 1fr;gap:8px 12px}dt{font-weight:600}dd{margin:0;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;border:1px solid #d5dce5;border-radius:8px;padding:12px}ul{padding-left:18px;margin:0}form{display:flex;gap:8px;margin-top:18px}button{font:inherit;font-weight:600;min-height:40px;padding:8px 18px;border-radius:7px;border:1px solid #d5dce5;cursor:pointer}.deny{color:#c34f36;border-color:#c34f36}.note{color:#536477;font-size:12px}</style></head><body><main>
 <h1>Command approval required</h1>
@@ -1123,7 +1170,7 @@ ${boundTargets}
   <dt>Affected</dt><dd><ul>
 ${affected}
   </ul></dd>
-  <dt>Category</dt><dd>${escapeHtml(record.category)}</dd>
+${riskContextSection}  <dt>Category</dt><dd>${escapeHtml(record.category)}</dd>
   <dt>Reason</dt><dd>${escapeHtml(record.reason)}</dd>
   <dt>Dialect</dt><dd>${escapeHtml(record.dialect)}</dd>
   <dt>Runtime</dt><dd>${escapeHtml(record.runtimeName)}</dd>

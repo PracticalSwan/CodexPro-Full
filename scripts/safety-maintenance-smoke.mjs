@@ -186,6 +186,26 @@ try {
           label + " must not select runtime state as a workspace root");
       }
     }
+    console.log("[safety maintenance] D-046: the Codex CLI home may open as a workspace root, interior protections intact");
+    for (const [label, profileArgs] of [
+      ["safe", ["--access-profile", "safe", "--bash", "off"]],
+      ["legacy-full", ["--bash", "full", "--write", "workspace"]],
+      ["unrestricted", ["--access-profile", "unrestricted", "--bash", "full", "--write", "workspace"]]
+    ]) {
+      const profileConfig = loadConfig(["--root", hostRoot, "--allow-root", hostRoot, "--codex-dir", hostCodex, ...profileArgs]);
+      const manager = new WorkspaceManager(profileConfig);
+      const codexWorkspace = manager.openWorkspace(hostCodex);
+      assert.equal(codexWorkspace.root, await fs.realpath(hostCodex), label + " opens the Codex CLI home as a workspace root (D-046)");
+      const codexGuard = new PathGuard(profileConfig);
+      assert.equal(codexGuard.resolve(codexWorkspace, "auth.json").relPath, "auth.json", label + " resolves plain application state inside the Codex CLI home");
+      assert.throws(() => codexGuard.resolve(codexWorkspace, "session.key"), /blocked by safety rules/i, label + " still blocks key material inside the Codex CLI home");
+      await fs.mkdir(path.join(hostCodex, "sessions"), { recursive: true });
+      const sessionsRoot = manager.openWorkspace(path.join(hostCodex, "sessions"));
+      assert.equal(await fs.realpath(sessionsRoot.root), await fs.realpath(path.join(hostCodex, "sessions")), label + " admits a directory inside the Codex CLI home");
+    }
+    const fullCodexConfig = loadConfig(["--root", hostCodex, "--allow-root", hostCodex, "--codex-dir", hostCodex, "--access-profile", "full", "--bash", "full", "--write", "workspace"]);
+    const fullCodexWorkspace = new WorkspaceManager(fullCodexConfig).defaultWorkspace();
+    assert.equal(fullCodexWorkspace.root, await fs.realpath(hostCodex), "full profile admits its explicitly configured Codex CLI home");
   } finally {
     for (const [key, value] of Object.entries(savedStateEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     await fs.unlink(linkAlias);

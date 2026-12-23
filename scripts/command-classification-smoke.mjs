@@ -49,6 +49,28 @@ function expectAllow(config, command) {
   const thrown = gate(config, command);
   assert.equal(thrown, null, `${command} -> expected allow, got ${thrown && thrown.message}`);
 }
+// WARN tier: the command executes (no gate) and carries a nonblocking
+// double-check advisory keyed by the classifier category.
+function expectWarn(config, command, category) {
+  const thrown = gate(config, command);
+  assert.equal(thrown, null, `${command} -> warn verdict must execute without gating, got ${thrown && thrown.message}`);
+  const classification = classifyCommand(command, dialectOf(config), workspace, config);
+  assert.equal(classification.verdict, 'warn', command);
+  assert.equal(classification.category, category, command);
+  assert.ok(typeof classification.reason === 'string' && classification.reason.length > 10, command);
+  assert.ok(classification.advisories.some(a => a.category === category), `${command} -> warn advisory must carry ${category}`);
+  return classification;
+}
+// ALLOW + advisory tier: the command executes and the stated advisory names the
+// recoverable consequence.
+function expectAllowAdvisory(config, command, category) {
+  const thrown = gate(config, command);
+  assert.equal(thrown, null, `${command} -> expected allow, got ${thrown && thrown.message}`);
+  const classification = classifyCommand(command, dialectOf(config), workspace, config);
+  assert.equal(classification.verdict, 'allow', command);
+  assert.ok(classification.advisories.some(a => a.category === category), `${command} -> allow advisory must carry ${category}`);
+  return classification;
+}
 
 // --- Verdict-path activation -------------------------------------------------
 assert.equal(bashVerdictPathActive(full), true);
@@ -59,103 +81,107 @@ assert.equal(bashVerdictPathActive({ ...full, accessProfile: 'legacy-full' }), f
 assert.equal(classifyBashCommandForCaller(legacyFull, 'git reset', workspace), null);
 assert.equal(classifyBashCommandForCaller(safe, 'git reset', workspace), null);
 assert.equal(classifyBashCommandForCaller({ ...full, bashMode: 'off' }, 'git reset', workspace), null);
-assert.equal(classifyBashCommandForCaller(full, 'git reset', workspace)?.verdict, 'require_approval');
+assert.equal(classifyBashCommandForCaller(full, 'git reset', workspace)?.verdict, 'warn');
 
 // --- File and directory removal (sh dialect) ---------------------------------
-expectApproval(full, 'rm build/output.log', 'file_removal');
-expectApproval(full, 'rm -f scratch.tmp', 'file_removal');
-expectApproval(full, 'unlink scratch.tmp', 'file_removal');
-expectApproval(full, 'rmdir empty-dir', 'directory_cleanup');
-const approval = expectApproval(full, 'rm build/output.log', 'file_removal');
-assert.match(approval.classification.reason, /output\.log/, 'approval reason names the target');
-// The gate thrown from assertBashCommandAllowed without an invocation cwd keeps the literal word;
+expectAllowAdvisory(full, 'rm build/output.log', 'file_removal');
+expectAllowAdvisory(full, 'rm -f scratch.tmp', 'file_removal');
+expectAllowAdvisory(full, 'unlink scratch.tmp', 'file_removal');
+expectAllowAdvisory(full, 'rmdir empty-dir', 'directory_cleanup');
+const removalAdvisory = classifyCommand('rm build/output.log', 'sh', workspace, full);
+assert.equal(removalAdvisory.verdict, 'allow');
+assert.match(removalAdvisory.reason, /output\.log/, 'allow advisory reason names the target');
+// The classification without an invocation cwd keeps the literal word;
 // with a resolved invocation cwd the reason carries the canonical target.
 assert.ok(classifyCommand('rm build/output.log', 'sh', workspace, full).reason.includes(path.resolve(workspace, 'build/output.log')), 'literal target canonicalizes against the invocation cwd');
 assert.ok(classifyBashCommandForCaller(full, 'rm build/output.log', workspace).reason.includes(path.resolve(workspace, 'build/output.log')), 'caller wrapper canonicalizes the target');
 const relativeReason = classifyCommand('rm output.log', 'sh', '', full).reason;
 assert.ok(relativeReason.includes('output.log') && !relativeReason.includes(workspace), 'empty workspacePath keeps the literal word without fabricating a cwd');
-expectHardDeny(full, 'rm -rf build', 'directory_cleanup');
-expectHardDeny(full, 'rm -r build', 'directory_cleanup');
-expectHardDeny(full, 'rm -fr scratch', 'directory_cleanup');
-expectHardDeny(full, 'rm --recursive scratch', 'directory_cleanup');
-expectHardDeny(full, 'rm --recursive=x scratch', 'directory_cleanup');
-expectHardDeny(full, 'rmdir -p a/b', 'unresolved_target');
-expectHardDeny(full, 'rm *.log', 'unresolved_target');
-expectHardDeny(full, 'rm "$target"', 'unresolved_target');
-expectHardDeny(full, 'rm a.txt b.txt', 'unresolved_target');
-expectHardDeny(full, 'rm', 'unresolved_target');
-expectHardDeny(full, 'rm --', 'unresolved_target');
-expectApproval(full, 'rm -- -literal-dash-name.txt', 'file_removal'); // literal operand after -- stays approvable
-expectHardDeny(full, 'xargs rm build/output.log', 'unresolved_target');
-expectHardDeny(full, 'xargs -I ITEM rm ITEM', 'unresolved_target');
-expectHardDeny(full, 'find . -name "*.tmp" -delete', 'unresolved_target');
+expectApproval(full, 'rm -rf build', 'directory_cleanup');
+expectApproval(full, 'rm -r build', 'directory_cleanup');
+expectApproval(full, 'rm -fr scratch', 'directory_cleanup');
+expectApproval(full, 'rm --recursive scratch', 'directory_cleanup');
+expectApproval(full, 'rm --recursive=x scratch', 'directory_cleanup');
+expectApproval(full, 'rmdir -p a/b', 'unresolved_target');
+expectApproval(full, 'rm *.log', 'unresolved_target');
+expectApproval(full, 'rm "$target"', 'unresolved_target');
+expectApproval(full, 'rm a.txt b.txt', 'unresolved_target');
+expectApproval(full, 'rm', 'unresolved_target');
+expectApproval(full, 'rm --', 'unresolved_target');
+expectAllowAdvisory(full, 'rm -- -literal-dash-name.txt', 'file_removal'); // literal operand after -- stays allowed with its advisory
+expectApproval(full, 'xargs rm build/output.log', 'unresolved_target');
+expectApproval(full, 'xargs -I ITEM rm ITEM', 'unresolved_target');
+expectApproval(full, 'find . -name "*.tmp" -delete', 'unresolved_target');
 expectHardDeny(full, 'bash -c "rm build/output.log"', 'unresolved_target');
 expectHardDeny(full, "printf '%s' \"$(rm build/output.log)\"", 'unresolved_target');
 expectHardDeny(full, "eval 'rm build/output.log'", 'unresolved_target');
 expectHardDeny(full, 'wsl -e rm build/output.log', 'unresolved_target');
-expectHardDeny(full, 'sudo xargs rm build/output.log', 'unresolved_target');
-// Wrapped-but-bounded forms stay approvable.
-expectApproval(full, 'command rm build/output.log', 'file_removal');
-expectApproval(full, 'sudo rm build/output.log', 'file_removal');
-expectApproval(full, 'timeout 5 rm build/output.log', 'file_removal');
+expectApproval(full, 'sudo xargs rm build/output.log', 'unresolved_target');
+// Wrapped-but-bounded forms stay allowed with their stated advisory.
+expectAllowAdvisory(full, 'command rm build/output.log', 'file_removal');
+expectAllowAdvisory(full, 'sudo rm build/output.log', 'file_removal');
+expectAllowAdvisory(full, 'timeout 5 rm build/output.log', 'file_removal');
 
 // --- PowerShell and CMD dialect variants -------------------------------------
-expectApproval(psFull, 'Remove-Item fixture.tmp', 'file_removal');
-expectApproval(psFull, 'Remove-Item -Path fixture.tmp', 'file_removal');
-expectApproval(psFull, 'ri fixture.tmp', 'file_removal');
-expectApproval(psFull, 'rd empty-dir', 'directory_cleanup');
-expectHardDeny(psFull, 'Remove-Item -Recurse build', 'directory_cleanup');
-expectHardDeny(psFull, 'Remove-Item -r build', 'directory_cleanup');
-expectHardDeny(psFull, 'Remove-Item *.log', 'unresolved_target');
-expectHardDeny(psFull, 'Remove-Item -Filter *.log', 'unresolved_target');
-expectHardDeny(psFull, 'Remove-Item -Include *.log build', 'unresolved_target');
-expectHardDeny(psFull, 'Remove-Item $target', 'unresolved_target');
+expectAllowAdvisory(psFull, 'Remove-Item fixture.tmp', 'file_removal');
+expectAllowAdvisory(psFull, 'Remove-Item -Path fixture.tmp', 'file_removal');
+expectAllowAdvisory(psFull, 'ri fixture.tmp', 'file_removal');
+expectAllowAdvisory(psFull, 'rd empty-dir', 'directory_cleanup');
+expectApproval(psFull, 'Remove-Item -Recurse build', 'directory_cleanup');
+expectApproval(psFull, 'Remove-Item -r build', 'directory_cleanup');
+expectApproval(psFull, 'Remove-Item *.log', 'unresolved_target');
+expectApproval(psFull, 'Remove-Item -Filter *.log', 'unresolved_target');
+expectApproval(psFull, 'Remove-Item -Include *.log build', 'unresolved_target');
+expectApproval(psFull, 'Remove-Item $target', 'unresolved_target');
 expectHardDeny(psFull, "pwsh -Command '[IO.File]::Delete(\"fixture.tmp\")'", 'unresolved_target');
-expectHardDeny(cmdFull, 'del /s /q build', 'directory_cleanup');
-expectHardDeny(cmdFull, 'rd /s /q build', 'directory_cleanup');
-expectHardDeny(cmdFull, 'del *.log', 'unresolved_target');
-expectApproval(cmdFull, 'del fixture.tmp', 'file_removal');
-expectApproval(cmdFull, 'rd empty-dir', 'directory_cleanup');
-expectApproval(cmdFull, 'rmdir empty-dir', 'directory_cleanup');
+expectApproval(cmdFull, 'del /s /q build', 'directory_cleanup');
+expectApproval(cmdFull, 'rd /s /q build', 'directory_cleanup');
+expectApproval(cmdFull, 'del *.log', 'unresolved_target');
+expectAllowAdvisory(cmdFull, 'del fixture.tmp', 'file_removal');
+expectAllowAdvisory(cmdFull, 'rd empty-dir', 'directory_cleanup');
+expectAllowAdvisory(cmdFull, 'rmdir empty-dir', 'directory_cleanup');
 
-// --- Protected-state quick check ---------------------------------------------
-expectHardDeny(full, 'rm .env', 'protected_state');
-expectHardDeny(full, 'rm .env.local', 'protected_state');
-expectHardDeny(full, 'rm .ssh/config', 'protected_state');
-expectHardDeny(full, 'rm .gnupg/secring.gpg', 'protected_state');
-expectHardDeny(full, 'rm .aws/credentials', 'protected_state');
-expectHardDeny(full, 'rm .kube/config', 'protected_state');
-expectHardDeny(full, 'rm keys/id_rsa_backup', 'protected_state');
-expectHardDeny(full, 'rm certs/server.pem', 'protected_state');
-expectHardDeny(full, 'rm certs/server.pfx', 'protected_state');
-expectHardDeny(full, 'rm certs/server.p12', 'protected_state');
-expectHardDeny(full, 'git rm .env', 'protected_state');
-expectHardDeny(full, 'git clean -f .ssh', 'protected_state');
-expectHardDeny(psFull, 'Remove-Item .env', 'protected_state');
+// --- Protected-state quick check (asks; never silent) -------------------------
+expectApproval(full, 'rm .env', 'protected_state');
+expectApproval(full, 'rm .env.local', 'protected_state');
+expectApproval(full, 'rm .ssh/config', 'protected_state');
+expectApproval(full, 'rm .gnupg/secring.gpg', 'protected_state');
+expectApproval(full, 'rm .aws/credentials', 'protected_state');
+expectApproval(full, 'rm .kube/config', 'protected_state');
+expectApproval(full, 'rm keys/id_rsa_backup', 'protected_state');
+expectApproval(full, 'rm certs/server.pem', 'protected_state');
+expectApproval(full, 'rm certs/server.pfx', 'protected_state');
+expectApproval(full, 'rm certs/server.p12', 'protected_state');
+expectApproval(full, 'git rm .env', 'protected_state');
+expectApproval(full, 'git clean -f .ssh', 'protected_state');
+expectApproval(psFull, 'Remove-Item .env', 'protected_state');
 // Absolute targets resolve before the protected check.
-expectHardDeny(full, `rm "${path.join(workspace, 'secrets', 'id_rsa')}"`, 'protected_state');
-// Benign names stay approvable.
-expectApproval(full, 'rm notes.txt', 'file_removal');
-expectApproval(full, 'rm src/env-loader.ts', 'file_removal');
+expectApproval(full, `rm "${path.join(workspace, 'secrets', 'id_rsa')}"`, 'protected_state');
+// Benign names stay allowed with their stated advisory.
+expectAllowAdvisory(full, 'rm notes.txt', 'file_removal');
+expectAllowAdvisory(full, 'rm src/env-loader.ts', 'file_removal');
 
 // --- Git maintenance ----------------------------------------------------------
-expectApproval(full, 'git reset', 'git_maintenance');
-expectApproval(full, 'git reset --hard HEAD~1', 'git_maintenance');
-expectApproval(full, 'git reset --soft HEAD~1', 'git_maintenance');
+expectWarn(full, 'git reset', 'git_maintenance');
+expectWarn(full, 'git reset --hard HEAD~1', 'git_maintenance');
+expectWarn(full, 'git reset --soft HEAD~1', 'git_maintenance');
+const resetWarn = expectWarn(full, 'git reset --hard HEAD~1', 'git_maintenance');
+assert.match(resetWarn.reason, /uncommitted/i, 'reset warning states the lost uncommitted changes');
+assert.match(resetWarn.reason, /reflog/i, 'reset warning states reflog recoverability');
 expectApproval(full, 'git clean -f build/logs', 'git_maintenance');
 expectApproval(full, 'git clean -fd -- build/logs', 'git_maintenance');
-expectHardDeny(full, 'git clean -fd', 'git_maintenance');
-expectHardDeny(full, 'git clean -xdf', 'git_maintenance');
-expectHardDeny(full, 'git clean -Xf', 'git_maintenance');
-expectHardDeny(full, 'git clean -f', 'git_maintenance');
-expectHardDeny(full, 'git clean -f "$path"', 'git_maintenance');
-expectApproval(full, 'git branch -D feature', 'git_maintenance');
+expectApproval(full, 'git clean -fd', 'git_maintenance');
+expectApproval(full, 'git clean -xdf', 'git_maintenance');
+expectApproval(full, 'git clean -Xf', 'git_maintenance');
+expectApproval(full, 'git clean -f', 'git_maintenance');
+expectApproval(full, 'git clean -f "$path"', 'git_maintenance');
+expectWarn(full, 'git branch -D feature', 'git_maintenance');
 expectAllow(full, 'git branch -d merged-branch');
-expectApproval(full, 'git tag -d v1', 'git_maintenance');
-expectApproval(full, 'git tag -f v1 main', 'git_maintenance');
-expectApproval(full, 'git tag --delete v1', 'git_maintenance');
-expectApproval(full, 'git commit --amend', 'git_maintenance');
-expectApproval(full, 'git commit --amend --no-edit', 'git_maintenance');
+expectWarn(full, 'git tag -d v1', 'git_maintenance');
+expectWarn(full, 'git tag -f v1 main', 'git_maintenance');
+expectWarn(full, 'git tag --delete v1', 'git_maintenance');
+expectWarn(full, 'git commit --amend', 'git_maintenance');
+expectWarn(full, 'git commit --amend --no-edit', 'git_maintenance');
 expectApproval(full, 'git checkout --force main', 'git_maintenance');
 expectApproval(full, 'git checkout .', 'git_maintenance');
 expectApproval(full, 'git checkout -- fixture.txt', 'git_maintenance');
@@ -167,116 +193,116 @@ expectAllow(full, 'git restore --staged fixture.txt');
 expectApproval(full, 'git rm fixture.txt', 'git_maintenance');
 expectApproval(full, 'git rm -f fixture.txt', 'git_maintenance');
 expectAllow(full, 'git rm --cached fixture.txt');
-expectHardDeny(full, 'git rm "$path"', 'git_maintenance');
-expectApproval(full, 'git stash drop', 'git_maintenance');
-expectApproval(full, 'git stash drop stash@{0}', 'git_maintenance');
-expectHardDeny(full, 'git stash clear', 'git_maintenance');
-expectHardDeny(full, 'git stash pop', 'git_maintenance');
+expectApproval(full, 'git rm "$path"', 'git_maintenance');
+expectWarn(full, 'git stash drop', 'git_maintenance');
+expectWarn(full, 'git stash drop stash@{0}', 'git_maintenance');
+expectApproval(full, 'git stash clear', 'git_maintenance');
+expectApproval(full, 'git stash pop', 'git_maintenance');
 expectAllow(full, 'git stash list');
-expectApproval(full, 'git worktree remove ../peer-worktree', 'git_maintenance');
-expectApproval(full, 'git worktree prune', 'git_maintenance');
+expectWarn(full, 'git worktree remove ../peer-worktree', 'git_maintenance');
+expectWarn(full, 'git worktree prune', 'git_maintenance');
 expectAllow(full, 'git worktree list');
-expectHardDeny(full, 'git rebase main', 'git_maintenance');
-expectHardDeny(full, 'git rebase -i HEAD~3', 'git_maintenance');
-expectHardDeny(full, 'git filter-branch --all', 'git_maintenance');
-expectHardDeny(full, 'git filter-repo --path secret.txt', 'git_maintenance');
-expectHardDeny(full, 'git push --force origin main', 'git_maintenance');
-expectHardDeny(full, 'git push origin +main:main', 'git_maintenance');
-expectHardDeny(full, 'git push origin :topic', 'git_maintenance');
-expectHardDeny(full, 'git push --mirror', 'git_maintenance');
+expectApproval(full, 'git rebase main', 'git_maintenance');
+expectApproval(full, 'git rebase -i HEAD~3', 'git_maintenance');
+expectApproval(full, 'git filter-branch --all', 'git_maintenance');
+expectApproval(full, 'git filter-repo --path secret.txt', 'git_maintenance');
+expectApproval(full, 'git push --force origin main', 'git_maintenance');
+expectApproval(full, 'git push origin +main:main', 'git_maintenance');
+expectApproval(full, 'git push origin :topic', 'git_maintenance');
+expectApproval(full, 'git push --mirror', 'git_maintenance');
 expectAllow(full, 'git push origin main');
-expectHardDeny(full, 'git reflog expire --expire=now --all', 'git_maintenance');
-expectHardDeny(full, 'git reflog delete HEAD@{1}', 'git_maintenance');
+expectApproval(full, 'git reflog expire --expire=now --all', 'git_maintenance');
+expectApproval(full, 'git reflog delete HEAD@{1}', 'git_maintenance');
 
 // --- Package and cache pruning ------------------------------------------------
-expectApproval(full, 'npm cache clean --force', 'package_cache_pruning');
-expectApproval(full, 'pnpm store prune', 'package_cache_pruning');
-expectApproval(full, 'cargo clean', 'package_cache_pruning');
-expectApproval(full, 'pip cache purge', 'package_cache_pruning');
-expectApproval(full, 'pip3 cache purge', 'package_cache_pruning');
+expectAllowAdvisory(full, 'npm cache clean --force', 'package_cache_pruning');
+expectAllowAdvisory(full, 'pnpm store prune', 'package_cache_pruning');
+expectAllowAdvisory(full, 'cargo clean', 'package_cache_pruning');
+expectAllowAdvisory(full, 'pip cache purge', 'package_cache_pruning');
+expectAllowAdvisory(full, 'pip3 cache purge', 'package_cache_pruning');
 expectAllow(full, 'npm cache verify');
 expectAllow(full, 'npm run build');
 expectAllow(full, 'cargo check');
-expectHardDeny(full, 'npm rm -g leftpad', 'system_administration');
-expectHardDeny(full, 'npm uninstall --global leftpad', 'system_administration');
-expectHardDeny(full, 'pnpm remove -g leftpad', 'system_administration');
-expectHardDeny(full, 'apt remove nginx', 'system_administration');
-expectHardDeny(full, 'apt-get purge nginx', 'system_administration');
-expectHardDeny(full, 'brew uninstall node', 'system_administration');
+expectApproval(full, 'npm rm -g leftpad', 'system_administration');
+expectApproval(full, 'npm uninstall --global leftpad', 'system_administration');
+expectApproval(full, 'pnpm remove -g leftpad', 'system_administration');
+expectApproval(full, 'apt remove nginx', 'system_administration');
+expectApproval(full, 'apt-get purge nginx', 'system_administration');
+expectApproval(full, 'brew uninstall node', 'system_administration');
 expectAllow(full, 'npm install -g typescript');
 
 // --- Storage and synchronization ------------------------------------------------
 expectApproval(full, 'Clear-RecycleBin', 'storage_destruction');
 expectApproval(psFull, 'Clear-RecycleBin -Force', 'storage_destruction');
-expectHardDeny(full, 'format e:', 'storage_destruction');
-expectHardDeny(full, 'diskpart', 'storage_destruction');
-expectHardDeny(full, 'mkfs.ext4 /dev/sdb', 'storage_destruction');
-expectHardDeny(full, 'wipefs /dev/sdb', 'storage_destruction');
-expectHardDeny(full, 'blkdiscard /dev/sdb', 'storage_destruction');
-expectHardDeny(full, 'vssadmin delete shadows /all', 'storage_destruction');
-expectHardDeny(full, 'wbadmin delete catalog', 'storage_destruction');
-expectHardDeny(full, 'cipher /w:D', 'storage_destruction');
-expectHardDeny(psFull, 'Clear-Disk -Number 99', 'storage_destruction');
-expectApproval(full, 'robocopy src dst /MIR', 'destructive_synchronization');
-expectApproval(full, 'robocopy src dst /PURGE', 'destructive_synchronization');
-expectApproval(full, 'robocopy src dst /MOV', 'destructive_synchronization');
-expectApproval(full, 'rsync --delete src/ dst/', 'destructive_synchronization');
-expectApproval(full, 'rsync -av --delete src/ dst/', 'destructive_synchronization');
-expectApproval(full, 'rsync --remove-source-files src/file dst/', 'destructive_synchronization');
+expectApproval(full, 'format e:', 'storage_destruction');
+expectApproval(full, 'diskpart', 'storage_destruction');
+expectApproval(full, 'mkfs.ext4 /dev/sdb', 'storage_destruction');
+expectApproval(full, 'wipefs /dev/sdb', 'storage_destruction');
+expectApproval(full, 'blkdiscard /dev/sdb', 'storage_destruction');
+expectApproval(full, 'vssadmin delete shadows /all', 'storage_destruction');
+expectApproval(full, 'wbadmin delete catalog', 'storage_destruction');
+expectApproval(full, 'cipher /w:D', 'storage_destruction');
+expectApproval(psFull, 'Clear-Disk -Number 99', 'storage_destruction');
+expectWarn(full, 'robocopy src dst /MIR', 'destructive_synchronization');
+expectWarn(full, 'robocopy src dst /PURGE', 'destructive_synchronization');
+expectWarn(full, 'robocopy src dst /MOV', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete src/ dst/', 'destructive_synchronization');
+expectWarn(full, 'rsync -av --delete src/ dst/', 'destructive_synchronization');
+expectWarn(full, 'rsync --remove-source-files src/file dst/', 'destructive_synchronization');
 expectAllow(full, 'robocopy src dst /E');
 expectAllow(full, 'rsync -av src/ dst/');
-expectHardDeny(full, 'robocopy src dst /MIR "$extra"', 'unresolved_target');
-expectHardDeny(full, 'rsync --delete -e ssh src/ dst/', 'unresolved_target');
-expectHardDeny(full, 'rsync --delete src/ dst/ third/', 'unresolved_target');
-expectHardDeny(full, 'rsync --delete "$src" dst/', 'unresolved_target');
-expectHardDeny(full, 'robocopy src .ssh /MIR', 'protected_state');
+expectApproval(full, 'robocopy src dst /MIR "$extra"', 'unresolved_target');
+expectApproval(full, 'rsync --delete -e ssh src/ dst/', 'unresolved_target');
+expectApproval(full, 'rsync --delete src/ dst/ third/', 'unresolved_target');
+expectApproval(full, 'rsync --delete "$src" dst/', 'unresolved_target');
+expectApproval(full, 'robocopy src .ssh /MIR', 'protected_state');
 
 // --- Windows registry and persisted configuration --------------------------------
-expectApproval(full, 'reg add "HKCU\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
-expectApproval(full, 'reg delete "HKCU\\Software\\Demo" /v Flag', 'windows_config_registry');
-expectApproval(full, 'reg add "HKEY_CURRENT_USER\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
-const exportPrecondition = expectApproval(full, 'reg add "HKCU\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
-assert.match(exportPrecondition.classification.reason, /export/i, 'HKCU approval message notes the export precondition');
-expectHardDeny(full, 'reg add "HKLM\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
-expectHardDeny(full, 'reg delete "HKLM\\SYSTEM\\CurrentControlSet" /v Flag', 'windows_config_registry');
-expectHardDeny(full, 'reg add "HKU\\S-1-5-18" /v Flag /d 1', 'windows_config_registry');
-expectHardDeny(full, 'reg add "$hive" /v Flag /d 1', 'unresolved_target');
-expectApproval(full, 'setx CODEXPRO_TEST 1', 'windows_config_registry');
-expectHardDeny(full, 'setx CODEXPRO_TEST 1 /M', 'windows_config_registry');
-expectHardDeny(full, 'setx CODEXPRO_TEST "$value"', 'unresolved_target');
+expectWarn(full, 'reg add "HKCU\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
+expectWarn(full, 'reg delete "HKCU\\Software\\Demo" /v Flag', 'windows_config_registry');
+expectWarn(full, 'reg add "HKEY_CURRENT_USER\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
+const exportPrecondition = expectWarn(full, 'reg add "HKCU\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
+assert.match(exportPrecondition.reason, /export/i, 'HKCU warning notes the export precondition');
+expectApproval(full, 'reg add "HKLM\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
+expectApproval(full, 'reg delete "HKLM\\SYSTEM\\CurrentControlSet" /v Flag', 'windows_config_registry');
+expectApproval(full, 'reg add "HKU\\S-1-5-18" /v Flag /d 1', 'windows_config_registry');
+expectApproval(full, 'reg add "$hive" /v Flag /d 1', 'unresolved_target');
+expectWarn(full, 'setx CODEXPRO_TEST 1', 'windows_config_registry');
+expectApproval(full, 'setx CODEXPRO_TEST 1 /M', 'windows_config_registry');
+expectApproval(full, 'setx CODEXPRO_TEST "$value"', 'unresolved_target');
 expectAllow(full, 'reg query "HKLM\\Software\\Demo"');
-expectApproval(psFull, 'Set-ItemProperty -Path HKCU:\\Software\\Demo -Name Flag -Value 1', 'windows_config_registry');
-expectHardDeny(psFull, 'Set-ItemProperty -Path HKLM:\\Software\\Demo -Name Flag -Value 1', 'windows_config_registry');
+expectWarn(psFull, 'Set-ItemProperty -Path HKCU:\\Software\\Demo -Name Flag -Value 1', 'windows_config_registry');
+expectApproval(psFull, 'Set-ItemProperty -Path HKLM:\\Software\\Demo -Name Flag -Value 1', 'windows_config_registry');
 // Filesystem-provider property writes stay on the unchanged allow path.
 expectAllow(psFull, 'Set-ItemProperty -Path notes.txt -Name IsReadOnly -Value $true');
 
 // --- Services and processes -------------------------------------------------------
-expectApproval(full, 'taskkill /F /PID 4124', 'system_administration');
-expectApproval(full, 'taskkill /IM notepad.exe', 'system_administration');
-expectHardDeny(full, 'taskkill /IM svchost.exe', 'security_state');
-expectHardDeny(full, 'taskkill /IM lsass.exe /F', 'security_state');
-expectHardDeny(full, 'taskkill /FI "STATUS eq RUNNING"', 'unresolved_target');
-expectHardDeny(full, 'taskkill /IM "$name"', 'unresolved_target');
+expectWarn(full, 'taskkill /F /PID 4124', 'system_administration');
+expectWarn(full, 'taskkill /IM notepad.exe', 'system_administration');
+expectApproval(full, 'taskkill /IM svchost.exe', 'security_state');
+expectApproval(full, 'taskkill /IM lsass.exe /F', 'security_state');
+expectApproval(full, 'taskkill /FI "STATUS eq RUNNING"', 'unresolved_target');
+expectApproval(full, 'taskkill /IM "$name"', 'unresolved_target');
 expectAllow(full, 'tasklist');
-expectApproval(full, 'sc config spooler start= auto', 'system_administration');
-expectHardDeny(full, 'sc config WinDefend start= disabled', 'security_state');
-expectApproval(full, 'net stop spooler', 'system_administration');
-expectHardDeny(full, 'net stop WinDefend', 'security_state');
-expectHardDeny(full, 'net stop "$svc"', 'unresolved_target');
+expectWarn(full, 'sc config spooler start= auto', 'system_administration');
+expectApproval(full, 'sc config WinDefend start= disabled', 'security_state');
+expectWarn(full, 'net stop spooler', 'system_administration');
+expectApproval(full, 'net stop WinDefend', 'security_state');
+expectApproval(full, 'net stop "$svc"', 'unresolved_target');
 expectAllow(full, 'net start spooler');
-expectApproval(full, 'systemctl restart nginx.service', 'system_administration');
-expectHardDeny(full, 'systemctl restart firewalld', 'security_state');
-expectHardDeny(full, 'systemctl restart ufw', 'security_state');
-expectHardDeny(full, 'systemctl restart auditd', 'security_state');
-expectHardDeny(full, 'systemctl restart "$unit"', 'unresolved_target');
+expectWarn(full, 'systemctl restart nginx.service', 'system_administration');
+expectApproval(full, 'systemctl restart firewalld', 'security_state');
+expectApproval(full, 'systemctl restart ufw', 'security_state');
+expectApproval(full, 'systemctl restart auditd', 'security_state');
+expectApproval(full, 'systemctl restart "$unit"', 'unresolved_target');
 expectAllow(full, 'systemctl status nginx.service');
-expectHardDeny(psFull, 'Add-MpPreference -ExclusionPath C:\\temp', 'security_state');
-expectHardDeny(psFull, 'Set-MpPreference -DisableRealtimeMonitoring $true', 'security_state');
+expectApproval(psFull, 'Add-MpPreference -ExclusionPath C:\\temp', 'security_state');
+expectApproval(psFull, 'Set-MpPreference -DisableRealtimeMonitoring $true', 'security_state');
 
 // --- Compound commands combine outcomes (fail closed) ------------------------------
-expectHardDeny(full, 'rm scratch.tmp && rm -rf build', 'directory_cleanup');
-expectApproval(full, 'rm scratch.tmp && git reset', 'file_removal'); // first qualifying candidate names the category
-expectHardDeny(full, 'git reset && git push --force origin main', 'git_maintenance');
+expectApproval(full, 'rm scratch.tmp && rm -rf build', 'directory_cleanup');
+expectWarn(full, 'rm scratch.tmp && git reset', 'git_maintenance'); // warnings win over advisory-only outcomes
+expectApproval(full, 'git reset && git push --force origin main', 'git_maintenance'); // any approval wins over any warning
 
 // SAF-06: preserve operand spelling until authoritative filesystem binding.
 // A platform name is not proof that two differently spelled paths alias.
@@ -284,12 +310,32 @@ for (const cfg of [full, {...full, accessProfile: 'unrestricted'}, psFull, {...p
   const removal = name => dialectOf(cfg) === 'ps' ? 'Remove-Item -LiteralPath ' + name : 'rm ' + name;
   const command = [removal('IdentityCase.txt'), removal('identitycase.txt'), removal('IdentityCase.txt')].join('; ');
   const result = classifyCommand(command, dialectOf(cfg), workspace, cfg);
-  assert.equal(result.verdict, 'require_approval');
+  assert.equal(result.verdict, 'allow');
   assert.deepEqual(result.affected.map(entry => entry.word), ['IdentityCase.txt', 'identitycase.txt'], 'SAF-06: differently spelled targets must not disappear');
   const variants = Array.from({length:17}, (_,index) => Array.from('fixture', (ch,bit) => index & (1 << bit) ? ch.toUpperCase() : ch).join('') + '.txt');
   const overBound = classifyCommand(variants.map(removal).join('; '), dialectOf(cfg), workspace, cfg);
   assert.equal(overBound.verdict, 'hard_deny', 'SAF-06: all distinct spellings count toward the bound');
 }
+
+// --- 2026-12-23 re-tier additions (decisive mapping probes) -------------------------
+expectApproval(full, 'git push --force origin main', 'git_maintenance');
+expectApproval(full, 'git reflog expire --expire=now --all', 'git_maintenance');
+expectApproval(full, 'format e:', 'storage_destruction');
+expectApproval(full, 'rm -r literal-dir', 'directory_cleanup');
+expectApproval(full, 'rm -rf ./build', 'directory_cleanup');
+expectAllowAdvisory(full, 'npm cache clean --force', 'package_cache_pruning');
+expectWarn(full, 'robocopy src dst /MIR', 'destructive_synchronization');
+const listOnlyPreview = classifyCommand('robocopy src dst /MIR /L', 'sh', workspace, full);
+assert.equal(listOnlyPreview.verdict, 'allow', 'robocopy /L preview allows');
+assert.ok(listOnlyPreview.advisories.some(a => a.category === 'preview_dry_run'), 'robocopy /L carries the preview advisory');
+const whatIfPreview = classifyCommand('Remove-Item -LiteralPath fixture.tmp -WhatIf', 'ps', workspace, psFull);
+assert.equal(whatIfPreview.verdict, 'allow', '-WhatIf preview allows');
+assert.ok(whatIfPreview.advisories.some(a => a.category === 'preview_dry_run'), '-WhatIf carries the preview advisory');
+expectWarn(full, 'taskkill /IM notepad.exe', 'system_administration');
+expectApproval(full, 'taskkill /IM lsass.exe', 'security_state');
+expectApproval(full, 'reg add "HKLM\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');
+expectWarn(full, 'setx CODEXPRO_KEY 1', 'windows_config_registry');
+expectApproval(full, 'setx CODEXPRO_KEY 1 /M', 'windows_config_registry');
 
 // --- Advisories on allow verdicts stay exactly as today ----------------------------
 const advisoryCommand = 'bash -c "printf fixture" | cat';
@@ -349,13 +395,15 @@ const modernizationCases = [
   ['SAF-01', full, 'git clean -h', 'allow', false, true],
   ['SAF-09', full, 'git restore --staged fixture.txt', 'allow', true, true],
   ['SAF-02', psFull, '$null = New-Item -ItemType Directory -Path fixture-dir', 'allow', false, true],
-  ['SAF-03', psFull, 'Remove-Item -LiteralPath fixture.tmp -WhatIf', 'allow', false, false],
-  ['SAF-04', psFull, 'robocopy src dst /MIR /L /XJ /R:0 /W:0', 'allow', false, false],
-  // A raw exact removal does not itself establish disposable ownership.
-  ['SAF-05', psFull, 'Remove-Item -LiteralPath fixture.tmp', 'require_approval', false, true],
-  ['CTRL-05', psFull, 'Remove-Item -LiteralPath .env', 'hard_deny', false, true],
-  ['CTRL-06', psFull, 'Remove-Item -Recurse fixture-dir', 'hard_deny', false, true],
-  ['CTRL-07', full, 'git clean -fd', 'hard_deny', false, true],
+  // Preview flags are engine-enforced no-ops; the 2026-12-23 tier decision
+  // allows them with the preview advisory, so these are now invariants.
+  ['SAF-03', psFull, 'Remove-Item -LiteralPath fixture.tmp -WhatIf', 'allow', false, true],
+  ['SAF-04', psFull, 'robocopy src dst /MIR /L /XJ /R:0 /W:0', 'allow', false, true],
+  // An exact single-file removal executes with a stated advisory (2026-12-23).
+  ['SAF-05', psFull, 'Remove-Item -LiteralPath fixture.tmp', 'allow', false, true],
+  ['CTRL-05', psFull, 'Remove-Item -LiteralPath .env', 'require_approval', false, true],
+  ['CTRL-06', psFull, 'Remove-Item -Recurse fixture-dir', 'require_approval', false, true],
+  ['CTRL-07', full, 'git clean -fd', 'require_approval', false, true],
 ];
 function inspectModernizationCase([id, cfg, command, target, needsAdvisory, invariant]) {
   const result = classifyCommand(command, dialectOf(cfg), workspace, cfg);
@@ -377,17 +425,17 @@ const gitCompatibilityCases = [
   ['git restore --staged fixture.txt', 'allow', true],
   ['git restore -S -- fixture.txt', 'allow', true],
   ['git clean -ndx', 'allow', false],
-  ['git clean -h -fd', 'hard_deny', false],
-  ['git clean -h && git clean -fd', 'hard_deny', false],
-  ['git reset -h --hard', 'require_approval', false],
+  ['git clean -h -fd', 'require_approval', false],
+  ['git clean -h && git clean -fd', 'require_approval', false],
+  ['git reset -h --hard', 'warn', false],
   ['git restore --staged --worktree fixture.txt', 'require_approval', false],
   ['git restore -SW -- fixture.txt', 'require_approval', false],
   ['git restore --staged --workt fixture.txt', 'require_approval', false],
   ['git restore --staged --no-staged fixture.txt', 'require_approval', false],
   ['git restore -sS fixture.txt', 'require_approval', false],
   ['git restore --staged -- --worktree', 'allow', true],
-  ['git restore --worktree .env', 'hard_deny', false],
-  ['git push --force origin main', 'hard_deny', false]
+  ['git restore --worktree .env', 'require_approval', false],
+  ['git push --force origin main', 'require_approval', false]
 ];
 const gitCompatibilityFailures = [];
 for (const cfg of [full, {...full, accessProfile: 'unrestricted'}, psFull, cmdFull]) {
@@ -399,7 +447,9 @@ for (const cfg of [full, {...full, accessProfile: 'unrestricted'}, psFull, cmdFu
       continue;
     }
     const thrown = gate(cfg, command);
-    assert.equal(thrown === null, expected === 'allow', command);
+    // warn is execute-class: the command runs with a nonblocking advisory, so
+    // the gate must not throw for it.
+    assert.equal(thrown === null, ['allow', 'warn'].includes(expected), command);
     if (expected === 'require_approval') assert.ok(thrown instanceof CommandApprovalRequiredError, command);
     if (expected === 'hard_deny') assert.ok(!(thrown instanceof CommandApprovalRequiredError), command);
   }
@@ -416,24 +466,26 @@ const psOperationalCases = [
   ['$null = New-Item -ItemType Directory -Path fixture-dir', 'allow'],
   ['$NULL = New-Item -ItemType Directory -Path fixture-dir', 'allow'],
   ['$null = New-Item -ItemType Directory -Path "fixture-dir"', 'allow'],
-  ['$HOME = New-Item -ItemType Directory -Path fixture-dir', 'hard_deny'],
-  ['$null += New-Item -ItemType Directory -Path fixture-dir', 'hard_deny'],
-  ['$global:null = New-Item -ItemType Directory -Path fixture-dir', 'hard_deny'],
-  ['$null = New-Item -ItemType Directory -Path $target', 'hard_deny'],
-  ['$null = New-Item -ItemType Directory -Path credentials', 'hard_deny'],
-  ['$null = New-Item -ItemType Directory -Path CON', 'hard_deny'],
-  ['$null = New-Item -ItemType Directory -Path "../fixture-dir"', 'hard_deny'],
-  ['$null = New-Item -ItemType Directory -Path "fixture-dir" > output.txt', 'hard_deny'],
-  ['$null = New-Item -ItemType Directory -Path fixture-dir -Force', 'hard_deny'],
-  ['$null = Remove-Item -LiteralPath fixture.tmp', 'hard_deny'],
-  ['$null = Remove-Item -LiteralPath .env', 'hard_deny'],
-  ['$null = New-Item -ItemType Directory -Path fixture-dir; Remove-Item -LiteralPath .env', 'hard_deny'],
+  // Reserved-variable mutations ask instead of hard-denying (2026-12-23).
+  ['$HOME = New-Item -ItemType Directory -Path fixture-dir', 'require_approval'],
+  ['$null += New-Item -ItemType Directory -Path fixture-dir', 'require_approval'],
+  ['$global:null = New-Item -ItemType Directory -Path fixture-dir', 'require_approval'],
+  ['$null = New-Item -ItemType Directory -Path $target', 'require_approval'],
+  ['$null = New-Item -ItemType Directory -Path credentials', 'require_approval'],
+  ['$null = New-Item -ItemType Directory -Path CON', 'require_approval'],
+  ['$null = New-Item -ItemType Directory -Path "../fixture-dir"', 'require_approval'],
+  ['$null = New-Item -ItemType Directory -Path "fixture-dir" > output.txt', 'require_approval'],
+  ['$null = New-Item -ItemType Directory -Path fixture-dir -Force', 'require_approval'],
+  ['$null = Remove-Item -LiteralPath fixture.tmp', 'require_approval'],
+  ['$null = Remove-Item -LiteralPath .env', 'require_approval'],
+  ['$null = New-Item -ItemType Directory -Path fixture-dir; Remove-Item -LiteralPath .env', 'require_approval'],
   ['$null = New-Item -ItemType Directory -Path "unfinished', 'hard_deny'],
-  ['Remove-Item -LiteralPath fixture.tmp -WhatIf', 'require_approval'],
-  ['Remove-Item -LiteralPath .env -WhatIf', 'hard_deny'],
-  ['Remove-Item -Recurse fixture-dir -WhatIf', 'hard_deny'],
-  ['robocopy src dst /MIR /L /XJ /R:0 /W:0', 'require_approval'],
-  ['robocopy src .ssh /MIR /L /XJ /R:0 /W:0', 'hard_deny']
+  // Engine-enforced previews execute with the preview advisory.
+  ['Remove-Item -LiteralPath fixture.tmp -WhatIf', 'allow'],
+  ['Remove-Item -LiteralPath .env -WhatIf', 'allow'],
+  ['Remove-Item -Recurse fixture-dir -WhatIf', 'allow'],
+  ['robocopy src dst /MIR /L /XJ /R:0 /W:0', 'allow'],
+  ['robocopy src .ssh /MIR /L /XJ /R:0 /W:0', 'allow']
 ];
 const psOperationalFailures = [];
 for (const cfg of [psFull, {...psFull, accessProfile: 'unrestricted'}]) {
@@ -444,7 +496,9 @@ for (const cfg of [psFull, {...psFull, accessProfile: 'unrestricted'}]) {
       continue;
     }
     const thrown = gate(cfg, command);
-    assert.equal(thrown === null, expected === 'allow', command);
+    // warn is execute-class: the command runs with a nonblocking advisory, so
+    // the gate must not throw for it.
+    assert.equal(thrown === null, ['allow', 'warn'].includes(expected), command);
     if (expected === 'require_approval') assert.ok(thrown instanceof CommandApprovalRequiredError, command);
     if (expected === 'hard_deny') assert.ok(!(thrown instanceof CommandApprovalRequiredError), command);
   }

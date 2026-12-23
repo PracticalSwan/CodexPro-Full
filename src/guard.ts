@@ -275,8 +275,14 @@ function protectedRuntimePaths(config: CodexProConfig, ownGoalWorktree = false):
     ...["profiles", "runtime", "secrets", "hooks", "bin", "user-preferences.json"].map(name => path.join(home, name))].map(dir => path.resolve(dir));
 }
 
-function isProtectedRuntimePath(config: CodexProConfig, target: string, canonical = false, ownGoalWorktree = false): boolean {
+function isProtectedRuntimePath(config: CodexProConfig, target: string, canonical = false, ownGoalWorktree = false, workspaceRoot?: string): boolean {
+  // D-046: the Codex CLI home is user-owned data of another tool, so a
+  // workspace root inside it (the directory itself included) is exempt from
+  // the protected-runtime refusal. A broader root that merely contains it —
+  // the home directory, for example — still protects every path inside.
+  const codexOwned = workspaceRoot !== undefined && isSubpath(workspaceRoot, path.resolve(config.codexDir));
   return protectedRuntimePaths(config, ownGoalWorktree).some(dir => {
+    if (codexOwned && dir === path.resolve(config.codexDir)) return false;
     if (isSubpath(target, dir)) return true;
     const real = canonical ? maybeRealpath(dir) : undefined;
     return real !== undefined && isSubpath(target, real);
@@ -359,7 +365,7 @@ export class WorkspaceManager {
     for (const grant of allowed) {
       if (path.relative(grant, realRoot) !== "") this.registry.assertRootIdentity(grant);
     }
-    if (isProtectedRuntimePath(this.config, realRoot, true)) {
+    if (isProtectedRuntimePath(this.config, realRoot, true, false, realRoot)) {
       throw restricted("Protected runtime state cannot be selected as a workspace root.", "protected_path");
     }
     if (this.config.accessProfile === "unrestricted") {
@@ -578,7 +584,7 @@ export class PathGuard {
 
   private isProtectedRuntimePath(config: CodexProConfig, workspace: Workspace, target: string, canonical = false): boolean {
     const owned = this.ownedGoalIsolationRoot !== undefined && path.relative(workspace.root, this.ownedGoalIsolationRoot) === "" && isSubpath(target, this.ownedGoalIsolationRoot);
-    return isProtectedRuntimePath(config, target, canonical, owned);
+    return isProtectedRuntimePath(config, target, canonical, owned, workspace.root);
   }
 
   private effectiveConfig(workspace?: Workspace): CodexProConfig {

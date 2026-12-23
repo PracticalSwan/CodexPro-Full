@@ -1,23 +1,31 @@
 # CodexPro Full — Agent Instructions
 
-Applies throughout this repository.
+Applies to every AI agent working in this repository, in any client. Read [project memory](docs/agentic/PROJECT_MEMORY.md), the [development workflow](docs/agentic/DEVELOPMENT_WORKFLOW.md), the [plan index](docs/agentic/PLAN_INDEX.md), [architecture decisions](docs/agentic/DECISIONS.md) and the current plan before editing. Finish and verify one task at a time; reconcile receipts with actual target state before retrying uncertain mutations.
 
-## Work
+## Commands
 
-- Read [project memory](docs/agentic/PROJECT_MEMORY.md), [development workflow](docs/agentic/DEVELOPMENT_WORKFLOW.md), [plan index](docs/agentic/PLAN_INDEX.md) and the applicable plan. Verify workspace, Git state, concurrent work and runtime ownership before editing.
-- Follow the [current safety modernization plan](docs/superpowers/plans/2026-12-16-safety-modernization-v0380.md) and the applicable batch; retain the [access-mode corrective plan](docs/superpowers/plans/2026-12-10-access-modes-v0370.md) for prior architecture and release requirements. Finish and verify one task at a time. Reconcile receipts and actual target state before retrying uncertain mutations.
-- Keep routine authorized work low-friction: ordinary operations proceed, advisories are nonblocking, consequential operations use the existing independent approval flow, and hard denials identify their reason and safe next step. Continue independent authorized work while review is pending. Correct demonstrated false positives; do not evade a tool refusal, self-approve, expose credentials, or create duplicate permission/execution systems.
-- Use Safe for restricted configured-root access, Full for expanded configured-root access, and design Unrestricted for deliberate local opt-in to OS-accessible filesystem paths without a separate host-scope picker. Preserve independent authorization, credential protection, destructive-operation safeguards, resource ceilings, existing Full profiles and independent absolute project roots; never silently broaden saved authority. See the canonical plan for migration and implementation requirements.
-- Restore light Settings defaults, inspect real rendered interfaces and interactions, and simplify confirmed unnecessary complexity. Reuse existing architecture; avoid speculative refactors or redundant tests. Do not claim UI correctness based on DOM assertions alone.
-- Node.js 22+ is mandatory. Retain engine-strict checks, bounded native Bash input, atomic Settings persistence and the existing qualification gates. Follow [safety maintenance](docs/superpowers/plans/2026-12-08-safety-hooks-maintenance.md) and [architecture decisions](docs/agentic/DECISIONS.md). Do not expose remote trust mutation or claim arbitrary subprocess containment.
-- Preserve user-owned changes, worktrees, profiles, credentials, preferences and processes. No Codex CLI, guard bypass, force-push, history rewrite or unauthorized destructive operation. Use CodeGraph where indexed; verify against direct source and runtime evidence. Clean only validated task-owned artifacts using the existing scratch workflow.
+- Node.js 22+ and npm 10+, engine-strict. `npm ci` for a clean install; `npm run build` compiles `dist/`.
+- Suites run from `dist/`: rebuild after editing `src/` before running any suite. Focused check: `node scripts/<area>-smoke.mjs`. Full qualification: `npm run smoke`. Release gate: `npm run release:check` (guard + build + smoke + stress + audit + package smoke), exactly once per release candidate at the final HEAD, with `CODEXPRO_RETAIN_RELEASE_PACKAGE=1` to retain the artifact.
+- Suites create and remove their own fixtures. Never point a suite at a real workspace or the operator's runtime.
 
-## Documentation
+## Safety invariants
 
-Keep instructions concise; record detailed requirements, decisions and evidence in the canonical plans and project memory. README files are evergreen product overviews, not release announcements; no release-specific headings, pinned assets or version-only changes. Put release changes in CHANGELOG, capabilities and flags in FEATURES, security boundaries in SECURITY, onboarding in GETTING_STARTED, recipes in usage workflows, and contributor procedures in internal records. Align English/Chinese FAQ and website content; never publish private paths, credentials or runtime data. Verify affected links and claims.
+- No Codex CLI invocation, guard bypass, force-push, history rewrite, or unauthorized destructive operation.
+- Preserve user-owned changes, worktrees, profiles, credentials, preferences and processes. Never start or restart a user-owned CodexPro service. Stop a runtime only with explicit authorization for that exact runtime, via the identity-verified `codexpro stop`; if stop is not authorized, finish safe source work and defer installation.
+- Advisories are nonblocking guidance. Consequential operations use the independent approval flow; hard denials name their reason and a safe next step. Never evade a refusal, self-approve, expose credentials, or create duplicate permission or execution systems.
+- Access modes: Safe for restricted configured-root access, Full for expanded configured-root access, Unrestricted for deliberate opt-in to OS-accessible paths. Never silently broaden saved authority; preserve protected-resource boundaries, credential protection and resource ceilings.
+- Retain the existing qualification gates and safety mechanics: bounded native Bash input, atomic Settings persistence, no remote trust mutation, no claimed arbitrary subprocess containment.
+- Verify against direct source and runtime evidence. Use CodeGraph where indexed. Inspect real rendered interfaces before claiming UI behavior; DOM assertions alone never prove UI correctness. Reuse existing architecture; avoid speculative refactors or redundant tests.
+- Clean only validated task-owned artifacts using the scratch workflow. Retain evidence when cleanup cannot be proven safe.
 
-## Integration and lifecycle
+## Release governance
 
-Apply the [development workflow](docs/agentic/DEVELOPMENT_WORKFLOW.md). Run focused checks per task and cumulative qualification once against the coherent final candidate; review the diff, stage only intended files and check secrets before authorized commit/push. Documentation-only changes need document/link/diff checks, not reinstall.
+- Do not publish, tag or promote a release until the operator has tested and approved the corrected local installation. Promotion is `gh release edit --prerelease=false --latest=true` after operator confirmation.
+- Tag only at a commit with fresh hosted CI green on that exact commit. Never move a published tag; a real defect takes a new patch version.
+- Install candidates from the retained or attested tarball with `npm install -g --engine-strict`; never a folder install or repack. No npm registry publication without verified authorization.
+- Preserve immutable prior release artifacts. Never republish withdrawn v0.37.1. Verify the current GitHub Latest and preserve it until the next release passes qualification and receives operator approval.
 
-Do not publish, tag or promote another release until the operator has tested and approved the corrected local installation. Preserve immutable prior release artifacts; do not republish withdrawn v0.37.1. Verify the current GitHub Latest and preserve it until the next release passes qualification and receives operator approval. Never start or restart a user-owned CodexPro service. Stop only with explicit authorization for the exact runtime; inspect all profiles and ownership before replacement. If stop is not authorized, finish safe source work and defer installation. No npm publication without verified authorization.
+## Git and documentation
+
+- Inspect the root, branch, status, remotes and intended diff before Git actions. Stage only intended files; check for secrets before commit or push. Documentation-only changes need document, link and diff checks, not reinstallation.
+- READMEs are evergreen product overviews: no release-specific headings, pins or version-only changes. Release changes go to CHANGELOG, capabilities and flags to FEATURES, security boundaries to SECURITY, onboarding to GETTING_STARTED, recipes to usage workflows, contributor procedures and evidence to docs/agentic/ and the canonical plans. Keep English and Chinese pages aligned; verify affected links and claims; never publish private paths, credentials or runtime data.

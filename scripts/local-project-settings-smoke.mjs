@@ -329,6 +329,15 @@ try {
   assert.equal((readWorkspaceProfile(root).hookOverrides||{})['h0123456789abcdef'],false,'an editor settings save must not discard recorded hook switches');
   assert.equal((await post('save',{id:reviewed.id})).status,409);
   assert.equal((await post('review',{revision:initial.revision,profile:'full',projects:[project]})).status,409);
+  // D-046: the Codex CLI home is reviewable, browsable and saveable as a
+  // project workspace. Runs after the save above so the fresh revision is used.
+  const codexState=await (await get('state')).json();
+  const codexHomeFixture=path.join(scratch.root,'.codex');
+  await fs.mkdir(codexHomeFixture,{recursive:true});
+  const codexReview=await (await post('review',{revision:codexState.revision,profile:'full',projects:[codexHomeFixture]})).json();
+  assert.ok(codexReview.id,'a Codex CLI home directory must be reviewable as a project workspace (D-046)');
+  const codexBrowse=await (await get('folders?path='+encodeURIComponent(codexHomeFixture))).json();
+  assert.equal(codexBrowse.path,codexHomeFixture,'the Codex CLI home must be browsable as a project directory (D-046)');
   console.log('Local operator authentication, canonical validation, exact review, persistence and stale conflicts passed');
 
   async function checkStart(expected, extraArgs=[], expectedProfile='full') {

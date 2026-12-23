@@ -108,7 +108,7 @@ function msysDescendantSweep(child: ChildProcess): string | undefined {
     }
   }
   if (!descendants.length) return undefined;
-  if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep root=${roots[0].pid} descendants=${descendants.length}`);
+  if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep root=${roots[0].pid} descendants=${descendants.length} (${descendants.join(",")})`);
   const killDescendants = (pids: string[]): void => {
     // msys kill accepts MSYS PIDs directly; already-exited PIDs report an
     // error that is expected and ignored.
@@ -126,19 +126,22 @@ function msysDescendantSweep(child: ChildProcess): string | undefined {
   // degrades the record through the returned note instead of claiming a clean
   // tree.
   const descendantSet = new Set(descendants);
-  for (let attempt = 0; attempt < 4; attempt++) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
-    const remaining = listRows().filter((row) => descendantSet.has(row.pid)).map((row) => row.pid);
-    if (!remaining.length) {
-      if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep verified descendants cleared after ${attempt + 1} probe(s)`);
-      return undefined;
+  const verifyCleared = (candidateSet: Set<string>): string[] => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+      const remaining = listRows().filter((row) => candidateSet.has(row.pid)).map((row) => row.pid);
+      if (!remaining.length) return [];
+      if (attempt < 3) killDescendants(remaining);
     }
-    if (attempt < 3) killDescendants(remaining);
+    return listRows().filter((row) => candidateSet.has(row.pid)).map((row) => row.pid);
+  };
+  const primarySurvivors = verifyCleared(descendantSet);
+  if (primarySurvivors.length) {
+    if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep descendants still present after bounded retries: ${primarySurvivors.join(",")}`);
+    return `msys descendant sweep could not verify termination of: ${primarySurvivors.join(", ")}.`;
   }
-  const survivors = listRows().filter((row) => descendantSet.has(row.pid)).map((row) => row.pid);
-  if (!survivors.length) return undefined;
-  if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep descendants still present after bounded retries: ${survivors.join(",")}`);
-  return `msys descendant sweep could not verify termination of: ${survivors.join(", ")}.`;
+  if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep verified descendants cleared`);
+  return undefined;
 }
 
 export function terminateHostProcessTree(child: ChildProcess, signal: NodeJS.Signals): string | undefined {

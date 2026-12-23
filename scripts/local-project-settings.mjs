@@ -128,15 +128,19 @@ function directoryIdentity(target) {
   return [String(info.dev),String(info.ino),String(info.birthtimeNs)].join(':');
 }
 function protectedDirectory(target, profile) {
+  // D-046: the Codex CLI home (codexDir, default ~/.codex) is user-owned data
+  // of another tool and may be selected as a project workspace. CodexPro's own
+  // runtime state and the credential stores (.ssh/.aws/.gnupg/.kube) stay
+  // protected at directory review.
   const home = os.homedir();
-  const candidates = [codexProHome(), profile.codexDir, process.env.CODEXPRO_CODEX_DIR,
+  const candidates = [codexProHome(),
     ...['CODEXPRO_OPERATION_DIR','CODEXPRO_CHECKPOINT_DIR','CODEXPRO_ACTIVITY_DIR','CODEXPRO_TRUST_DIR','CODEXPRO_GOAL_DIR','CODEXPRO_JOB_DIR','CODEXPRO_BATCH_DIR'].map(k=>process.env[k]),
-    ...['.codex','.codexpro','.ssh','.aws','.gnupg','.kube'].map(n=>path.join(home,n))].filter(Boolean);
+    ...['.codexpro','.ssh','.aws','.gnupg','.kube'].map(n=>path.join(home,n))].filter(Boolean);
   return candidates.some(p=>{
     const expanded = p.startsWith('~/') || p.startsWith('~'+path.sep) ? path.join(home,p.slice(2)) : path.resolve(p);
     let real = expanded; try { real=fs.realpathSync.native(expanded); } catch {}
     return inside(expanded,target) || inside(real,target);
-  }) || target.split(path.sep).some(n=>['.git','.ssh','.codexpro','.codex','.codegraph','.aws','.gnupg','.kube'].includes(n.toLowerCase()));
+  }) || target.split(path.sep).some(n=>['.git','.ssh','.codexpro','.codegraph','.aws','.gnupg','.kube'].includes(n.toLowerCase()));
 }
 function directories(values, root, profile) {
   if (!Array.isArray(values) || values.length>LIMIT) fail('Select at most 32 directories.');

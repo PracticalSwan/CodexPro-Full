@@ -290,24 +290,24 @@ try { assertBashCommandAllowed({...config,bashMode:'safe'}, 'git branch -D fixtu
 catch (error) { assert.match(String(error), /safety|safe/i); }
 assert.deepEqual(misses, [], 'guard classifier regressions');
 
-// Full/Unrestricted verdict mapping: selected deny sites convert to approval
-// requirements; kept hard denies and Safe/legacy-full behavior are unchanged.
+// Full/Unrestricted verdict mapping under the 2026-12-23 tiers: irreversible,
+// broad or high-impact risks ask; routine-destructive risks warn (nonblocking,
+// executes with a double-check advisory); recoverable-by-design risks allow
+// with a stated advisory; only structural/opaque-nesting refusals stay hard.
+// The legacy-full direct-guard corpus above is unchanged.
 const verdictProfile = loadConfig(['--root', process.cwd(), '--access-profile', 'full', '--bash', 'full', '--write', 'workspace']);
+// STAYS ASK: irreversible, broad or high-impact operations.
 for (const [command, category] of [
-  ['rm fixture.tmp', 'file_removal'],
-  ['rmdir empty-dir', 'directory_cleanup'],
-  ['git reset --hard', 'git_maintenance'],
-  ['git branch -D feature', 'git_maintenance'],
-  ['git commit --amend', 'git_maintenance'],
-  ['git stash drop', 'git_maintenance'],
-  ['git worktree prune', 'git_maintenance'],
-  ['Clear-RecycleBin', 'storage_destruction'],
-  ['npm cache clean --force', 'package_cache_pruning'],
-  ['robocopy src dst /MIR', 'destructive_synchronization'],
-  ['rsync --delete src/ dst/', 'destructive_synchronization'],
-  ['taskkill /F /PID 99', 'system_administration'],
-  ['net stop spooler', 'system_administration'],
-  ['reg add "HKCU\\Software\\Demo" /v Flag /d 1', 'windows_config_registry']
+  ['rm -rf build', 'directory_cleanup'],
+  ['find . -delete', 'unresolved_target'],
+  ['git rebase main', 'git_maintenance'],
+  ['git push --force origin main', 'git_maintenance'],
+  ['git reflog expire --all', 'git_maintenance'],
+  ['git stash clear', 'git_maintenance'],
+  ['npm rm -g leftpad', 'system_administration'],
+  ['reg add "HKLM\\Software\\Demo" /v Flag /d 1', 'windows_config_registry'],
+  ['taskkill /IM svchost.exe', 'security_state'],
+  ['Clear-RecycleBin', 'storage_destruction']
 ]) {
   let thrown;
   try { assertBashCommandAllowed(verdictProfile, command); }
@@ -317,11 +317,44 @@ for (const [command, category] of [
   assert.equal(thrown.classification.category, category, command);
   assert.ok(Array.isArray(thrown.classification.advisories), command);
 }
-for (const command of [
-  'rm -rf build', 'find . -delete', 'git rebase main', 'git push --force origin main',
-  'git reflog expire --all', 'git stash clear', "pwsh -Command 'Clear-Disk -Number 99'",
-  'npm rm -g leftpad', 'reg add "HKLM\\Software\\Demo" /v Flag /d 1', 'taskkill /IM svchost.exe'
+// WARN: routine-destructive operations execute with a nonblocking advisory.
+for (const [command, category] of [
+  ['git reset --hard', 'git_maintenance'],
+  ['git branch -D feature', 'git_maintenance'],
+  ['git commit --amend', 'git_maintenance'],
+  ['git stash drop', 'git_maintenance'],
+  ['git worktree prune', 'git_maintenance'],
+  ['robocopy src dst /MIR', 'destructive_synchronization'],
+  ['rsync --delete src/ dst/', 'destructive_synchronization'],
+  ['taskkill /F /PID 99', 'system_administration'],
+  ['net stop spooler', 'system_administration'],
+  ['reg add "HKCU\\Software\\Demo" /v Flag /d 1', 'windows_config_registry']
 ]) {
+  let thrown;
+  try { assertBashCommandAllowed(verdictProfile, command); }
+  catch (error) { thrown = error; }
+  assert.equal(thrown ?? null, null, `warn verdict must execute without gating: ${command} (${thrown && thrown.message})`);
+  const classification = classifyBashCommandForCaller(verdictProfile, command, process.cwd());
+  assert.equal(classification?.verdict, 'warn', command);
+  assert.equal(classification.category, category, command);
+  assert.ok(classification.advisories.some(a => a.category === category), `${command} -> warn advisory must carry ${category}`);
+}
+// ALLOW + advisory: recoverable-by-design operations state their consequence.
+for (const [command, category] of [
+  ['rm fixture.tmp', 'file_removal'],
+  ['rmdir empty-dir', 'directory_cleanup'],
+  ['npm cache clean --force', 'package_cache_pruning']
+]) {
+  let thrown;
+  try { assertBashCommandAllowed(verdictProfile, command); }
+  catch (error) { thrown = error; }
+  assert.equal(thrown ?? null, null, `allow advisory verdict must execute without gating: ${command} (${thrown && thrown.message})`);
+  const classification = classifyBashCommandForCaller(verdictProfile, command, process.cwd());
+  assert.equal(classification?.verdict, 'allow', command);
+  assert.ok(classification.advisories.some(a => a.category === category), `${command} -> allow advisory must carry ${category}`);
+}
+// KEPT HARD: structural/opaque-nesting refusals only (2026-12-23 tier decision).
+for (const command of ["pwsh -Command 'Clear-Disk -Number 99'", 'bash -c "rm build/output.log"']) {
   let thrown;
   try { assertBashCommandAllowed(verdictProfile, command); }
   catch (error) { thrown = error; }
@@ -332,7 +365,7 @@ assert.deepEqual(assertBashCommandAllowed(verdictProfile, 'git status --short'),
 assert.deepEqual(assertBashCommandAllowed(verdictProfile, 'bash -c "printf fixture" | cat'), assertFullAccessSafety('bash -c "printf fixture" | cat', 'sh'));
 // classifyBashCommandForCaller: null off the verdict path, classification on it.
 assert.equal(classifyBashCommandForCaller(config, 'git reset', process.cwd()), null);
-assert.equal(classifyBashCommandForCaller(verdictProfile, 'git reset', process.cwd())?.verdict, 'require_approval');
+assert.equal(classifyBashCommandForCaller(verdictProfile, 'git reset', process.cwd())?.verdict, 'warn');
 // Safe and legacy-full keep byte-identical deny behavior (classifier first, then safe layers).
 assert.throws(() => assertBashCommandAllowed(config, 'rm fixture.tmp'), /Full Access safety: raw removal command/);
 assert.throws(() => assertBashCommandAllowed({ ...verdictProfile, bashMode: 'safe' }, 'rm fixture.tmp'), /Full Access safety: raw removal command/);

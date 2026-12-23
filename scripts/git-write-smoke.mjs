@@ -45,7 +45,7 @@ const head=run(["rev-parse","HEAD"]).stdout.trim(); const branch=run(["branch","
   assert.equal(await fs.readFile(path.join(root,"a.txt"),"utf8"),"b\n");
   assert.equal(await fs.readFile(path.join(root,"other.txt"),"utf8"),"other\n");
   await assert.rejects(()=>runBash(native,compatGuard,ws,"git restore --worktree a.txt"),/approval/i);
-  await assert.rejects(()=>runBash(native,compatGuard,ws,"git clean -fd"),/safety/i);
+  await assert.rejects(()=>runBash(native,compatGuard,ws,"git clean -fd"),/approval/i);
   assert.deepEqual(await fs.readFile(path.join(root,".git","index")),indexBefore);
   assert.equal(await fs.readFile(path.join(root,"a.txt"),"utf8"),"b\n");
   assert.equal(await fs.readFile(path.join(root,"other.txt"),"utf8"),"other\n");

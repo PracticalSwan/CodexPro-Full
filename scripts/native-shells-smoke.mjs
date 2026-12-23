@@ -77,7 +77,6 @@ try {
     // Batch 04: verify actual output discard and the retained preview boundary
     // on a separately receipt-owned scratch tree, not the source checkout.
     const { createScratch, assertReceipt, previewScratch, removeScratch } = await import("../dist/scratchSafety.js");
-    const { CommandApprovalRequiredError } = await import("../dist/commandClassification.js");
     const scratch = await createScratch();
     try {
       await assertReceipt(scratch);
@@ -97,10 +96,16 @@ try {
       await fs.writeFile(path.join(scratch.root, "fixture.tmp"), "removal witness", { flag: "wx" });
       await fs.writeFile(path.join(scratch.root, "src", "source.txt"), "source witness", { flag: "wx" });
       await fs.writeFile(path.join(scratch.root, "dst", "extra.txt"), "destination witness", { flag: "wx" });
-      // Review-required operations must not execute merely because their text
-      // contains preview flags. Do not supply or simulate a live approval.
-      await assert.rejects(() => execute("Remove-Item -LiteralPath fixture.tmp -WhatIf"), CommandApprovalRequiredError);
-      await assert.rejects(() => execute("robocopy src dst /MIR /L /XJ /R:0 /W:0"), CommandApprovalRequiredError);
+      // Engine-enforced previews (-WhatIf, robocopy /L) execute directly with
+      // the preview advisory and no approval flow, and have no destructive
+      // effect (2026-12-23 tier decision): fixture.tmp and both trees survive.
+      const whatIf = await execute("Remove-Item -LiteralPath fixture.tmp -WhatIf");
+      assert.equal(whatIf.exitCode, 0, whatIf.stderr);
+      assert.ok(whatIf.safetyAdvisories?.some(a => a.category === "preview_dry_run"), "-WhatIf preview must carry the preview advisory");
+      const listOnly = await execute("robocopy src dst /MIR /L /XJ /R:0 /W:0");
+      assert.notEqual(listOnly.exitCode, null, "robocopy /L preview runs to completion");
+      assert.equal(listOnly.terminationReason, "normal", listOnly.stderr);
+      assert.ok(listOnly.safetyAdvisories?.some(a => a.category === "preview_dry_run"), "robocopy /L preview must carry the preview advisory");
       const ordinaryRead = await execute("Get-ChildItem -LiteralPath dst");
       assert.equal(ordinaryRead.exitCode, 0, ordinaryRead.stderr);
       assert.match(ordinaryRead.stdout, /extra\.txt/);

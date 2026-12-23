@@ -177,7 +177,7 @@ try {
   // with a truthful "stopped" record, and the MSYS-table sweep must kill the
   // survivor the OS walk cannot reach.
   const stopMarker = `stop-tree-${Date.now()}`;
-  const sleeper = await manager.start({ command: `sleep 30 && echo NEVER-PRINTED # ${stopMarker}` });
+  const sleeper = await manager.start({ command: `sleep 2971 && echo NEVER-PRINTED # ${stopMarker}` });
   const runtime = resolveBashRuntime(config);
   assert.ok(runtime.available && runtime.executable, 'bash runtime unavailable for the stop-tree regression');
   // Windows derives the Git-for-Windows msys ps from the bash runtime; other
@@ -194,9 +194,9 @@ try {
   }
   assert.ok(beforeRows >= 1, `the spawned tree was not visible in the msys table (${beforeRows} rows)`);
   // The sleep's own ps -ef row shows only its argv, so the survivor check
-  // counts "sleep 30" rows: our spawn adds exactly one.
+  // counts "sleep 2971" rows: our spawn adds exactly one.
   const sleepRowsBefore = (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
-    .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
+    .split(/\r?\n/).filter((line) => line.includes('sleep 2971')).length;
   assert.ok(sleepRowsBefore >= 1, 'the sleep grandchild was not visible before the stop');
   const stopStartMs = Date.now();
   const stoppedSleeper = await manager.stop(sleeper.id);
@@ -210,9 +210,18 @@ try {
   assert.equal(typeof stoppedSleeper.settleDurationMs, 'number', 'a stopped record must report the request-to-exit settle span');
   assert.ok(stoppedSleeper.settleDurationMs <= stopDurationMs + 50, 'settle span must fit inside the observed stop wall time');
   const sleepRowsAfter = (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
-    .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
+    .split(/\r?\n/).filter((line) => line.includes('sleep 2971')).length;
   assert.ok(sleepRowsAfter < sleepRowsBefore, `stop left the sleep grandchild alive (${sleepRowsAfter} rows after, ${sleepRowsBefore} before)`);
-  assert.equal(countMarkerRows(), 0, `stop left tree processes alive: ${countMarkerRows()} rows (survivor sweep failed)`);
+  // The msys table reaps killed pids asynchronously; under chain load a row can
+  // linger one ps listing past the product's own cleared-table verification.
+  // Poll the reap window before declaring a survivor.
+  const markerRowsDeadline = Date.now() + 5000;
+  let markerRowsAfter = countMarkerRows();
+  while (markerRowsAfter > 0 && Date.now() < markerRowsDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 150));
+    markerRowsAfter = countMarkerRows();
+  }
+  assert.equal(markerRowsAfter, 0, `stop left tree processes alive: ${markerRowsAfter} rows (survivor sweep failed)`);
   // The receipt completion is an async write; poll for it within a bound
   // instead of asserting on a snapshot that raced the write.
   let stopReceipt = await operations.status(sleeper.operationId);
@@ -230,9 +239,9 @@ try {
   // renders the spawn's argv without its quote characters — the sweep must
   // still find the recorded root and clear every descendant before the stop
   // reports a plain "stopped" record.
-  const nestedSleeper = await manager.start({ command: 'bash -c "sleep 30 & sleep 30"' });
+  const nestedSleeper = await manager.start({ command: 'bash -c "sleep 2971 & sleep 2971"' });
   const nestedRows = () => (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
-    .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
+    .split(/\r?\n/).filter((line) => line.includes('sleep 2971')).length;
   let nestedBefore = 0;
   const nestedDeadline = Date.now() + 8000;
   while (Date.now() < nestedDeadline && (nestedBefore = nestedRows()) < 1) {
@@ -247,16 +256,26 @@ try {
   assert.ok(Date.now() - nestedStopStartMs < 15_000, `nested managed stop took ${Date.now() - nestedStopStartMs}ms — the record waited out a survivor`);
   assert.equal(typeof stoppedNested.cleanupDurationMs, 'number', 'a stopped nested record must report teardown timing');
   assert.equal(typeof stoppedNested.settleDurationMs, 'number', 'a stopped nested record must report settle timing');
-  const nestedAfter = nestedRows();
-  assert.equal(nestedAfter, 0, `nested stop left sleep survivors alive (${nestedAfter} rows)`);
-  // Ambient-superstring regression: an unrelated `sleep 300` contains the
-  // child's `sleep 30` command text as a raw substring. Boundary-aware match
+  // Sample the reap window with the same bounded polling the product's own
+  // sweep uses: a single ps listing can lag the verified cleared table under
+  // chain load, and 'sleep 2971' rows from earlier fixtures match this filter.
+  const nestedAfterDeadline = Date.now() + 5000;
+  let nestedAfter = nestedRows();
+  while (nestedAfter > 0 && Date.now() < nestedAfterDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 150));
+    nestedAfter = nestedRows();
+  }
+  const nestedSurvivorLines = () => (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
+    .split(/\r?\n/).filter((line) => line.includes('sleep 2971')).map((line) => line.trim()).join(" | ");
+  assert.equal(nestedAfter, 0, `nested stop left sleep survivors alive (${nestedAfter} rows): ${nestedSurvivorLines()}`);
+  // Ambient-superstring regression: an unrelated `sleep 29710` contains the
+  // child's `sleep 2971` command text as a raw substring. Boundary-aware match
   // must reject it, or the sweep sees two tree roots, stands down, and
   // degrades a stop that actually cleared the whole tree.
-  const shortSleeper = await manager.start({ command: 'sleep 30' });
-  const decoy = await manager.start({ command: 'sleep 300' });
+  const shortSleeper = await manager.start({ command: 'sleep 2971' });
+  const decoy = await manager.start({ command: 'sleep 29710' });
   const superstringRows = () => (spawnSync(psPath, ['-ef'], { encoding: 'utf8', timeout: 15000, windowsHide: true }).stdout || '')
-    .split(/\r?\n/).filter((line) => line.includes('sleep 30')).length;
+    .split(/\r?\n/).filter((line) => line.includes('sleep 2971')).length;
   let superstringBefore = 0;
   const superstringDeadline = Date.now() + 8000;
   while (Date.now() < superstringDeadline && (superstringBefore = superstringRows()) < 2) {
@@ -268,8 +287,13 @@ try {
   assert.equal(stoppedShort.terminationReason, 'stopped', `an ambient superstring must not stand the sweep down: ${stoppedShort.cleanupError}`);
   assert.equal(stoppedShort.cleanupError, undefined, `boundary matching must reject the ambient superstring row: ${stoppedShort.cleanupError}`);
   assert.equal(typeof stoppedShort.settleDurationMs, 'number', 'the decoy-scenario stop must still report settle timing');
-  const superstringAfter = superstringRows();
-  assert.equal(superstringAfter, 1, `expected only the decoy sleep 300 to survive (got ${superstringAfter} rows — wrong-kill or survivor)`);
+  const superstringAfterDeadline = Date.now() + 5000;
+  let superstringAfter = superstringRows();
+  while (superstringAfter > 1 && Date.now() < superstringAfterDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 150));
+    superstringAfter = superstringRows();
+  }
+  assert.equal(superstringAfter, 1, `expected only the decoy sleep 29710 to survive (got ${superstringAfter} rows — wrong-kill or survivor)`);
   const stoppedDecoy = await manager.stop(decoy.id);
   assert.equal(stoppedDecoy.state, 'exited', `the decoy did not stop cleanly: ${JSON.stringify(stoppedDecoy)}`);
   await manager.close();
