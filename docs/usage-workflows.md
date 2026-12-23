@@ -161,6 +161,8 @@ The default `auto` returns compact output after normal exit 0 and full output on
 
 Native Windows Bash can truncate oversized arguments. CodexPro Full keeps the conservative 8,000-unit direct-argument threshold (including UTF-8 and quoting overhead) and transparently switches longer commands to a bounded, framed stdin transport. The complete source is inspected before launch, and a missing terminator or byte-count mismatch prevents evaluation. Both one-shot and managed Bash commands accept at most 100,000 UTF-16 code units. This does not increase the OS argument limit of a nested `python -c`, `node -e`, WSL or Docker invocation; prefer a quoted heredoc such as `python - <<'PY'` for large Python programs, or write and inspect a workspace script. Avoid putting credentials in command text. Use the returned `commandTransport` to distinguish host delivery modes.
 
+Git Bash converts arguments that look like POSIX paths, so native Windows tools invoked with slash switches fail: `robocopy src dst /MIR` arrives as `C:/Program Files/Git/MIR`. Double the leading slash (`robocopy src dst //MIR //L`), quote differently, or prefix the command with `MSYS_NO_PATHCONV=1` when the tool needs its literal switches.
+
 For a bounded command whose successful output is important, for example:
 
 ```json
