@@ -337,6 +337,14 @@ assert.ok(whatIfPreview.advisories.some(a => a.category === 'preview_dry_run'), 
 const compoundPreview = classifyCommand('mkdir -p codexpro-qual-05/p2 codexpro-qual-05/p3 && robocopy codexpro-qual-05/p2 codexpro-qual-05/p3 /MIR /L', 'sh', workspace, full);
 assert.equal(compoundPreview.verdict, 'allow', 'a compound whose destructive part is preview-flagged allows');
 assert.ok(compoundPreview.advisories.some(a => a.category === 'preview_dry_run'), 'the compound preview carries the preview advisory');
+// Git Bash passes literal switches as doubled slashes: recognize both
+// spellings, or the doubling would bypass the sync inspection entirely.
+const doubledPreview = classifyCommand('robocopy src dst //MIR //L', 'sh', workspace, full);
+assert.equal(doubledPreview.verdict, 'allow', 'the doubled //MIR //L spelling preview-allows');
+assert.ok(doubledPreview.advisories.some(a => a.category === 'preview_dry_run'), 'the doubled preview carries the preview advisory');
+expectApproval(full, 'robocopy src dst //MIR', 'unresolved_target');
+const doubledRealMirror = classifyCommand('robocopy src dst //MIR', 'sh', workspace, full);
+assert.equal(doubledRealMirror.verdict, 'require_approval', 'a doubled-slash real mirror must still gate');
 expectWarn(full, 'taskkill /IM notepad.exe', 'system_administration');
 expectApproval(full, 'taskkill /IM lsass.exe', 'security_state');
 expectApproval(full, 'reg add "HKLM\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');

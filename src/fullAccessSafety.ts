@@ -92,10 +92,12 @@ function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<Advi
   } else if (exe === "rsync" && options.some(arg => /^--(?:delete(?:-|=|$)|remove-source-files(?:=|$))/.test(arg))) {
     denyOrRecord("destructive synchronization", { kind: "sync", exe, argv });
   }
-  if (exe === "robocopy" && args.some(arg => /^\/l$/i.test(arg))) {
-    // /L lists the mirror plan without touching the destination.
+  if (exe === "robocopy" && args.some(arg => /^\/{1,2}l$/i.test(arg))) {
+    // /L lists the mirror plan without touching the destination. The doubled
+    // //L spelling is what Git Bash passes through for literal switches —
+    // recognize it too, or the doubling would bypass the sync inspection.
     findings.add("preview_dry_run");
-  } else if (exe === "robocopy" && args.some(arg => /^\/(?:mir|purge|mov|move)$/i.test(arg))) denyOrRecord("destructive synchronization or move", { kind: "sync", exe, argv });
+  } else if (exe === "robocopy" && args.some(arg => /^\/{1,2}(?:mir|purge|mov|move)$/i.test(arg))) denyOrRecord("destructive synchronization or move", { kind: "sync", exe, argv });
   if (exe === "clear-recyclebin") denyOrRecord("potentially destructive storage operation", { kind: "recycle_bin" });
   if (["format", "format-volume", "diskpart", "clear-disk", "remove-partition", "initialize-disk", "wipefs", "blkdiscard"].includes(exe) ||
       /^mkfs(?:\.[\w-]+)?$/.test(exe) ||
