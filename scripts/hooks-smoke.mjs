@@ -658,8 +658,11 @@ const raceAttempt = async (name) => {
 };
 // Honest refusals under contention also cover the Windows-only transient where
 // creating the settings lock file itself races a concurrent cleanup (EPERM on
-// the .lock path): the outcome stays fail-closed, and the retry below converges.
-const raceRefusal = /settings (changed elsewhere|storage is busy|changed while reading)|EPERM: operation not permitted.*\.lock/i;
+// the .lock path), and the ownership identity check refusing a writer whose
+// snapshot raced a concurrent atomic replacement ("not an independently owned
+// regular file") — every one of these is fail-closed, and the retry below
+// converges once the concurrent writers are gone.
+const raceRefusal = /settings (changed elsewhere|storage is busy|changed while reading)|EPERM: operation not permitted.*\.lock|not an independently owned regular file/i;
 const raceHistory = { a: [], b: [], writer: [] };
 let racePending = ['a', 'b', 'writer'];
 for (const result of await Promise.all(racePending.map(name => raceAttempt(name).then(r => (raceHistory[r.name].push(r), r))))) {
