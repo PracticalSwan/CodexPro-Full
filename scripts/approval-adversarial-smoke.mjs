@@ -266,7 +266,10 @@ const expectPending = async (call, context, { fixtureServer = servers[0], catego
   }
   assert.ok(typeof call.structured.reason === "string" && call.structured.reason.length > 10, `${context}: pending result must carry the classifier reason`);
   assert.ok(Number.isFinite(Date.parse(call.structured.expires_at)), `${context}: pending result must carry a parsable expiration, got ${show(call.structured.expires_at)}`);
-  assert.match(call.text, /^# Command approval required/, `${context}: pending text header missing:\n${call.text}`);
+  // 2026-12-23 warn-first ordering: the double-check header OPENS the pending
+  // text; the approval-required section follows it.
+  assert.match(call.text, /^# Double-check before approval/, `${context}: pending text header missing:\n${call.text}`);
+  assert.ok(call.text.indexOf("# Command approval required") > 0, `${context}: pending text must still contain the approval-required section:\n${call.text}`);
   // 2026-12-23 warn-first plumbing: the double-check block surfaces BEFORE the
   // approval instructions, and the structured result carries the risk context
   // plus the classification advisories. No URLs or tokens in any of it.

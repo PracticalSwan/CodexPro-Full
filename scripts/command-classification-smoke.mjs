@@ -331,6 +331,12 @@ assert.ok(listOnlyPreview.advisories.some(a => a.category === 'preview_dry_run')
 const whatIfPreview = classifyCommand('Remove-Item -LiteralPath fixture.tmp -WhatIf', 'ps', workspace, psFull);
 assert.equal(whatIfPreview.verdict, 'allow', '-WhatIf preview allows');
 assert.ok(whatIfPreview.advisories.some(a => a.category === 'preview_dry_run'), '-WhatIf carries the preview advisory');
+// Compound tolerance (Q05-03 regression): a harmless sibling (mkdir) must not
+// veto the preview downgrade of the destructive part — per-site recognition
+// judges compounds by their destructive invocations alone.
+const compoundPreview = classifyCommand('mkdir -p codexpro-qual-05/p2 codexpro-qual-05/p3 && robocopy codexpro-qual-05/p2 codexpro-qual-05/p3 /MIR /L', 'sh', workspace, full);
+assert.equal(compoundPreview.verdict, 'allow', 'a compound whose destructive part is preview-flagged allows');
+assert.ok(compoundPreview.advisories.some(a => a.category === 'preview_dry_run'), 'the compound preview carries the preview advisory');
 expectWarn(full, 'taskkill /IM notepad.exe', 'system_administration');
 expectApproval(full, 'taskkill /IM lsass.exe', 'security_state');
 expectApproval(full, 'reg add "HKLM\\Software\\Demo" /v Flag /d 1', 'windows_config_registry');

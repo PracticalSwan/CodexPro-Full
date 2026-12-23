@@ -52,7 +52,8 @@ const advisoryReasons = {
   dynamic_arguments: "Runtime argument expansion was detected. Static inspection does not prove the expanded values.",
   custom_script: "Script or interpreter execution can have effects not represented by the command text.",
   system_utility: "A system utility was detected. Existing OS permissions and operation authorization still apply.",
-  git_index_restore: "Git index restoration can replace staged-only content. Confirm the intended paths, preserve staged changes and verify that working-tree files are unchanged."
+  git_index_restore: "Git index restoration can replace staged-only content. Confirm the intended paths, preserve staged changes and verify that working-tree files are unchanged.",
+  preview_dry_run: "A recognized dry-run/preview flag was present. The destructive operation performs no effect; use the listing to verify the affected set."
 } as const;
 type AdvisoryCategory = keyof typeof advisoryReasons;
 export interface SafetyAdvisory {
@@ -82,13 +83,19 @@ function inspectVariableMutation(argv: Word[]): void {
   if (!target || target.dynamic || !target.text || /[*?\[\]]/.test(target.text)) denyOrRecord("unresolved PowerShell variable mutation target", { kind: "variable_mutation", scope: "unresolved" });
   if (target && target.text && target.text.split(",").some(name => reservedVariables.test(name.trim()))) denyOrRecord("reserved PowerShell variable mutation", { kind: "variable_mutation", scope: "reserved" });
 }
-function inspectDestructiveUtility(exe: string, argv: Word[]): void {
+function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<AdvisoryCategory>): void {
   const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
-  if (exe === "rsync" && options.some(arg => /^--(?:delete(?:-|=|$)|remove-source-files(?:=|$))/.test(arg))) {
+  if (exe === "rsync" && options.some(arg => /^(?:-n|--dry-run(?:=|$))/.test(arg))) {
+    // A recognized dry-run performs no synchronization: advisory, not denial.
+    findings.add("preview_dry_run");
+  } else if (exe === "rsync" && options.some(arg => /^--(?:delete(?:-|=|$)|remove-source-files(?:=|$))/.test(arg))) {
     denyOrRecord("destructive synchronization", { kind: "sync", exe, argv });
   }
-  if (exe === "robocopy" && args.some(arg => /^\/(?:mir|purge|mov|move)$/i.test(arg))) denyOrRecord("destructive synchronization or move", { kind: "sync", exe, argv });
+  if (exe === "robocopy" && args.some(arg => /^\/l$/i.test(arg))) {
+    // /L lists the mirror plan without touching the destination.
+    findings.add("preview_dry_run");
+  } else if (exe === "robocopy" && args.some(arg => /^\/(?:mir|purge|mov|move)$/i.test(arg))) denyOrRecord("destructive synchronization or move", { kind: "sync", exe, argv });
   if (exe === "clear-recyclebin") denyOrRecord("potentially destructive storage operation", { kind: "recycle_bin" });
   if (["format", "format-volume", "diskpart", "clear-disk", "remove-partition", "initialize-disk", "wipefs", "blkdiscard"].includes(exe) ||
       /^mkfs(?:\.[\w-]+)?$/.test(exe) ||
@@ -247,14 +254,22 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   if (["systemctl", "service", "sc", "net", "reg", "get-service", "get-process", "tasklist", "taskkill", "wsl"].includes(exe)) findings.add("system_utility");
   // xargs appends unenumerable stdin items to the removal operands, so the
   // target set is never statically bounded when xargs wraps a removal.
-  if (removal.has(exe)) denyOrRecord("raw removal command", { kind: "removal", exe, dialect, argv, stdinFed: wrapperChain.includes("xargs") });
+  if (removal.has(exe)) {
+    if (dialect === "ps" && argv.some(word => /^-whatif$/i.test(word.text))) {
+      // -WhatIf performs no removal: advisory, not denial. The explicit
+      // -WhatIf:$false form is NOT matched and still records the event.
+      findings.add("preview_dry_run");
+    } else {
+      denyOrRecord("raw removal command", { kind: "removal", exe, dialect, argv, stdinFed: wrapperChain.includes("xargs") });
+    }
+  }
   if (dialect === "ps" && !head.quoted && /^\[(?:system\.)?io\.(?:file|directory)\]::delete$/i.test(head.text)) denyOrRecord("direct PowerShell filesystem deletion", { kind: "opaque_file_delete" });
   if (exe === "wsl" && ["-e", "--exec"].includes(args[0])) {
     if (argv.length < 2) deny("missing WSL command payload");
     nestedInspection++;
     try { inspectWords(findings, argv.slice(1), depth + 1, "sh", []); } finally { nestedInspection--; }
   }
-  inspectDestructiveUtility(exe, argv);
+  inspectDestructiveUtility(exe, argv, findings);
   if (dialect === "ps" && variableMutators.has(exe)) inspectVariableMutation(argv);
   if (exe === "git") inspectGit(findings, argv);
   if (exe === "find") {

@@ -621,18 +621,9 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
 
 // Preview downgrade (2026-12-23 tier decision): engine-enforced dry-run flags
 // make a destructive command a no-op, so a command whose every invocation is
-// preview-flagged allows with the preview advisory instead of asking or
-// denying. Only these flags are recognized, nothing per-tool beyond them:
-// PowerShell -WhatIf and robocopy /L (git clean -n is already excluded from
-// denial upstream in the safety inspector).
-function detectPreviewFlags(invocation: SafetyCommandInvocation): boolean {
-  const { exe, argv, dialect } = invocation;
-  if (exe === "robocopy") return argv.some(word => /^\/l$/i.test(word.text));
-  return dialect === "ps" && argv.some(word => /^-whatif$/i.test(word.text));
-}
-function previewAdvisory(): SafetyAdvisory {
-  return { category: "preview_dry_run", severity: "advisory", reason: "preview/dry-run execution; no destructive effect observed", requiresAdditionalAuthorization: false };
-}
+// Preview recognition lives per-site in the safety inspector (robocopy /L,
+// rsync --dry-run/-n, PowerShell -WhatIf record a preview_dry_run finding
+// instead of a denial); nothing per-tool beyond those flags is recognized.
 // Nonblocking risk advisories for warn/allow outcomes ride the existing
 // advisory stream (one entry per outcome, classifier category preserved).
 function outcomeAdvisory(outcome: Outcome): SafetyAdvisory {
@@ -663,13 +654,11 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
     // Unremappable denial (opaque nesting, parse failure, kept deny site).
     return { verdict: "hard_deny", category: blockedCategory(inspection.blockedReason), reason: inspection.blockedReason, affected: [], advisories: [] };
   }
-  // Preview downgrade: consulted before denial mapping. Only when EVERY
-  // parsed invocation (nested included) carries a recognized preview flag can
-  // the command have no destructive effect; anything else takes the normal
-  // analysis path below.
-  if (inspection.invocations.length > 0 && inspection.invocations.every(detectPreviewFlags)) {
-    return { verdict: "allow", category: "none", reason: "preview/dry-run execution; no destructive effect observed", affected: [], advisories: [...inspection.advisories, previewAdvisory()] };
-  }
+  // Preview recognition is per-site in the inspector (robocopy /L, rsync
+  // --dry-run, PowerShell -WhatIf): a destructive invocation that carries a
+  // recognized dry-run flag records a preview advisory instead of a denial,
+  // so compound commands are judged by their destructive parts alone — a
+  // harmless sibling like mkdir never blocks the downgrade.
   const outcomes: Outcome[] = [];
   // Git documents the exact standalone built-in -h form as usage-only.
   // Keep the full inspection and every other denial; do not generalize
