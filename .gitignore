@@ -20,3 +20,6 @@ LAUNCH_COPY.md
 # Exclude local tool-generated state; not shipped product components.
 .mimosa/
 .video_agent/
+
+# Qualification fixture roots (never commit test fixtures)
+/codexpro-qual-05/
