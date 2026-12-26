@@ -25,7 +25,7 @@ import { importAttachmentFile } from "./importOps.js";
 import { searchWorkspace, searchBackendInfo } from "./searchOps.js";
 import { probeBashToolchain, resolveBashRuntime, runBash, assertBashSession, MAX_BASH_COMMAND_UTF16 } from "./bashOps.js";
 import type { SafetyAdvisory } from "./fullAccessSafety.js";
-import { classifyBashCommandForCaller, bashVerdictPathActive, commandHardDenial, approvalRiskContext, type CommandClassification } from "./commandClassification.js";
+import { classifyBashCommandForCaller, bashVerdictPathActive, commandHardDenial, approvalRiskContextForCategories, type CommandClassification } from "./commandClassification.js";
 import { createHookCommandApproval, findApprovedUnconsumedByBinding, consumeApproval, voidApproval, startApprovalConfirmationServer, captureTargetFilePin, type CommandApprovalArguments, type CommandApprovalTarget } from "./approvalOps.js";
 import { isFullyQualifiedNativePath } from "../scripts/native-path.mjs";
 import { gitDiff, gitDiffStats as readGitDiffStats, gitDiffStatus, gitLog, gitRuntimeInfo, gitStatus, gitHistory, gitShow, gitBlame, runGitProcess, resolveGitExecutable } from "./gitOps.js";
@@ -1815,7 +1815,7 @@ export function createCodexProServer(
         // carries credential-bearing application state; warn without blocking.
         const codexOwnedRoot = isSubpath(workspace.root, configForWorkspace(workspace).codexDir);
         const advisory = codexOwnedRoot
-          ? "Safety advisory: this workspace is inside the Codex CLI home. Credential-shaped values are redacted from results and blocked-glob files (.env-style, *.key/*.pem, token stores) stay refused, but session transcripts and configuration here are readable application state — double-check any write."
+          ? "Safety advisory: this workspace is inside the Codex CLI home. Credential-shaped values are redacted from results and blocked-glob files (.env-style, *.key/*.pem) stay refused, but session transcripts and configuration here are readable application state — double-check any write."
           : undefined;
         const text = advisory ? message + "\n\n" + advisory : message;
         return {
@@ -2407,11 +2407,11 @@ export function createCodexProServer(
           // Warn-first: the double-check block surfaces before the approval
           // instructions (same contract as the bash tool's pending result).
           return textResult(
-            `${approvalDoubleCheckBlock(pending.category, classification.advisories)}\n\n# Process approval required\n\nThis managed process needs an operator decision before it can start. On the machine running CodexPro Full, press a in the interactive launcher or run codexpro approvals in a separate local terminal for the launcher workspace, including headless launches. Select the matching request. A standalone server uses its local console link. Confirmation credentials are never returned to the model. Continue independent authorized work while the decision is pending; do not repeat a pending request. Only after independent approval, re-run the exact same start request. Do not automatically retry a denied or expired request. Approval is not evidence that the process started.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
+            `${approvalDoubleCheckBlock(classification.categories ?? [pending.category], classification.advisories)}\n\n# Process approval required\n\nThis managed process needs an operator decision before it can start. On the machine running CodexPro Full, press a in the interactive launcher or run codexpro approvals in a separate local terminal for the launcher workspace, including headless launches. Select the matching request. A standalone server uses its local console link. Confirmation credentials are never returned to the model. Continue independent authorized work while the decision is pending; do not repeat a pending request. Only after independent approval, re-run the exact same start request. Do not automatically retry a denied or expired request. Approval is not evidence that the process started.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
             {
               approval_required: true, restriction_origin: "authorization_required", execution_started: false,
               approval_id: pending.approvalId, expires_at: pending.expiresAt, category: pending.category, reason: pending.reason, command: commandText,
-              risk_context: approvalRiskContext(pending.category) ?? null,
+              risk_context: approvalRiskContextForCategories(classification.categories ?? [pending.category]) ?? null,
               safety_advisories: classification.advisories
             }
           );
@@ -4656,8 +4656,12 @@ export function createCodexProServer(
     if (classification.affected.length > 16) {
       throw new Error("Approval refused: approval target set exceeds the 16-target bound; split the command into separately approvable steps.");
     }
-    const consequential = classification.category === "file_removal" || classification.category === "directory_cleanup" ||
-      classification.category === "destructive_synchronization" || classification.category === "git_maintenance";
+    // Compound approvals snapshot directory children when ANY approval-class
+    // category is consequential — not only the first one — so every bound
+    // directory target gets the depth-1 integrity evidence.
+    const approvalCategories = classification.categories ?? [classification.category];
+    const consequential = approvalCategories.includes("file_removal") || approvalCategories.includes("directory_cleanup") ||
+      approvalCategories.includes("destructive_synchronization") || approvalCategories.includes("git_maintenance");
     const targets: CommandApprovalTarget[] = [];
     for (const entry of classification.affected) {
       if (entry.binding !== "path") continue;
@@ -4698,20 +4702,26 @@ export function createCodexProServer(
   };
   // Effective execution context beyond targets: for Git verdicts the pinned
   // HEAD state; null when no Git repository applies. Validated against the
-  // record inside the lock at consumption.
-  const gitContextDigest = (workspaceConfig: CodexProConfig, commandCwdAbs: string, category: string): string | null => {
-    if (category !== "git_maintenance") return null;
+  // record inside the lock at consumption. Compound approvals bind the Git
+  // context when ANY approval-class category is git_maintenance, not only the
+  // first one.
+  const gitContextDigest = (workspaceConfig: CodexProConfig, commandCwdAbs: string, categories: readonly string[]): string | null => {
+    if (!categories.includes("git_maintenance")) return null;
     // APR-05: probe through the CONFIGURED git executable via the same
     // mechanism every git operation uses, and separate the three honest
     // outcomes: no repository (no context to bind), an unborn repository
     // (bind the empty state), and a failed inspection (fail closed — a
     // consequential Git operation requires trustworthy state evidence).
+    // LC_ALL=C pins the fatal wording the unborn-HEAD recognition matches on,
+    // so a localized git installation cannot turn a recognized unborn
+    // repository into a hard refusal.
     const executable = resolveGitExecutable(workspaceConfig) ?? "git";
-    const inside = spawnSync(executable, ["rev-parse", "--is-inside-work-tree"], { cwd: commandCwdAbs, encoding: "utf8", windowsHide: true, timeout: 5000 });
+    const probeEnv = { ...process.env, LC_ALL: "C" };
+    const inside = spawnSync(executable, ["rev-parse", "--is-inside-work-tree"], { cwd: commandCwdAbs, encoding: "utf8", windowsHide: true, timeout: 5000, env: probeEnv });
     if (inside.error) throw new Error(`Approval refused: the repository state could not be verified (git probe failed to start).`);
     const verdict = String(inside.stdout ?? "").trim();
     if (inside.status === 0 && verdict === "true") {
-      const head = spawnSync(executable, ["rev-parse", "HEAD"], { cwd: commandCwdAbs, encoding: "utf8", windowsHide: true, timeout: 5000 });
+      const head = spawnSync(executable, ["rev-parse", "HEAD"], { cwd: commandCwdAbs, encoding: "utf8", windowsHide: true, timeout: 5000, env: probeEnv });
       if (head.error) throw new Error(`Approval refused: the repository state could not be verified (git probe failed to start).`);
       const commit = String(head.stdout ?? "").trim();
       if (/^[0-9a-f]{40,64}$/.test(commit)) return createHash("sha256").update(`HEAD:${commit}`).digest("hex");
@@ -4735,16 +4745,16 @@ export function createCodexProServer(
   // class category carries a double-check context that surfaces BEFORE the
   // approval request in the pending tool result and travels with the record
   // onto the confirmation page.
-  const approvalRiskContextText = (category: string): string | null => {
-    const risk = approvalRiskContext(category);
+  const approvalRiskContextText = (categories: readonly string[]): string | null => {
+    const risk = approvalRiskContextForCategories(categories);
     if (!risk) return null;
     const text = redactSensitiveText(
       `${risk.risk}\nReversibility: ${risk.reversibility}\nVerify:\n${risk.verify.map(item => `- ${item}`).join("\n")}`
     );
     return text.length > 600 ? text.slice(0, 600) : text;
   };
-  const approvalDoubleCheckBlock = (category: string, advisories: SafetyAdvisory[]): string => {
-    const risk = approvalRiskContext(category);
+  const approvalDoubleCheckBlock = (categories: readonly string[], advisories: SafetyAdvisory[]): string => {
+    const risk = approvalRiskContextForCategories(categories);
     const lines: string[] = ["# Double-check before approval", ""];
     if (risk) {
       lines.push(
@@ -4772,7 +4782,7 @@ export function createCodexProServer(
   ): Promise<{ approved: { advisories: SafetyAdvisory[] } } | { pending: { approvalId: string; expiresAt: string; category: string; reason: string; riskContext: string | null; advisories: string[] } }> => {
     const identity = captureWorkspaceRootIdentity({ root: workspace.root });
     const policySha256 = policyRegistry.ensure(workspace.root).sha256 ?? null;
-    const contextSha256 = gitContextDigest(workspaceConfig, commandCwdAbs, classification.category);
+    const contextSha256 = gitContextDigest(workspaceConfig, commandCwdAbs, classification.categories ?? [classification.category]);
     // APR-04: the resolved runtime and the effective access profile bind the
     // approval to the exact execution authority; a profile or runtime change
     // makes every outstanding approval stale.
@@ -4801,7 +4811,7 @@ export function createCodexProServer(
     }
     // Bounded, redacted double-check context for the record and confirmation
     // page; informational only, never part of the binding comparison.
-    const riskContextText = approvalRiskContextText(classification.category);
+    const riskContextText = approvalRiskContextText(classification.categories ?? [classification.category]);
     const advisoryCategories: string[] = [];
     for (const advisory of classification.advisories) {
       const category = String(advisory.category);
@@ -4933,11 +4943,11 @@ export function createCodexProServer(
             // instructions so the operator can research and decide with the
             // risk, its reversibility and the verification checklist in view.
             return textResult(
-              `${approvalDoubleCheckBlock(pending.category, classification.advisories)}\n\n# Command approval required\n\nThis command needs an operator decision before it can run. On the machine running CodexPro Full, press a in the interactive launcher or run codexpro approvals in a separate local terminal for the launcher workspace, including headless launches. Select the matching request. A standalone server uses its local console link. Confirmation credentials are never returned to the model. Continue independent authorized work while the decision is pending; do not repeat a pending request. Only after independent approval, re-run the exact same command. Do not automatically retry a denied or expired request. Approval is not evidence that the command ran.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
+            `${approvalDoubleCheckBlock(classification.categories ?? [pending.category], classification.advisories)}\n\n# Command approval required\n\nThis command needs an operator decision before it can run. On the machine running CodexPro Full, press a in the interactive launcher or run codexpro approvals in a separate local terminal for the launcher workspace, including headless launches. Select the matching request. A standalone server uses its local console link. Confirmation credentials are never returned to the model. Continue independent authorized work while the decision is pending; do not repeat a pending request. Only after independent approval, re-run the exact same command. Do not automatically retry a denied or expired request. Approval is not evidence that the command ran.\n\nCategory: ${pending.category}\nReason: ${pending.reason}\nApproval id: ${pending.approvalId}\nExpires: ${pending.expiresAt}`,
               {
                 approval_required: true, restriction_origin: "authorization_required", execution_started: false,
                 approval_id: pending.approvalId, expires_at: pending.expiresAt, category: pending.category, reason: pending.reason, command: commandText,
-                risk_context: approvalRiskContext(pending.category) ?? null,
+                risk_context: approvalRiskContextForCategories(classification.categories ?? [pending.category]) ?? null,
                 safety_advisories: classification.advisories
               }
             );

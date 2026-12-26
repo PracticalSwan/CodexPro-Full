@@ -38,6 +38,34 @@ function safePaths(values: string[] | undefined): string[] | undefined {
     return text;
   });
 }
+
+// The per-field sanitize caps bound each field independently; their composed
+// JSON can exceed the receipt byte bound, which would make writeStateJsonAtomic
+// throw AFTER a fully verified operation completed (an unconfirmed-success
+// receipt). Bound the composed summary instead: drop the heaviest display-only
+// evidence with an explicit marker, then truncate the path list, never
+// touching the structural fields.
+function boundSummaryToBytes(summary: OperationSummary | undefined, maxBytes: number): OperationSummary | undefined {
+  if (!summary) return undefined;
+  const sizeOf = (value: OperationSummary): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+  let current = summary;
+  const markDropped = (note: string | undefined, what: string): string =>
+    safeText(`${note ? note + " " : ""}${what} omitted: receipt size bound.`, 240);
+  for (const field of ["afterHashes", "beforeHashes"] as const) {
+    if (sizeOf(current) <= maxBytes) return current;
+    if (current[field] === undefined) continue;
+    const { [field]: dropped, ...rest } = current;
+    current = { ...rest, note: markDropped(rest.note, `Hash ${field === "beforeHashes" ? "pre" : "post"}-image`) } as OperationSummary;
+  }
+  while (sizeOf(current) > maxBytes && (current.paths?.length ?? 0) > 1) {
+    current = { ...current, paths: current.paths!.slice(0, -1) };
+  }
+  if (sizeOf(current) > maxBytes && current.paths?.length) {
+    const { paths, ...rest } = current;
+    current = { ...rest, note: markDropped(rest.note, "Path list") } as OperationSummary;
+  }
+  return current;
+}
 function safeHashes(values: Record<string, string> | undefined): Record<string, string> | undefined {
   if (!values) return undefined;
   const out: Record<string, string> = {};
@@ -93,13 +121,17 @@ function sanitizeReceipt(receipt: OperationReceipt): OperationReceipt {
     ...(receipt.intentHash ? { intentHash: receipt.intentHash } : {}),
     startedAt: receipt.startedAt,
     updatedAt: receipt.updatedAt,
-    ...(receipt.summary ? { summary: sanitizeOperationSummary(receipt.summary) } : {}),
+    // The envelope needs headroom inside the same byte bound; reserving 4 KiB
+    // for ids, timestamps and bounded error text (which safeText can render
+    // multi-byte) keeps the composed receipt writable.
+    ...(receipt.summary ? { summary: boundSummaryToBytes(sanitizeOperationSummary(receipt.summary), MAX_RECEIPT_BYTES - 4096) } : {}),
     ...(receipt.error ? { error: { code: safeText(receipt.error.code, 80), message: safeText(receipt.error.message, 480) } } : {})
   };
 }
 export class OperationStore {
   readonly baseDir: string;
   readonly maxReceipts: number;
+  private readonly malformedReceipts = new Map<string, Set<string>>();
 
   constructor(options: OperationStoreOptions = {}) {
     this.baseDir = path.resolve(options.baseDir ?? path.join(os.homedir(), ".codexpro", "operations"));
@@ -108,6 +140,42 @@ export class OperationStore {
 
   private workspaceDir(workspaceId: string): string {
     return path.join(this.baseDir, safeSegment(workspaceId, "workspace id"));
+  }
+
+  private malformedCandidates(workspaceId: string): Set<string> {
+    const existing = this.malformedReceipts.get(workspaceId);
+    if (existing) return existing;
+    const created = new Set<string>();
+    this.malformedReceipts.set(workspaceId, created);
+    return created;
+  }
+
+  // Quarantine a receipt the strict inventory could not read: the bytes move
+  // to a `.quarantined` sibling (excluded from every listing) instead of being
+  // deleted, so evidence survives for inspection while later starts and saves
+  // are no longer bricked by one corrupt file.
+  private async quarantineMalformed(workspaceId: string): Promise<void> {
+    const candidates = this.malformedCandidates(workspaceId);
+    if (!candidates.size) return;
+    const dir = this.workspaceDir(workspaceId);
+    for (const name of [...candidates]) {
+      try {
+        // Healed, or vanished because another instance already quarantined
+        // or removed it — either way this candidate is terminal.
+        await this.get(workspaceId, name.slice(0, -5));
+        candidates.delete(name);
+        continue;
+      } catch {
+        // Still malformed — quarantine below.
+      }
+      try {
+        await fsp.rename(path.join(dir, name), path.join(dir, `${name}.quarantined`));
+        candidates.delete(name);
+      } catch {
+        // Vanished (already quarantined by another store instance) or
+        // unrenamable; keep the candidate for the next save.
+      }
+    }
   }
 
   private receiptPath(workspaceId: string, id: string): string {
@@ -180,7 +248,16 @@ export class OperationStore {
         const receipt = await this.get(workspaceId, name.slice(0, -5));
         if (receipt) receipts.push(receipt);
         else if (strict) throw new Error("Operation receipt disappeared during inventory; reconcile before retrying.");
-      } catch (error) { if (strict) throw error; }
+      } catch (error) {
+        if (strict) {
+          // Name the offending file so the operator can reconcile or remove
+          // it; the next save's prune quarantines it (renamed, never
+          // deleted) so one corrupt file cannot brick operation starts
+          // indefinitely.
+          this.malformedCandidates(workspaceId).add(name);
+          throw new Error(`Operation receipt ${name} could not be inventoried (${(error as Error).message}); reconcile or remove the file before retrying.`);
+        }
+      }
     }
     return receipts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
@@ -197,6 +274,10 @@ export class OperationStore {
   }
 
   private async prune(workspaceId: string, savedId: string, assertOwned: () => Promise<void>): Promise<void> {
+    // Heal previously inventoried malformed receipts first (renamed, not
+    // deleted), so a corrupt file bricks at most one strict start per store
+    // instance and evidence stays inspectable.
+    await this.quarantineMalformed(workspaceId);
     // Cheap pre-check: eviction is only possible when the workspace holds
     // more receipts than the cap, so skip the full inventory (a readdir plus
     // a read/parse of every receipt) while at or under it. Terminal receipts

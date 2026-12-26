@@ -4,7 +4,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { selectRelease, selectNewestRelease, verifyReleaseBytes, autoUpdateEnabled, runAutoUpdate, inventoryBusyFromCapture } from './auto-update.mjs';
+import { selectRelease, selectNewestRelease, verifyReleaseBytes, autoUpdateEnabled, runAutoUpdate, inventoryBusyFromCapture, recordsBusy } from './auto-update.mjs';
+import { processStartIdentity } from './process-identity.mjs';
 import { assertNoPackageUpdate } from '../dist/updateGuard.js';
 import { fixtureDir } from './smoke-fixtures.mjs';
 const base=await fixtureDir('codexpro-auto-update-');
@@ -35,6 +36,22 @@ try {
   assert.throws(()=>inventoryBusyFromCapture(other,'linux',currentPid),/Incomplete process inventory/);
   assert.equal(inventoryBusyFromCapture(JSON.stringify([{ProcessId:100,CommandLine:'node codexpro'},{ProcessId:101,CommandLine:null}]),'win32',currentPid),true);
   assert.equal(autoUpdateEnabled(userHome),true);
+  // Identity-verified runtime-record census (2026-12-26 audit): bare PID
+  // liveness let a reused PID defer updates forever once a stale record
+  // survived reboot. A mismatched start key reads as gone even when the PID
+  // is alive again; a live PID without a key still defers fail-closed.
+  const recordsHome=path.join(base,'records-home');
+  const runtimeDir=path.join(recordsHome,'runtime');
+  fs.mkdirSync(runtimeDir,{recursive:true});
+  const writeRecord=(name,record)=>fs.writeFileSync(path.join(runtimeDir,name),JSON.stringify(record));
+  const reusedPid=(process.pid*7919)%400000+8;
+  writeRecord('reused.json',{pid:reusedPid,pidStartKey:'win32:definitely-mismatched',runtimePid:reusedPid,runtimePidStartKey:'win32:definitely-mismatched'});
+  assert.equal(recordsBusy(recordsHome),false,'a reused PID with a mismatched start key must not read as an active runtime');
+  writeRecord('keyless-live.json',{pid:process.pid,pidStartKey:(processStartIdentity(process.pid)||{identity:''}).identity+'',runtimePid:process.pid,runtimePidStartKey:''});
+  assert.equal(recordsBusy(recordsHome),true,'a live self runtime defers');
+  fs.unlinkSync(path.join(runtimeDir,'keyless-live.json'));
+  writeRecord('legacy-dead.json',{pid:reusedPid});
+  assert.equal(recordsBusy(recordsHome),false,'a keyless record naming a dead PID must not defer');
   assert.equal(selectRelease(release,'0.35.0').version,'0.36.0');
   assert.equal(selectNewestRelease([{...release,tag_name:'v0.99.0',prerelease:true},release],'0.35.3').version,'0.36.0');
   assert.throws(()=>selectNewestRelease(release,'0.35.3'));

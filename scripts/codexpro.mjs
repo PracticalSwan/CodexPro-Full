@@ -3678,7 +3678,7 @@ async function runLoopHandoff(argv) {
     let testResult = null;
     if (iterationTestCommand) {
       testResult = await runLoopCommand(iterationTestCommand, root, testTimeoutMs, maxOutputBytes, 'Test');
-      writeLoopTestOutput(paths, testResult, commandDisplay(iterationTestCommand));
+      writeLoopTestOutput(paths, testResult, redactForLog(commandDisplay(iterationTestCommand)));
       statusLine(testResult.exitCode === 0 ? 'ok' : 'warn', `Tests exited with code ${testResult.exitCode ?? 'null'}${testResult.signal ? ` signal=${testResult.signal}` : ''}`);
     }
 
@@ -3694,7 +3694,7 @@ async function runLoopHandoff(argv) {
     let verdict = explicitReviewVerdict(`${reviewResult.stdout}\n${reviewResult.stderr}`);
     if (!verdict && args.allowImplicitReviewVerdict && nextPlanChanged && reviewResult.exitCode === 0) verdict = 'FAIL';
     if (!verdict && args.allowImplicitReviewVerdict && afterReviewPlanExists && reviewResult.exitCode === 0 && execution.result?.exitCode === 0 && (!testResult || testResult.exitCode === 0)) verdict = 'PASS';
-    writeLoopReviewOutput(paths, reviewResult, commandDisplay(iterationReviewCommand), verdict, nextPlanChanged);
+    writeLoopReviewOutput(paths, reviewResult, redactForLog(commandDisplay(iterationReviewCommand)), verdict, nextPlanChanged);
     let acceptedVerdict = verdict;
     let rejectedPassReason = '';
     if (verdict === 'PASS' && reviewResult.exitCode !== 0) {

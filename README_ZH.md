@@ -19,7 +19,7 @@ CodexPro Full 在你的电脑上运行，让兼容的 MCP 客户端（ChatGPT、
 
 ## 快速开始
 
-**必须使用 Node.js 22 或更高版本**，并安装 npm、Git（代码仓库工作流）。支持 Windows、Linux 和 macOS；实际验证范围见安装指南。ChatGPT 需自定义 MCP 权限；Claude Desktop 与 ZCode 通过本地 stdio 连接。
+**必须使用 Node.js 22 或更高版本**，并安装 npm、Git（代码仓库工作流）。支持 Windows、Linux 和 macOS；实际验证范围见安装指南。ChatGPT 需自定义 MCP 权限；Claude Desktop（标准安装版；微软商店版将配置存放在应用容器内）与 ZCode 通过本地 stdio 连接。
 
 1. 按照[安装指南（英文）](GETTING_STARTED.md)安装 [最新发行版](https://github.com/PracticalSwan/CodexPro-Full/releases/latest)并配置 OpenAI 隧道。
 2. 在项目目录运行 `codexpro start`。

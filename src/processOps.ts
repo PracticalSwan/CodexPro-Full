@@ -455,10 +455,23 @@ export class WorkspaceProcessManager {
 
   // Each signal attempt is measured wall time: the identity checks, the signal
   // and (on Windows) the bounded msys descendant sweep all run synchronously
-  // inside backend.stop.
+  // inside backend.stop. A stop that THROWS mid-attempt must not skip
+  // escalation or let the eventual exit be attributed to a clean stop: the
+  // failure is recorded as cleanup evidence (with the partial duration spent
+  // before the throw), the entry stays stopping, and the caller still sees the
+  // raw rejection through the stop attempt surface.
   private teardownAttempt(entry: ProcessEntry, signal: NodeJS.Signals): void {
     const attemptStartedAt = Date.now();
-    entry.backend.stop(entry.backendHandle, signal);
+    try {
+      entry.backend.stop(entry.backendHandle, signal);
+    } catch (error) {
+      entry.cleanupDurationMs = (entry.cleanupDurationMs ?? 0) + Math.max(0, Date.now() - attemptStartedAt);
+      const reasonText = error instanceof Error ? error.message : String(error);
+      entry.record.cleanupError = `stop attempt (${signal}) failed before completing: ${reasonText}`;
+      entry.backendHandle.cleanupError = entry.record.cleanupError;
+      if (entry.record.state === "running" || entry.record.state === "stopping") entry.record.state = "stopping";
+      throw error;
+    }
     entry.cleanupDurationMs = (entry.cleanupDurationMs ?? 0) + Math.max(0, Date.now() - attemptStartedAt);
   }
 }

@@ -203,6 +203,15 @@ export function expandHome(input: string): string {
 // --codex-dir > CODEXPRO_CODEX_DIR > CODEX_HOME > ~/.codex. Relative values are
 // refused at load so every consumer resolves the same absolute directory.
 function resolveCodexHome(explicit: string | undefined): string {
+  // Workspace roots are canonicalized everywhere they enter (toRealDir,
+  // open_workspace realpath), so the codex home must be canonicalized too or
+  // an aliased CODEX_HOME (junction, subst drive, 8.3 short name) would never
+  // compare equal to a real admitted root and the D-046 exemption would
+  // silently fail closed. A not-yet-existing directory keeps its resolved
+  // spelling.
+  const canonicalize = (resolved: string): string => {
+    try { return fs.realpathSync.native(resolved); } catch { return resolved; }
+  };
   const candidates: Array<[string, string | undefined]> = [
     ["--codex-dir", explicit],
     ["CODEXPRO_CODEX_DIR", process.env.CODEXPRO_CODEX_DIR],
@@ -213,9 +222,9 @@ function resolveCodexHome(explicit: string | undefined): string {
     if (!value) continue;
     const expanded = value === "~" || value.startsWith("~/") || value.startsWith("~\\") ? path.join(os.homedir(), value.slice(2)) : value;
     if (!path.isAbsolute(expanded)) throw new Error(`${name} must be an absolute Codex home directory: ${value}`);
-    return path.resolve(expanded);
+    return canonicalize(path.resolve(expanded));
   }
-  return path.join(os.homedir(), ".codex");
+  return canonicalize(path.join(os.homedir(), ".codex"));
 }
 
 function splitList(value: string | undefined, delimiter: string = path.delimiter): string[] {
@@ -231,12 +240,14 @@ function splitRoots(value: string | undefined): string[] {
 }
 
 // The launcher passes a lossless array; retain the legacy delimited input for direct servers.
+// Direct servers get the same bounded-input shape as every other list input:
+// at most 32 roots of at most 1000 characters each (the launcher's own caps).
 function exactEnvRoots(json: string | undefined, legacy: string | undefined): string[] {
   if (json === undefined) return splitRoots(legacy);
   let values: unknown;
-  try { values = JSON.parse(json); } catch { throw new Error("Invalid CODEXPRO_ALLOWED_ROOTS_JSON: expected an array of absolute directories."); }
-  if (!Array.isArray(values) || values.some(value => !isFullyQualifiedNativePath(value))) {
-    throw new Error("Invalid CODEXPRO_ALLOWED_ROOTS_JSON: expected an array of absolute directories.");
+  try { values = JSON.parse(json); } catch { throw new Error("Invalid CODEXPRO_ALLOWED_ROOTS_JSON: expected an array of up to 32 absolute directories."); }
+  if (!Array.isArray(values) || values.length > 32 || values.some(value => typeof value !== "string" || value.length > 1000 || !isFullyQualifiedNativePath(value))) {
+    throw new Error("Invalid CODEXPRO_ALLOWED_ROOTS_JSON: expected an array of up to 32 absolute directories of at most 1000 characters each.");
   }
   return values;
 }

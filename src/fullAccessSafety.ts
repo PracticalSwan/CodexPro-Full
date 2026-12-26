@@ -86,8 +86,9 @@ function inspectVariableMutation(argv: Word[]): void {
 function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<AdvisoryCategory>): void {
   const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
-  if (exe === "rsync" && options.some(arg => /^(?:-n|--dry-run(?:=|$))/.test(arg))) {
+  if (exe === "rsync" && options.some(arg => /^(?:-[a-z]*n|--dry-run(?:=|$))/.test(arg))) {
     // A recognized dry-run performs no synchronization: advisory, not denial.
+    // Combined short clusters (-rn, -an) carry n too and are equally inert.
     findings.add("preview_dry_run");
   } else if (exe === "rsync" && options.some(arg => /^--(?:delete(?:-|=|$)|remove-source-files(?:=|$))/.test(arg))) {
     denyOrRecord("destructive synchronization", { kind: "sync", exe, argv });
@@ -98,11 +99,19 @@ function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<Advi
     // recognize it too, or the doubling would bypass the sync inspection.
     findings.add("preview_dry_run");
   } else if (exe === "robocopy" && args.some(arg => /^\/{1,2}(?:mir|purge|mov|move)$/i.test(arg))) denyOrRecord("destructive synchronization or move", { kind: "sync", exe, argv });
-  if (exe === "clear-recyclebin") denyOrRecord("potentially destructive storage operation", { kind: "recycle_bin" });
+  // PowerShell -WhatIf (exact spelling only: -WhatIf:$false stays a real
+  // operation) is a no-op preview for every destructive utility site here,
+  // not just removals.
+  const whatIfPreview = args.some(arg => /^-whatif$/i.test(arg));
+  if (exe === "clear-recyclebin") {
+    if (whatIfPreview) findings.add("preview_dry_run");
+    else denyOrRecord("potentially destructive storage operation", { kind: "recycle_bin" });
+  }
   if (["format", "format-volume", "diskpart", "clear-disk", "remove-partition", "initialize-disk", "wipefs", "blkdiscard"].includes(exe) ||
       /^mkfs(?:\.[\w-]+)?$/.test(exe) ||
       (["vssadmin", "wbadmin", "cipher"].includes(exe) && args.some(arg => /^(?:delete|clean|wipe)$|^\/w:/i.test(arg)))) {
-    denyOrRecord("potentially destructive storage operation", { kind: "storage_destruction", exe });
+    if (whatIfPreview) findings.add("preview_dry_run");
+    else denyOrRecord("potentially destructive storage operation", { kind: "storage_destruction", exe });
   }
 }
 // Tier decision (2026-12-23 operator directive): hard deny() is reserved for
@@ -305,9 +314,13 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
       if (selected.some(w => w.dynamic)) deny("dynamic shell payload");
       nestedInspection++;
       try { inspect(findings, selected.map(w => w.text).join(" "), depth + 1, ps ? "ps" : cmd ? "cmd" : "sh"); } finally { nestedInspection--; }
-    } else if (!ps && !cmd) {
+    } else {
+      // A shell head without a -c/-Command payload runs a script file or an
+      // interactive session (powershell -File x.ps1, bash script.sh): the
+      // execution can have unrepresented effects, so record the same
+      // custom_script advisory for every shell family.
       findings.add("custom_script");
-      for (const h of heredocs) h.shell = true;
+      if (!ps && !cmd) for (const h of heredocs) h.shell = true;
     }
   }
 }

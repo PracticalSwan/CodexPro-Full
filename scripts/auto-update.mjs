@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { recordedProcessState } from './process-identity.mjs';
 
 const REPO = 'https://github.com/PracticalSwan/CodexPro-Full';
 // Discover strictly newer stable releases independently of the GitHub Latest designation.
@@ -105,12 +106,21 @@ function samePath(a,b) {
   return process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y;
 }
 
-function pidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid<=0) return false;
-  try {process.kill(pid,0);return true;} catch(error) {return error?.code!=='ESRCH';}
+// Bare PID liveness is not evidence of an active runtime: Windows reuses PIDs
+// aggressively, records survive crash/kill/reboot ("never delete on read"), so
+// a dead runtime's reused PID would defer the auto-update forever. Verify the
+// recorded start identity like the launcher's own runtime checks; an
+// unverifiable instance still defers fail-closed.
+function recordProcessBusy(record) {
+  for (const [pid,key] of [[record.pid,record.pidStartKey],[record.runtimePid,record.runtimePidStartKey]]) {
+    if (!Number.isSafeInteger(pid) || pid<=0) continue;
+    const state=recordedProcessState(pid,key);
+    if (state==='live' || state==='unknown') return true;
+  }
+  return false;
 }
 
-function recordsBusy(home) {
+export function recordsBusy(home) {
   const dir=path.join(home,'runtime');
   let entries;
   try {entries=fs.readdirSync(dir,{withFileTypes:true});} catch(error) {if(error?.code==='ENOENT')return false;throw error;}
@@ -119,7 +129,7 @@ function recordsBusy(home) {
     if (!entry.isFile()) return true;
     const record=JSON.parse(fs.readFileSync(path.join(dir,entry.name),'utf8'));
     if (!record || typeof record!=='object' || !Number.isSafeInteger(record.pid) || record.pid<=0) return true;
-    if (pidAlive(record.pid) || pidAlive(record.runtimePid)) return true;
+    if (recordProcessBusy(record)) return true;
   }
   return false;
 }

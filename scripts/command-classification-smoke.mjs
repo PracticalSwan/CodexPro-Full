@@ -251,8 +251,13 @@ expectWarn(full, 'rsync -av --delete src/ dst/', 'destructive_synchronization');
 expectWarn(full, 'rsync --remove-source-files src/file dst/', 'destructive_synchronization');
 expectAllow(full, 'robocopy src dst /E');
 expectAllow(full, 'rsync -av src/ dst/');
+// rsync -e consumes the remote-shell value (-e ssh): combined short clusters
+// with n (-rn) are recognized previews too. Regression: -e ssh used to be
+// miscounted as a third operand and -rn missed the preview recognition.
+expectWarn(full, 'rsync --delete -e ssh src/ dst/', 'destructive_synchronization');
+expectAllow(full, 'rsync -rn --delete src/ dst/');
+expectAllow(full, 'rsync -an --delete src/ dst/');
 expectApproval(full, 'robocopy src dst /MIR "$extra"', 'unresolved_target');
-expectApproval(full, 'rsync --delete -e ssh src/ dst/', 'unresolved_target');
 expectApproval(full, 'rsync --delete src/ dst/ third/', 'unresolved_target');
 expectApproval(full, 'rsync --delete "$src" dst/', 'unresolved_target');
 expectApproval(full, 'robocopy src .ssh /MIR', 'protected_state');
@@ -303,6 +308,61 @@ expectApproval(psFull, 'Set-MpPreference -DisableRealtimeMonitoring $true', 'sec
 expectApproval(full, 'rm scratch.tmp && rm -rf build', 'directory_cleanup');
 expectWarn(full, 'rm scratch.tmp && git reset', 'git_maintenance'); // warnings win over advisory-only outcomes
 expectApproval(full, 'git reset && git push --force origin main', 'git_maintenance'); // any approval wins over any warning
+
+// 2026-12-26 audit: binding and context decisions must consider EVERY
+// approval-class category, not only the first — the consequential depth-1
+// snapshot and the Git HEAD digest previously keyed on approvals[0].category.
+{
+  const compound = expectApproval(full, 'rm .env; rm -rf ./build', 'protected_state');
+  const categories = compound.classification.categories ?? [];
+  assert.ok(categories.includes('protected_state') && categories.includes('directory_cleanup'),
+    `compound categories must cover every approval-class part, got [${categories.join(',')}]`);
+  const gitCompound = expectApproval(full, 'rm .env; git rebase origin/main', 'protected_state');
+  assert.ok((gitCompound.classification.categories ?? []).includes('git_maintenance'),
+    'compound categories must include git_maintenance so the HEAD context binds');
+}
+
+// --- 2026-12-26 audit: machine-wide mutation verbs previously fell through to a silent allow
+expectApproval(full, 'reg import tweaks.reg', 'windows_config_registry');
+expectApproval(full, 'reg restore "HKLM\\Software\\Demo" backup.hiv', 'windows_config_registry');
+expectWarn(full, 'reg restore "HKCU\\Software\\Demo" backup.hiv', 'windows_config_registry');
+expectAllow(full, 'reg save "HKLM\\Software\\Demo" backup.hiv'); // backup operation stays non-mutating
+expectWarn(full, 'sc stop spooler', 'system_administration');
+expectApproval(full, 'sc stop WinDefend', 'security_state');
+expectApproval(full, 'sc delete spooler', 'system_administration');
+expectApproval(full, 'sc sdset spooler "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)"', 'system_administration');
+expectWarn(full, 'net pause spooler', 'system_administration');
+expectApproval(full, 'net pause WinDefend', 'security_state');
+expectWarn(full, 'systemctl stop nginx.service', 'system_administration');
+expectApproval(full, 'systemctl stop firewalld', 'security_state');
+expectApproval(full, 'systemctl stop "$unit"', 'unresolved_target');
+expectWarn(psFull, 'Stop-Service spooler', 'system_administration');
+expectApproval(psFull, 'Stop-Service WinDefend', 'security_state');
+expectWarn(psFull, 'Set-Service spooler -StartupType disabled', 'system_administration');
+expectWarn(psFull, 'Stop-Process -Name notepad -Force', 'system_administration');
+expectApproval(psFull, 'Stop-Process -Name winlogon', 'security_state');
+expectApproval(full, 'shutdown /r /t 0', 'system_administration');
+expectApproval(psFull, 'Stop-Computer -Force', 'system_administration');
+expectWarn(full, 'pip uninstall requests', 'system_administration');
+expectApproval(full, 'yarn global remove left-pad', 'system_administration');
+// Review regressions: named parameters may precede positionals; target
+// attribution must not downgrade a security service to the warn tier.
+expectApproval(psFull, 'Set-Service -StartupType Disabled WinDefend', 'security_state');
+expectApproval(psFull, 'Set-Service -Name WinDefend -StartupType disabled', 'security_state');
+expectApproval(psFull, 'Stop-Service -Name:WinDefend', 'security_state');
+expectWarn(psFull, 'Stop-Service spooler -Force', 'system_administration');
+// Stop-Process comma lists and bare positionals are targets too.
+expectApproval(psFull, 'Stop-Process -Name notepad, winlogon', 'security_state');
+expectApproval(psFull, 'Stop-Process winlogon', 'security_state');
+expectWarn(psFull, 'Stop-Process -Id 4124', 'system_administration');
+// reg copy follows the more severe side of the copy.
+expectApproval(full, 'reg copy "HKCU\\Software\\Demo" "HKLM\\Software\\Demo2"', 'windows_config_registry');
+expectWarn(full, 'reg copy "HKCU\\Software\\Demo" "HKCU\\Software\\Demo2"', 'windows_config_registry');
+expectApproval(full, 'reg copy "HKCU\\Software\\Demo" "$dest"', 'unresolved_target');
+// rsync clusters carrying n are inert previews; a non-n cluster ending in e
+// still consumes the remote-shell value.
+expectAllow(full, 'rsync --delete -ne ssh src/ dst/');
+expectWarn(full, 'rsync --delete -te ssh src/ dst/', 'destructive_synchronization');
 
 // SAF-06: preserve operand spelling until authoritative filesystem binding.
 // A platform name is not proof that two differently spelled paths alias.

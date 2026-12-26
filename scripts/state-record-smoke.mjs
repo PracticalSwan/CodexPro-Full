@@ -7,13 +7,25 @@ import { readStateJson, withStateRecordLock, writeStateJsonAtomic } from "../dis
 
 const scratch = await createScratch();
 try {
-  console.log("[state record] a busy or abandoned claim fails closed and is never stolen");
+  console.log("[state record] a provably dead claim is recovered; a live claim is never stolen");
   const lock = path.join(scratch.root, "record.lock");
   const abandoned = JSON.stringify({ pid: 4_000_000, createdAt: new Date().toISOString() });
   await fs.writeFile(lock, abandoned);
+  // ESRCH-dead holder (settings-store parity, 2026-12-26 audit): recovery runs
+  // behind the serialized .recover claim and the transaction proceeds.
+  await withStateRecordLock(lock, async (assertOwned) => {
+    assertOwned();
+    assert.match(await fs.readFile(lock, "utf8"), new RegExp(`"pid":${process.pid},`),
+      "the recovered claim must name the recovering owner");
+  });
+  await assert.rejects(() => fs.stat(lock), { code: "ENOENT" }, "a completed recovery must release its claim");
+  // A LIVE claim (this same process) is never stolen: the bounded acquire
+  // window ends in the honest busy error and the file is retained verbatim.
+  const liveClaim = JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() });
+  await fs.writeFile(lock, liveClaim);
   await assert.rejects(() => withStateRecordLock(lock, async () => { throw new Error("task must not run"); }), /busy or abandoned/i);
-  assert.equal(await fs.readFile(lock, "utf8"), abandoned, "an abandoned claim must be retained for reconciliation");
-  // Only reviewed recovery clears an abandoned claim.
+  assert.equal(await fs.readFile(lock, "utf8"), liveClaim, "a live claim must be retained for reconciliation");
+  // Only the live owner releasing — or provable death — clears a claim.
   await fs.unlink(lock);
 
   console.log("[state record] atomic writes refuse a replaced destination and leave no residue");

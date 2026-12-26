@@ -19,7 +19,7 @@ CodexPro Full runs on your computer, giving compatible MCP clients (ChatGPT, Cla
 
 ## Quick start
 
-**Requires Node.js 22+**, npm, and Git for repository workflows. Windows, Linux and macOS are supported; see the setup guide for the tested scope. ChatGPT needs custom MCP access; Claude Desktop and ZCode connect via local stdio.
+**Requires Node.js 22+**, npm, and Git for repository workflows. Windows, Linux and macOS are supported; see the setup guide for the tested scope. ChatGPT needs custom MCP access; Claude Desktop (standard installer; the Microsoft Store build stores its config inside its app container) and ZCode connect via local stdio.
 
 1. Follow [Getting started](GETTING_STARTED.md) to install the [latest release](https://github.com/PracticalSwan/CodexPro-Full/releases/latest) and configure the OpenAI tunnel.
 2. Run `codexpro start` in your project directory.

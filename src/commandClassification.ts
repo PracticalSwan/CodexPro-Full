@@ -31,6 +31,15 @@ export interface CommandClassification {
   verdict: CommandVerdict;
   /** file_removal | directory_cleanup | git_maintenance | package_cache_pruning | windows_config_registry | system_administration | storage_destruction | destructive_synchronization | protected_state | unresolved_target | security_state | none */
   category: string;
+  /**
+   * Every approval-class category in the command, when the verdict is
+   * require_approval. Binding and context decisions (consequential target
+   * snapshots, Git HEAD binding, composed risk context) must consider ALL of
+   * them, not only the first — a compound like `rm .env; rm -rf ./build`
+   * carries both protected_state and directory_cleanup. Absent for
+   * non-approval verdicts.
+   */
+  categories?: string[];
   /** Redacted human-readable basis for the verdict (approval messages include it verbatim). */
   reason: string;
   /**
@@ -177,6 +186,25 @@ const approvalRiskContexts: Record<string, ApprovalRiskContext> = {
 
 export function approvalRiskContext(category: string): ApprovalRiskContext | undefined {
   return approvalRiskContexts[category];
+}
+
+/**
+ * Risk context for a compound approval: composed from EVERY approval-class
+ * category so the operator sees the full risk surface (`rm .env; rm -rf
+ * ./build` describes both the credential target and the recursive sweep).
+ * Single-category commands return the table entry unchanged.
+ */
+export function approvalRiskContextForCategories(categories: readonly string[]): ApprovalRiskContext | undefined {
+  const found = [...new Set(categories)]
+    .map(category => approvalRiskContexts[category])
+    .filter((context): context is ApprovalRiskContext => context !== undefined);
+  if (found.length === 0) return undefined;
+  if (found.length === 1) return found[0];
+  return {
+    risk: found.map(context => context.risk).join(" "),
+    reversibility: found.map(context => context.reversibility).join(" "),
+    verify: found.flatMap(context => context.verify)
+  };
 }
 function redact(text: string): string {
   return redactSensitiveText(text);
@@ -432,7 +460,14 @@ function analyzeGit(context: { sub: string; rest: readonly SafetyWord[] }, works
 function analyzeSync(context: { exe: string; argv: readonly SafetyWord[] }, workspacePath: string): Outcome {
   const { exe, argv } = context;
   const optionLike = (text: string) => exe === "robocopy" ? /^\/[A-Za-z]/.test(text) : text.startsWith("-");
-  const operands = argv.filter(word => !optionLike(word.text));
+  // rsync -e takes the remote-shell command as its value (`-e ssh`, also in
+  // combined clusters like `-ne ssh` where e is the last cluster letter): the
+  // value is not a transfer operand and must not be counted as one.
+  const operands: SafetyWord[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (exe !== "robocopy" && /^-[a-z]*e$/.test(argv[i].text) && i + 1 < argv.length) { i++; continue; }
+    if (!optionLike(argv[i].text)) operands.push(argv[i]);
+  }
   if (operands.length !== 2 || operands.some(word => word.dynamic || !literalWord(word))) {
     return requireApproval("unresolved_target", "destructive synchronization needs exactly two literal wildcard-free operands (source and destination); enumerate the exact source and destination before approving");
   }
@@ -495,6 +530,31 @@ const LINUX_SECURITY_UNITS = /^(?:firewalld|ufw|apparmor|auditd|clamav-daemon|fr
 const REGISTRY_ROOT = /^(?:hk(?:lm|cu|cr|u|cc)|hkey_(?:local_machine|current_user|classes_root|users|current_config))$/i;
 const REGISTRY_PATH = /^hk(?:lm|cu|cr|u|cc):|^hkey_[a-z_]+:/i;
 
+// Collect PowerShell target candidates: the values of the named parameters in
+// `names` (attached `-Name:value` or the following token) plus every bare
+// positional. Values of OTHER parameters are over-inclusive candidates — the
+// security tiers choose by content, and MISSING a real target is the
+// dangerous direction (named parameters may legally precede positionals).
+function psParameterTargets(args: readonly string[], named: readonly string[]): string[] {
+  const targets: string[] = [];
+  const lower = new Set(named.map(name => name.toLowerCase()));
+  const push = (value: string): void => {
+    for (const part of value.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) targets.push(trimmed);
+    }
+  };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg.startsWith("-")) { push(arg); continue; }
+    const colon = arg.indexOf(":");
+    if (colon > 1 && lower.has(arg.slice(0, colon).toLowerCase())) { push(arg.slice(colon + 1)); continue; }
+    const flag = arg.toLowerCase();
+    if (lower.has(flag) && args[i + 1] !== undefined && !args[i + 1].startsWith("-")) push(args[++i]);
+  }
+  return targets;
+}
+
 // Detection of approval- and denial-class commands that today pass with at most
 // an advisory. Applied to every parsed invocation, nested payloads included, so
 // a hidden approval-class command cannot ride inside a shell wrapper.
@@ -522,14 +582,24 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       args.some(arg => arg === "-g" || arg === "--global")) {
     return requireApproval("system_administration", "global package uninstall mutates system-wide state outside the workspace; record the installed version first so it can be reinstalled");
   }
+  // yarn spells its global scope positionally: `yarn global remove <pkg>`.
+  if (exe === "yarn" && args[0] === "global" && ["remove", "uninstall"].includes(args[1] ?? "")) {
+    return requireApproval("system_administration", "global package uninstall mutates system-wide state outside the workspace; record the installed version first so it can be reinstalled");
+  }
   if (["apt", "apt-get", "dnf", "yum", "pacman", "brew"].includes(exe) &&
       ["remove", "uninstall", "erase", "purge", "autoremove"].includes(args[0] ?? "")) {
     return requireApproval("system_administration", "system package uninstall mutates system-wide state outside the workspace; record the package and version first so it can be reinstalled");
   }
+  // Language-toolchain uninstalls usually target the active environment
+  // (venv, gemset, cargo home): routine but state-changing, so they run with
+  // a nonblocking double-check warning instead of a silent allow.
+  if (["pip", "pip3", "conda", "gem", "cargo"].includes(exe) && ["uninstall", "remove"].includes(args[0] ?? "")) {
+    return warn("system_administration", `uninstalls a ${exe} package from its active environment; reinstall the package to restore it`, displayWords(...args.slice(1).filter(arg => !arg.startsWith("-"))));
+  }
   // Windows registry and persisted configuration.
   if (exe === "reg") {
     const verb = args[0]?.toLowerCase();
-    if (verb === "add" || verb === "delete") {
+    if (verb === "add" || verb === "delete" || verb === "restore" || verb === "load" || verb === "unload") {
       const keyName = args[1] ?? "";
       const root = keyName.split(/[\\/]/)[0] ?? "";
       if (!keyName || dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "registry mutation with an unresolved root key; resolve the literal hive name first");
@@ -541,6 +611,33 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
         return requireApproval("windows_config_registry", "machine-wide registry hive mutation affects every user of this machine; export the key first and confirm the exact key path before approving", displayWords(keyName));
       }
       return requireApproval("unresolved_target", "unresolved registry root key; resolve the literal hive name first");
+    }
+    // reg copy mutates BOTH keys; the tier follows the more severe side, so a
+    // machine-wide or remote destination never rides on an HKCU source.
+    if (verb === "copy") {
+      const source = args[1] ?? "";
+      const destination = args[2] ?? "";
+      if (!source || !destination || dynamicArg || argv[1]?.dynamic || argv[2]?.dynamic) {
+        return requireApproval("unresolved_target", "registry copy with an unresolved key path; name the exact literal source and destination keys");
+      }
+      const keys = [source, destination];
+      if (keys.some(key => /^\\\\/.test(key))) {
+        return requireApproval("windows_config_registry", "remote-registry copy targets a machine outside this one; verify the intended host and hives before approving", displayWords(...keys));
+      }
+      if (keys.some(key => {
+        const root = key.split(/[\\/]/)[0] ?? "";
+        return REGISTRY_ROOT.test(root) && !/^(?:hkcu|hkey_current_user)$/i.test(root);
+      })) {
+        return requireApproval("windows_config_registry", "machine-wide registry copy affects every user of this machine; export both keys first and confirm the exact key paths before approving", displayWords(...keys));
+      }
+      return warn("windows_config_registry", "HKCU registry copy; export both keys first (reg export) so the copy can be reverted by re-importing", displayWords(...keys));
+    }
+    // reg import applies every change recorded in a .reg file at once; the
+    // affected keys are only enumerable inside the file.
+    if (verb === "import") {
+      const file = args[1] ?? "";
+      if (!file || dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "registry import with an unresolved .reg file; name the exact literal file first");
+      return requireApproval("windows_config_registry", "registry import applies every change recorded in the .reg file; review the file's contents and export the affected keys before approving", displayWords(file));
     }
   }
   if (exe === "setx") {
@@ -590,6 +687,30 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       }
       return warn("system_administration", `changes the configuration of service ${service}; re-run sc config with the previous value to revert`, displayWords(service));
     }
+    if (verb === "stop") {
+      const service = args[1] ?? "";
+      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service stop with an unresolved service name; submit the exact literal service name");
+      if (WINDOWS_SECURITY_SERVICES.test(service)) {
+        return requireApproval("security_state", `stops a security service (${service}); protection stays off until the service starts again, so verify the service name before approving`, displayWords(service));
+      }
+      return warn("system_administration", `stops service ${service}; start it again to restore`, displayWords(service));
+    }
+    if (verb === "delete") {
+      const service = args[1] ?? "";
+      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service deletion with an unresolved service name; submit the exact literal service name");
+      if (WINDOWS_SECURITY_SERVICES.test(service)) {
+        return requireApproval("security_state", `deletes a security service registration (${service}); removing protection persists until the service is recreated, so verify the service name before approving`, displayWords(service));
+      }
+      return requireApproval("system_administration", `deletes the service registration for ${service}; the service must be recreated (reinstall or sc create) before it can run again`, displayWords(service));
+    }
+    if (verb === "sdset") {
+      const service = args[1] ?? "";
+      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service security-descriptor mutation with an unresolved service name; submit the exact literal service name and SDDL string");
+      if (WINDOWS_SECURITY_SERVICES.test(service)) {
+        return requireApproval("security_state", `changes the security descriptor of a security service (${service}); access control persists until reverted, so verify the service name and SDDL before approving`, displayWords(service));
+      }
+      return requireApproval("system_administration", `changes the security descriptor of service ${service}; record the current SDDL first (sc sdshow) so it can be restored`, displayWords(service));
+    }
   }
   if (exe === "net") {
     const verb = args[0]?.toLowerCase();
@@ -600,6 +721,14 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
         return requireApproval("security_state", `stops a security service (${service}); protection stays off until the service starts again, so verify the service name before approving`, displayWords(service));
       }
       return warn("system_administration", `stops service ${service}; start it again to restore`, displayWords(service));
+    }
+    if (verb === "pause" || verb === "continue") {
+      const service = args[1] ?? "";
+      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service pause/resume with an unresolved service name; submit the exact literal service name");
+      if (WINDOWS_SECURITY_SERVICES.test(service)) {
+        return requireApproval("security_state", `pauses or suspends a security service (${service}); protection is degraded while paused, so verify the service name before approving`, displayWords(service));
+      }
+      return warn("system_administration", `pauses or resumes service ${service}; verify the service handles pause/resume before relying on the result`, displayWords(service));
     }
   }
   if (exe === "systemctl") {
@@ -612,9 +741,46 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       }
       return warn("system_administration", `restart of systemd unit ${unit}; brief service interruption until the unit returns`, displayWords(unit));
     }
+    if (verb === "stop") {
+      const unit = args[1] ?? "";
+      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "systemctl stop with an unresolved unit name; submit the exact literal unit name");
+      if (LINUX_SECURITY_UNITS.test(unit)) {
+        return requireApproval("security_state", `stopping a security unit (${unit}) leaves the system unprotected until it starts again; verify the unit name before approving`, displayWords(unit));
+      }
+      return warn("system_administration", `stops systemd unit ${unit}; start it again to restore`, displayWords(unit));
+    }
   }
   if (dialect === "ps" && /^(?:add|set)-mppreference$/.test(exe)) {
     return requireApproval("security_state", "Defender policy mutation (exclusions/preferences) weakens malware protection until reverted; verify the exclusion scope before approving");
+  }
+  // PowerShell-native service/process equivalents of the sc/net/taskkill
+  // rules above; the same security-state check applies to the same targets.
+  // Named parameters may precede positionals (`Set-Service -StartupType
+  // Disabled WinDefend`), so collect -Name/-DisplayName values AND every bare
+  // positional and test each candidate against the security list.
+  if (dialect === "ps" && /^(?:stop|set)-service$/.test(exe)) {
+    const candidates = psParameterTargets(args, ["-name", "-displayname", "-servicename"]);
+    if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe} with an unresolved service name; submit the exact literal service name`);
+    if (candidates.some(service => WINDOWS_SECURITY_SERVICES.test(service))) {
+      return requireApproval("security_state", `${exe === "stop-service" ? "stops" : "reconfigures"} a security service (${candidates.join(", ")}); the change persists until reverted, so verify the service name before approving`, displayWords(...candidates));
+    }
+    return exe === "stop-service"
+      ? warn("system_administration", `stops service ${candidates.join(", ")}; start it again to restore`, displayWords(...candidates))
+      : warn("system_administration", `changes the configuration of service ${candidates.join(", ")}; re-run Set-Service with the previous value to revert`, displayWords(...candidates));
+  }
+  if (dialect === "ps" && exe === "stop-process") {
+    const targets = psParameterTargets(args, ["-name", "-id"]).map(target => target.replace(/\.exe$/i, ""));
+    if (dynamicArg) return requireApproval("unresolved_target", "process stop with a dynamic target cannot be classified; submit the exact literal process name or id");
+    if (targets.length === 0) return null;
+    if (targets.some(target => WINDOWS_SYSTEM_IMAGES.test(target.replace(/^\*$/, "")))) {
+      return requireApproval("security_state", `terminates a system-critical process (${targets.join(", ")}); termination can crash or destabilize Windows and lose session state, so verify the process name before approving`, displayWords(...targets));
+    }
+    return warn("system_administration", `terminates ${targets.join(", ")}; unsaved state in the terminated process is lost — relaunch the process afterwards if it is needed`, displayWords(...targets));
+  }
+  // Machine power state: restarting or shutting down the host ends every
+  // session on it, including this server's.
+  if (exe === "shutdown" || (dialect === "ps" && /^(?:stop|restart)-computer$/.test(exe))) {
+    return requireApproval("system_administration", "shuts down or restarts this machine; every running session ends, including this server — confirm no unsaved work is pending before approving");
   }
   return null;
 }
@@ -720,6 +886,7 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
       return {
         verdict: "require_approval",
         category: approvals[0].category,
+        categories: [...new Set(approvals.map(outcome => outcome.category))],
         reason: redact(approvals.map(outcome => outcome.reason).join("; ")),
         affected: aggregated,
         advisories: [...inspection.advisories, ...outcomes.filter(outcome => outcome.verdict !== "require_approval").map(outcomeAdvisory)]

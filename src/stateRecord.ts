@@ -100,8 +100,69 @@ export function assertStateRecordKey(record: unknown, id: string, workspaceId?: 
   }
 }
 
+// Only a valid, stable record naming a provably dead PID is recoverable: a
+// fresh empty lock can inherit an old NTFS creation time, a live writer can
+// be suspended before publishing its PID, and a reused PID that answers the
+// liveness probe is treated as live — age never proves death, and a live or
+// substituted claim is never stolen.
+async function deadLockHolder(target: string): Promise<number | null> {
+  let stat: fs.Stats;
+  try { stat = await fsp.lstat(target); } catch { return null; }
+  if (!stat.isFile() || stat.size === 0 || stat.size > 4096) return null;
+  let raw: unknown;
+  try {
+    const { bytes } = await readBoundedRegularFile(target, 4096);
+    raw = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+  } catch (error) {
+    if (isTransientReadConflict(error)) return null;
+    return null;
+  }
+  const holder = (raw !== null && typeof raw === "object" ? (raw as { pid?: unknown }).pid : undefined);
+  if (typeof holder !== "number" || !Number.isSafeInteger(holder) || holder <= 0) return null;
+  // Our own PID on the record is NOT proof of deadlock: a concurrent
+  // transaction inside this same process legitimately holds the lock while
+  // its holder is mid-task. Treat it as live and let the acquire deadline
+  // produce the honest busy error instead of failing a healthy waiter.
+  if (holder === process.pid) return null;
+  try { process.kill(holder, 0); return null; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? holder : null; }
+}
+
+// Serialize cooperating reapers through a `.recover` claim so a second
+// contender cannot unlink a replacement lock after the first removes the dead
+// owner's record; an ambiguous claim stays for reviewed recovery.
+async function recoverAbandonedLock(target: string): Promise<void> {
+  const dead = await deadLockHolder(target);
+  if (dead === null) return;
+  const claim = `${target}.recover`;
+  let owned: fs.BigIntStats | undefined;
+  const handle = await fsp.open(claim, "wx", 0o600).catch(() => null);
+  if (!handle) return;
+  try {
+    await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+    await handle.sync();
+    owned = await handle.stat({ bigint: true });
+  } finally { await handle.close(); }
+  try {
+    if (await deadLockHolder(target) !== dead) return;
+    // A transient Windows holder (AV, indexer) on the DEAD owner's file must
+    // not abort the acquire with a raw errno: fall back to the wait loop,
+    // which still surfaces the honest busy error at its deadline.
+    try { await fsp.unlink(target); } catch { return; }
+  } finally {
+    if (owned !== undefined) {
+      try {
+        const current = await fsp.lstat(claim, { bigint: true });
+        if (owned.nlink === 1n && sameRegularFileSnapshot(owned, current)) await fsp.unlink(claim);
+      } catch { /* an unreleasable claim stays for reviewed recovery */ }
+    }
+  }
+}
+
 // Cooperating processes share a short metadata transaction, never the actual
-// operation execution. An abandoned or substituted claim is not stolen.
+// operation execution. An abandoned or substituted claim is not stolen — with
+// the settings store's one provable exception: a stable record naming a PID
+// the OS reports as dead (ESRCH) is recovered behind a serialized claim.
 export async function withStateRecordLock<T>(
   target: string,
   task: (assertOwned: () => Promise<void>) => Promise<T>
@@ -112,12 +173,18 @@ export async function withStateRecordLock<T>(
   const directoryIdentity = captureWorkspaceRootIdentity(directory);
   const deadline = Date.now() + 5000;
   let handle: Awaited<ReturnType<typeof fsp.open>>;
+  let recoveryAttempted = false;
   for (;;) {
     assertWorkspaceRootIdentity(directory, directoryIdentity);
     try { handle = await fsp.open(target, "wx", 0o600); break; }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? "";
       if (code !== "EEXIST" && !(process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code))) throw error;
+      if (!recoveryAttempted) {
+        recoveryAttempted = true;
+        await recoverAbandonedLock(target);
+        continue;
+      }
       if (Date.now() >= deadline) throw new Error("State record transaction is busy or abandoned; reconcile the lock owner before retrying.");
       await delay(25);
     }

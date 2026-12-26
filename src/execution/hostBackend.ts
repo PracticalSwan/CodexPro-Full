@@ -26,15 +26,18 @@ function normalizeMsysCommandText(text: string): string {
 
 // Boundary-aware containment for command-text matching: the child's command
 // text must not adopt an unrelated process whose command merely extends it
-// (`sleep 300` contains `sleep 30` as a raw substring). A match counts when
-// it ends at the row boundary or is followed by a non-token character; a
-// hyphen continues a token just like a word character does.
+// (`sleep 300` contains `sleep 30` as a raw substring) or that embeds it as
+// a token suffix (`mysleep 2971` contains `sleep 2971`). A match counts when
+// it starts at the row boundary or follows a non-token character AND ends at
+// the row boundary or is followed by a non-token character; a hyphen
+// continues a token just like a word character does.
 function normalizedCommandContains(rowText: string, matchText: string): boolean {
   if (!matchText) return false;
   let index = rowText.indexOf(matchText);
   while (index !== -1) {
+    const startBoundary = index === 0 || !/[A-Za-z0-9_-]/.test(rowText[index - 1]);
     const end = index + matchText.length;
-    if (end === rowText.length || !/[A-Za-z0-9_-]/.test(rowText[end])) return true;
+    if (startBoundary && (end === rowText.length || !/[A-Za-z0-9_-]/.test(rowText[end]))) return true;
     index = rowText.indexOf(matchText, index + 1);
   }
   return false;
@@ -52,7 +55,13 @@ function msysDescendantSweep(child: ChildProcess): string | undefined {
   const commandText = spawnargs[spawnargs.length - 1] ?? "";
   const matchText = normalizeMsysCommandText(commandText);
   if (!matchText.trim()) return undefined;
-  const listRows = (): Row[] => {
+  // A sweep-level deadline bounds the aggregate synchronous stall: each
+  // listing/kill call is individually capped, but a degenerate table could
+  // otherwise stretch the whole stop path past thirty seconds. The deadline
+  // degrades the record honestly (unverified survivors) instead of probing
+  // unboundedly.
+  const sweepDeadline = Date.now() + 10_000;
+  const listRows = (): { rows: Row[]; error: NodeJS.ErrnoException | null } => {
     const listing = spawnSync(psPath, ["-ef"], {
       encoding: "utf8",
       // A local msys ps answers in milliseconds; a hung listing must not
@@ -67,15 +76,45 @@ function msysDescendantSweep(child: ChildProcess): string | undefined {
       const match = line.trim().match(/^(\S+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
       if (match) rows.push({ pid: match[2], ppid: match[3], command: match[6] });
     }
-    return rows;
+    // A timed-out or failed listing can still carry a PARTIAL table; walking
+    // it would verify the tree against an incomplete view. Treat any listing
+    // error as could-not-list and degrade honestly.
+    return { rows, error: listing.error ?? null };
   };
-  const rows = listRows();
+  const listed = listRows();
+  if (listed.error) {
+    if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep could not list the process table (${listed.error.code ?? "error"})`);
+    return "msys descendant sweep could not list the process table; tree termination beyond the direct child is unverified.";
+  }
+  const rows = listed.rows;
   if (!rows.length) {
     if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep could not list the process table`);
     return "msys descendant sweep could not list the process table; tree termination beyond the direct child is unverified.";
   }
-  const matched = rows.filter((row) => normalizedCommandContains(normalizeMsysCommandText(row.command), matchText));
-  if (!matched.length) return undefined;
+  // The fork layer's exec optimization replaces the spawned bash with the
+  // command's own executable, and the row then renders the FULL image path
+  // (`C:\...\node.exe -e ...`) where the recorded spawn argument says
+  // `node -e ...`. Match against a variant whose first token is reduced to
+  // its bare command name as well, so an honestly executable row is not
+  // mistaken for a missing tree.
+  const firstTokenNormalized = (rowText: string): string => {
+    const first = /^\S+/.exec(rowText)?.[0] ?? "";
+    const base = first.split(/[\\/]/).at(-1) ?? first;
+    const stripped = base.replace(/\.(?:exe|com|cmd|bat)$/i, "");
+    if (stripped === base && base === first) return rowText;
+    return stripped + rowText.slice(first.length);
+  };
+  const matched = rows.filter((row) => {
+    const text = normalizeMsysCommandText(row.command);
+    return normalizedCommandContains(text, matchText) || normalizedCommandContains(firstTokenNormalized(text), matchText);
+  });
+  if (!matched.length) {
+    // The table listed fine but the recorded command text appears nowhere:
+    // the documented re-exec re-parenting case. Returning undefined here
+    // would make the stop record claim a verified-clean tree on no evidence.
+    if (process.env.CODEXPRO_TRACE_STOP) console.error(`[trace-stop] msys sweep matched no row for the command text`);
+    return "msys descendant sweep found no row matching the command text; tree termination beyond the direct child is unverified.";
+  }
   // A forked msys shell carries the same command text as its parent; only
   // treat unrelated same-command processes as ambiguity. Topmost rows whose
   // own command-matched parent is absent are the tree roots.
@@ -128,12 +167,17 @@ function msysDescendantSweep(child: ChildProcess): string | undefined {
   const descendantSet = new Set(descendants);
   const verifyCleared = (candidateSet: Set<string>): string[] => {
     for (let attempt = 0; attempt < 4; attempt++) {
+      if (Date.now() > sweepDeadline) return [...candidateSet];
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
-      const remaining = listRows().filter((row) => candidateSet.has(row.pid)).map((row) => row.pid);
+      const listed = listRows();
+      if (listed.error) return [...candidateSet];
+      const remaining = listed.rows.filter((row) => candidateSet.has(row.pid)).map((row) => row.pid);
       if (!remaining.length) return [];
       if (attempt < 3) killDescendants(remaining);
     }
-    return listRows().filter((row) => candidateSet.has(row.pid)).map((row) => row.pid);
+    const listed = listRows();
+    if (listed.error) return [...candidateSet];
+    return listed.rows.filter((row) => candidateSet.has(row.pid)).map((row) => row.pid);
   };
   const primarySurvivors = verifyCleared(descendantSet);
   if (primarySurvivors.length) {

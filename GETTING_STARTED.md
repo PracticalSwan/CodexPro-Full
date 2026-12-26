@@ -70,7 +70,7 @@ codexpro start --write off --bash off
 
 In setup, choose OpenAI tunnel mode, enter the Tunnel ID and save the project profile. The launch above disables writes and Bash for your first connection. Keep CodexPro Full running.
 
-Claude Desktop and ZCode connect without a tunnel: add a local stdio server to `%APPDATA%\Claude\claude_desktop_config.json` or `~/.zcode/cli/config.json` (`mcp.servers.codexpro`) that launches the installed `dist/stdio.js` with `--root` set to your project.
+Claude Desktop and ZCode connect without a tunnel: add a local stdio server to `%APPDATA%\Claude\claude_desktop_config.json` or `~/.zcode/cli/config.json` (`mcp.servers.codexpro`) that launches the installed `dist/stdio.js` with `--root` set to your project. If your Claude Desktop came from the Microsoft Store (MSIX), it reads its config from the app's package-container copy of that path instead, and only Claude surfaces that support MCP connectors load local stdio servers — claude.ai in a browser never does.
 
 ### Connect in ChatGPT
 

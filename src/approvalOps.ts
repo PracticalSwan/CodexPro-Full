@@ -261,6 +261,20 @@ function boundedText(value: unknown, max: number, label: string): string {
   return text;
 }
 
+// The classification reason is display-only text — never part of the binding
+// comparison — so a legitimate compound reason that outgrows the bound is
+// truncated with an explicit marker instead of refusing approval creation.
+// The exact command text is shown on the page regardless; binding fields keep
+// the fail-closed throw.
+function boundedDisplayText(value: unknown, max: number, label: string): string {
+  if (typeof value !== "string" || !value.trim() || value.includes("\0")) {
+    throw approvalError(`${label} is required.`);
+  }
+  const text = value.trim();
+  if (text.length <= max) return text;
+  return text.slice(0, max - 14).trimEnd() + " … (truncated)";
+}
+
 // Execution arguments are hashed into the binding through a stable JSON
 // encoding (sorted keys, no whitespace), so a retry with any changed timeout,
 // session id or flag fails the binding and asks for a fresh approval.
@@ -557,7 +571,7 @@ function validateCreateInput(input: CreateHookCommandApprovalInput): {
     ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}),
     ttlMs,
     category: boundedText(input.category, MAX_CATEGORY_LENGTH, "consequence category"),
-    reason: boundedText(input.reason, MAX_REASON_LENGTH, "classification reason"),
+    reason: boundedDisplayText(input.reason, MAX_REASON_LENGTH, "classification reason"),
     ...(input.riskContext !== undefined ? { riskContext: redactSensitiveText(boundedText(input.riskContext, MAX_RISK_CONTEXT_LENGTH, "risk context")) } : {}),
     ...(input.advisories !== undefined ? { advisories: validateAdvisoryCategories(input.advisories) } : {})
   };
