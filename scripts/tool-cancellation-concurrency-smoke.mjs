@@ -294,7 +294,13 @@ const main = async () => {
       stdio.notify("notifications/cancelled", { requestId: 5001, reason: "cancel-concurrency 1a numeric only" });
       const cancelled = await waitForReceipt(operationDir, caseStart, isCancelledReceipt);
       assert.ok(cancelled, "cancelling ONLY numeric id 5001 must abort its bash child within 10s (no cancelled receipt appeared)");
-      assert.ok(receiptDuration(cancelled) >= 500 && receiptDuration(cancelled) < 9000,
+      // The 300ms floor distinguishes a mid-flight kill from the startup-race
+      // shape (case 4a: +0..50ms registrations settle almost instantly). The
+      // case-design cancel lands ~800ms into the call, but under chain load
+      // the client-side timer drifts late while the server registers the call
+      // late too, so the observed duration compresses (measured 452ms on a
+      // loaded macos-15-intel runner — still unambiguously mid-flight).
+      assert.ok(receiptDuration(cancelled) >= 300 && receiptDuration(cancelled) < 9000,
       `the cancelled receipt must be the sleep-10 numeric call killed mid-flight (well before a full 10s run; the JS timer that fires the cancel drifts under chain load), got durationMs=${receiptDuration(cancelled)}`);
       const stringResponse = await stdio.waitForResponse("5001", { timeoutMs: 12_000, predicate: (m) => m.result !== undefined || m.error !== undefined });
       assert.ok(stringResponse.result, `the string-id call must complete normally, got ${JSON.stringify(stringResponse).slice(0, 200)}`);
