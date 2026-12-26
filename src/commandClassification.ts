@@ -630,7 +630,14 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       })) {
         return requireApproval("windows_config_registry", "machine-wide registry copy affects every user of this machine; export both keys first and confirm the exact key paths before approving", displayWords(...keys));
       }
-      return warn("windows_config_registry", "HKCU registry copy; export both keys first (reg export) so the copy can be reverted by re-importing", displayWords(...keys));
+      // Only keys that resolve to HKCU on BOTH sides may ride the nonblocking
+      // warning. Anything unresolvable (e.g. a shell-escape-stripped token
+      // like `HKCUSoftwareaudit_demo`) must ask — executing an unknown-shape
+      // registry copy on a warning is the dangerous direction.
+      if (keys.every(key => /^(?:hkcu|hkey_current_user)$/i.test(key.split(/[\\/]/)[0] ?? ""))) {
+        return warn("windows_config_registry", "HKCU registry copy; export both keys first (reg export) so the copy can be reverted by re-importing", displayWords(...keys));
+      }
+      return requireApproval("unresolved_target", "registry copy with unresolved key paths; name the exact literal source and destination keys (quote backslashes in shell commands so the hive names survive)");
     }
     // reg import applies every change recorded in a .reg file at once; the
     // affected keys are only enumerable inside the file.

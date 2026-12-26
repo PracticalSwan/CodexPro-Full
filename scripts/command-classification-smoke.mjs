@@ -359,6 +359,12 @@ expectWarn(psFull, 'Stop-Process -Id 4124', 'system_administration');
 expectApproval(full, 'reg copy "HKCU\\Software\\Demo" "HKLM\\Software\\Demo2"', 'windows_config_registry');
 expectWarn(full, 'reg copy "HKCU\\Software\\Demo" "HKCU\\Software\\Demo2"', 'windows_config_registry');
 expectApproval(full, 'reg copy "HKCU\\Software\\Demo" "$dest"', 'unresolved_target');
+// Client regression (2026-12-27): the sh tokenizer strips unquoted backslash
+// escapes exactly as bash would, so an unquoted registry copy arrives with
+// separator-stripped hive tokens; the copy must ASK on unresolvable shapes
+// instead of riding the HKCU warn. Quote the keys to reach the hive-aware tiers.
+expectApproval(full, 'reg copy HKCUSoftwareaudit_demo HKLMSoftwareaudit_demo2', 'unresolved_target');
+expectApproval(full, 'reg copy HKCU\\Software\\audit_demo HKLM\\Software\\audit_demo2', 'unresolved_target');
 // rsync clusters carrying n are inert previews; a non-n cluster ending in e
 // still consumes the remote-shell value.
 expectAllow(full, 'rsync --delete -ne ssh src/ dst/');
