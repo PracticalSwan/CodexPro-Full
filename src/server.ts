@@ -26,7 +26,7 @@ import { searchWorkspace, searchBackendInfo } from "./searchOps.js";
 import { probeBashToolchain, resolveBashRuntime, runBash, assertBashSession, MAX_BASH_COMMAND_UTF16 } from "./bashOps.js";
 import type { SafetyAdvisory } from "./fullAccessSafety.js";
 import { classifyBashCommandForCaller, bashVerdictPathActive, commandHardDenial, approvalRiskContextForCategories, type CommandClassification } from "./commandClassification.js";
-import { createHookCommandApproval, findApprovedUnconsumedByBinding, consumeApproval, voidApproval, startApprovalConfirmationServer, captureTargetFilePin, type CommandApprovalArguments, type CommandApprovalTarget } from "./approvalOps.js";
+import { createHookCommandApproval, findApprovedUnconsumedByBinding, consumeApproval, voidApproval, startApprovalConfirmationServer, captureTargetFilePin, listPendingApprovals, approvalStatusForConnection, cancelPendingApproval, type CommandApprovalArguments, type CommandApprovalTarget } from "./approvalOps.js";
 import { isFullyQualifiedNativePath } from "../scripts/native-path.mjs";
 import { gitDiff, gitDiffStats as readGitDiffStats, gitDiffStatus, gitLog, gitRuntimeInfo, gitStatus, gitHistory, gitShow, gitBlame, runGitProcess, resolveGitExecutable } from "./gitOps.js";
 import { readAiBridgeContext, readCodexContext, workspaceSummary } from "./workspaceOps.js";
@@ -551,6 +551,9 @@ const MINIMAL_TOOL_NAMES = [
   "effective_policy",
   "connection_diagnostics",
   "tool_surface_diagnostics",
+  "approval_status",
+  "approval_cancel",
+  "command_classification",
   "local_telemetry",
   "activity_log",
   "operation_status",
@@ -621,6 +624,9 @@ const FULL_TOOL_NAMES = [
   "effective_policy",
   "connection_diagnostics",
   "tool_surface_diagnostics",
+  "approval_status",
+  "approval_cancel",
+  "command_classification",
   "local_telemetry",
   "activity_log",
   "operation_status",
@@ -741,6 +747,7 @@ const CONNECTION_TEST_HIDDEN_TOOLS = new Set<string>([
   "send_process_input",
   "cancel_job",
   "resume_job",
+  "approval_cancel",
   "codegraph_sync",
   "git_stage",
   "git_commit",
@@ -4978,6 +4985,97 @@ export function createCodexProServer(
       return textResult(text, { workspace_id: workspace.id, root: workspace.root, ...result, transcript_mode: transcriptMode, transcript_effective: effectiveTranscript, bash_session_id: result.bashSessionId ?? null, operation: execution.receipt });
     }
   );
+
+  registerCodexTool(config, server, "approval_status", {
+    title: "Approval Status",
+    description: "Read-only inspection of command-approval requests. Without approval_id, list pending requests created by this client connection plus a count of other connections' pending requests. With approval_id, return that request's state (pending, approved_pending_consumption, approved, denied, expired, unknown); command details are included only for the requesting connection. Pending approvals auto-expire (default ten minutes) and are swept without client action; the interactive launcher stays the only operator approval surface.",
+    inputSchema: {
+      approval_id: z.string().regex(/^appr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/).optional().describe("Approval id from a pending bash or start_workspace_process result. Omit to list this connection's pending requests.")
+    },
+    annotations: READ_ONLY_ANNOTATIONS
+  }, async (args) => {
+    if (args.approval_id !== undefined) {
+      const status = await approvalStatusForConnection(args.approval_id, sessionIdentity?.connectionId);
+      return textResult(`# Approval Status\n\n${JSON.stringify(status, null, 2)}`, status);
+    }
+    const listing = await listPendingApprovals(sessionIdentity?.connectionId);
+    const lines = listing.approvals.map(approval =>
+      `- ${approval.approval_id} [${approval.category}] ${approval.tool}${approval.already_approved_by_operator ? " (operator approved; the next matching retry consumes it)" : ""}\n  command: ${approval.command}\n  reason: ${approval.reason}\n  created: ${approval.created_at}  expires: ${approval.expires_at}`
+    );
+    return textResult(
+      `# Approval Status\n\n${lines.length ? lines.join("\n") : "No pending approval requests are bound to this client connection."}\n\nPending requests on other connections: ${listing.other_pending_count}${listing.truncated ? "\nListing truncated at the display bound; resolve or cancel requests to see the remainder." : ""}`,
+      { pending: listing.approvals, other_pending_count: listing.other_pending_count, truncated: listing.truncated }
+    );
+  });
+
+  registerCodexTool(config, server, "approval_cancel", {
+    title: "Approval Cancel",
+    description: "Withdraw one unanswered command-approval request created by this client connection. Cancellation only resolves the request (outcome denied or expired); it never grants authority and never retracts an operator decision made on the launcher. Requests belonging to other connections or to unbound direct servers refuse. A cancelled request does not retry — request a fresh approval only if the operation is still intended.",
+    inputSchema: {
+      approval_id: z.string().regex(/^appr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/).describe("Approval id of the pending request to withdraw."),
+      reason: z.string().min(1).max(2000).optional().describe("Optional bounded reason recorded with the cancellation.")
+    },
+    annotations: LOCAL_WRITE_ANNOTATIONS
+  }, async (args) => {
+    const outcome = await cancelPendingApproval(args.approval_id, sessionIdentity?.connectionId, args.reason);
+    return textResult(
+      `# Approval Cancelled\n\nApproval ${args.approval_id} resolved as ${outcome.outcome} at ${outcome.resolved_at}.${outcome.void_reason ? ` Reason: ${outcome.void_reason}.` : ""}\n\nNo command ran through this cancellation; it only withdraws the request. Do not retry the cancelled command automatically.`,
+      { approval_id: args.approval_id, outcome: outcome.outcome, resolved_at: outcome.resolved_at, ...(outcome.void_reason ? { void_reason: outcome.void_reason } : {}) }
+    );
+  });
+
+  registerCodexTool(config, server, "command_classification", {
+    title: "Command Classification",
+    description: "Non-executing classification preview for one command under the current Bash policy. Returns the same verdict (allow, warn, require_approval, hard_deny), category, reason, affected targets, advisories and double-check risk context the bash tool computes before execution. Nothing is executed, no approval request is created and no state changes. Use it to plan commands or run qualification batteries without execution risk; a require_approval verdict here does not create an approval — call bash to make the real request.",
+    inputSchema: {
+      workspace_id: z.string().optional().describe("Workspace id from open_workspace. Omit to use the workspace selected for this MCP session."),
+      command: z.string().min(1).max(MAX_BASH_COMMAND_UTF16).describe("Command text to classify, identical to what the bash tool would receive."),
+      cwd: z.string().optional().describe("Classification working directory relative to workspace root. Default: .")
+    },
+    annotations: READ_ONLY_ANNOTATIONS
+  }, async (args) => {
+    const workspace = toolScopes.get(args)?.workspace ?? workspaceForPath(args.workspace_id, args.cwd);
+    const workspaceConfig = configForWorkspace(workspace);
+    const commandText = String(args.command ?? "");
+    if (!commandText.trim()) throw new CodexProError("command is required.");
+    const commandCwdAbs = guard.resolve(workspace, args.cwd ?? ".").absPath;
+    if (!fs.statSync(commandCwdAbs).isDirectory()) throw new CodexProError("Command cwd is not a directory.");
+    const classification = bashVerdictPathActive(workspaceConfig)
+      ? classifyBashCommandForCaller(workspaceConfig, commandText, commandCwdAbs)
+      : null;
+    if (classification === null) {
+      return textResult(
+        "# Command Classification\n\nVerdict classification is inactive for this profile (safe Bash or legacy Full): execution uses the safe-Bash allow/refusal path instead. Nothing was executed.",
+        { verdict_path_active: false, execution_started: false, command: commandText, note: "safe_or_legacy_refusal_path" }
+      );
+    }
+    const categories = classification.categories ?? [classification.category];
+    const verdictLine = classification.verdict === "require_approval"
+      ? "APPROVAL WOULD BE REQUIRED (no request was created)"
+      : classification.verdict === "hard_deny"
+      ? "HARD DENY — the command would be refused"
+      : classification.verdict === "warn"
+      ? "WOULD EXECUTE WITH A DOUBLE-CHECK ADVISORY"
+      : "WOULD EXECUTE";
+    const structured = {
+      verdict_path_active: true,
+      execution_started: false,
+      approval_created: false,
+      command: commandText,
+      verdict: classification.verdict,
+      require_approval: classification.verdict === "require_approval",
+      category: classification.category,
+      categories,
+      reason: classification.reason,
+      affected: classification.affected.map(entry => entry.word),
+      safety_advisories: classification.advisories,
+      risk_context: approvalRiskContextForCategories(categories) ?? null
+    };
+    return textResult(
+      `# Command Classification\n\nVerdict: ${verdictLine}\nCategory: ${classification.category}\nReason: ${classification.reason}\nAdvisories: ${classification.advisories.map(advisory => advisory.category).join(", ") || "none"}\n\nNothing was executed and no approval request was created.`,
+      structured
+    );
+  });
 
   registerCodexTool(config, server, "find_files", {
     title:"Find Files",description:"Fuzzy-search guarded workspace file paths with a built-in bounded fallback; optional external fast finders are never required.",

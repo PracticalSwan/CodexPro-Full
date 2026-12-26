@@ -10,7 +10,7 @@ Install CodexPro Full, connect a supported client (ChatGPT, Claude Desktop or ZC
 | --- | --- |
 | Node.js and npm | **Node.js 22+ required**; maintained LTS recommended (Node.js 24 LTS preferred) |
 | Git | Required for repository workflows; [Git for Windows](https://git-scm.com/download/win) also supplies native Bash |
-| Bash | Required for shell-backed operations; on Windows, explicit WSL, PowerShell and CMD runtimes are alternatives |
+| Bash | Required for shell-backed operations; on Windows, explicit WSL, PowerShell and CMD runtimes are alternatives. Under native Bash, PowerShell cmdlets need an explicit `powershell -NoProfile -Command "..."` invocation — bare cmdlet names exit 127 |
 | ChatGPT | Custom MCP access and permission to connect apps (tunnel path); Claude Desktop and ZCode connect via local stdio with no tunnel prerequisites |
 | OpenAI Platform | Permission to create/use a Secure MCP Tunnel and a restricted runtime API key (ChatGPT tunnel path only) |
 
@@ -152,6 +152,7 @@ Saved profiles, trust, preferences and credentials remain separate under the Cod
 | Problem | First check |
 | --- | --- |
 | Command not found | `npm prefix -g` and PATH; use `Get-Command codexpro` on Windows or `command -v codexpro` on Linux/macOS |
+| PowerShell cmdlet not found (exit 127) | Native Bash cannot resolve bare cmdlet names; use `powershell -NoProfile -Command "..."` or the PowerShell runtime |
 | Tunnel unavailable | `codexpro doctor`; workspace association, client executable and permissions |
 | Port already in use | `codexpro status`; verify ownership before stopping anything |
 | Missing tools | Active configuration, effective policy and ChatGPT tool discovery |

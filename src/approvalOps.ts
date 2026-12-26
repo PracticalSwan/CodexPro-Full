@@ -216,6 +216,9 @@ const MAX_REASON_LENGTH = 2000;
 const MAX_RISK_CONTEXT_LENGTH = 600;
 const MAX_ADVISORY_CATEGORIES = 8;
 const MAX_SWEEP_ENTRIES = 1024;
+const MAX_STATUS_LIST_ENTRIES = 20;
+const MAX_STATUS_COMMAND_CHARS = 500;
+const MAX_STATUS_REASON_CHARS = 300;
 const CONFIRMATION_BODY_LIMIT = 4096;
 const CONFIRMATION_GRACE_MS = 60_000;
 export const MAX_ACTIVE_APPROVAL_CONFIRMATIONS = 128;
@@ -1095,6 +1098,194 @@ export async function denyApproval(approvalId: string): Promise<ResolvedApproval
       throw approvalError(`approval ${approvalId} expired at ${record.expiresAt}.`);
     }
     return resolveRecordLocked(record, "denied", assertOwned);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Client-facing status and cancellation (the approval_status / approval_cancel
+// MCP tools). Both are connection-scoped: a client sees and withdraws only the
+// requests its own connection created, and cancellation can never grant
+// authority — it only resolves an unanswered request. The operator's
+// interactive launcher remains the only approval surface.
+// ---------------------------------------------------------------------------
+
+export interface PendingApprovalSummary {
+  approval_id: string;
+  category: string;
+  reason: string;
+  command: string;
+  created_at: string;
+  expires_at: string;
+  tool: string;
+  /** True once the operator approved on the launcher; the next matching retry consumes it. */
+  already_approved_by_operator: boolean;
+}
+
+// A type alias (not an interface) so the view assigns directly to the MCP
+// structured-content record shape without losing its named fields.
+export type ApprovalStatusView = {
+  approval_id: string;
+  state: "pending" | "approved_pending_consumption" | "approved" | "denied" | "expired" | "unknown";
+  connection_scope: "own" | "other" | "unbound";
+  /** Detail fields are present only on connection-scoped ("own") views. */
+  category?: string;
+  reason?: string;
+  command?: string;
+  created_at?: string;
+  expires_at?: string;
+  resolved_at?: string;
+  /** Pending records past expiresAt stay pending until swept; consumption refuses them. */
+  expired?: boolean;
+}
+
+function connectionScopeOf(record: { connectionId?: string }, connectionId: string | undefined): "own" | "other" | "unbound" {
+  if (typeof record.connectionId !== "string") return "unbound";
+  if (connectionId === undefined) return "other";
+  return record.connectionId === connectionId ? "own" : "other";
+}
+
+function ownStatusFields(
+  record: { category: string; reason: string; command: string; createdAt: string; expiresAt: string },
+  view: ApprovalStatusView
+): void {
+  view.category = record.category;
+  view.reason = boundedDisplayText(record.reason, MAX_STATUS_REASON_CHARS, "approval reason");
+  view.command = boundedDisplayText(record.command, MAX_STATUS_COMMAND_CHARS, "approval command");
+  view.created_at = record.createdAt;
+  view.expires_at = record.expiresAt;
+}
+
+function statusViewFromRecord(record: HookCommandApprovalRecord, connectionId: string | undefined): ApprovalStatusView {
+  const view: ApprovalStatusView = {
+    approval_id: record.id,
+    state: record.decision === "approved" ? "approved_pending_consumption" : "pending",
+    connection_scope: connectionScopeOf(record, connectionId)
+  };
+  if (view.connection_scope === "own") {
+    ownStatusFields(record, view);
+    view.expired = isExpired(record);
+  }
+  return view;
+}
+
+async function resolvedStatusView(approvalId: string, connectionId: string | undefined): Promise<ApprovalStatusView | null> {
+  let record: ResolvedApprovalRecord | null = null;
+  try {
+    record = await readResolvedRecord(approvalId);
+  } catch {
+    return null; // malformed resolved records report as unknown at the caller
+  }
+  if (record === null) return null;
+  const view: ApprovalStatusView = {
+    approval_id: record.id,
+    state: record.outcome,
+    connection_scope: connectionScopeOf(record, connectionId)
+  };
+  if (view.connection_scope === "own") {
+    // Resolved records validate only their envelope, so a tampered or
+    // corrupted record degrades to a bare state view instead of erroring the
+    // whole status call.
+    try {
+      ownStatusFields(record, view);
+      view.resolved_at = record.resolvedAt;
+    } catch {
+      /* detail fields stay absent */
+    }
+  }
+  return view;
+}
+
+/** Bounded listing of pending approvals visible to one client connection. */
+export async function listPendingApprovals(
+  connectionId: string | undefined
+): Promise<{ approvals: PendingApprovalSummary[]; other_pending_count: number; truncated: boolean }> {
+  await ensureLayout();
+  let names: string[];
+  try {
+    names = await fsp.readdir(directories().pending);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { approvals: [], other_pending_count: 0, truncated: false };
+    throw error;
+  }
+  const approvals: PendingApprovalSummary[] = [];
+  let otherPendingCount = 0;
+  let ownTotal = 0;
+  for (const fileName of names) {
+    if (!fileName.endsWith(".json")) continue;
+    const approvalId = fileName.slice(0, -".json".length);
+    if (!APPROVAL_ID_PATTERN.test(approvalId)) continue;
+    let record: HookCommandApprovalRecord;
+    try {
+      record = sanitizePendingRecord(await readStateJson(pendingFilePath(approvalId), MAX_APPROVAL_RECORD_BYTES), approvalId);
+    } catch {
+      continue; // malformed records stay invisible to clients; consumption and the sweep fail closed
+    }
+    if (connectionScopeOf(record, connectionId) !== "own") {
+      otherPendingCount += 1;
+      continue;
+    }
+    ownTotal += 1;
+    if (approvals.length < MAX_STATUS_LIST_ENTRIES) {
+      approvals.push({
+        approval_id: record.id,
+        category: record.category,
+        reason: boundedDisplayText(record.reason, MAX_STATUS_REASON_CHARS, "approval reason"),
+        command: boundedDisplayText(record.command, MAX_STATUS_COMMAND_CHARS, "approval command"),
+        created_at: record.createdAt,
+        expires_at: record.expiresAt,
+        tool: record.toolName,
+        already_approved_by_operator: record.decision === "approved"
+      });
+    }
+  }
+  approvals.sort((left, right) => left.expires_at.localeCompare(right.expires_at) || left.approval_id.localeCompare(right.approval_id));
+  return { approvals, other_pending_count: otherPendingCount, truncated: ownTotal > approvals.length };
+}
+
+/** Connection-scoped state of one approval request; details only for the owning connection. */
+export async function approvalStatusForConnection(approvalId: string, connectionId: string | undefined): Promise<ApprovalStatusView> {
+  validateApprovalId(approvalId);
+  await ensureLayout();
+  let pendingRecord: HookCommandApprovalRecord | null = null;
+  try {
+    pendingRecord = sanitizePendingRecord(await readStateJson(pendingFilePath(approvalId), MAX_APPROVAL_RECORD_BYTES), approvalId);
+  } catch {
+    pendingRecord = null; // absent or malformed — the resolved view decides what is reportable
+  }
+  if (pendingRecord !== null) return statusViewFromRecord(pendingRecord, connectionId);
+  const resolved = await resolvedStatusView(approvalId, connectionId);
+  if (resolved !== null) return resolved;
+  return { approval_id: approvalId, state: "unknown", connection_scope: "own" };
+}
+
+/**
+ * Withdraws one unanswered approval request on behalf of the connection that
+ * created it. Never grants authority and never retracts an operator decision:
+ * an operator-approved request refuses, an expired request resolves as
+ * expired, and a foreign or unbound request refuses closed.
+ */
+export async function cancelPendingApproval(
+  approvalId: string,
+  connectionId: string | undefined,
+  reason?: string
+): Promise<{ outcome: "denied" | "expired"; resolved_at: string; void_reason?: string }> {
+  validateApprovalId(approvalId);
+  await ensureLayout();
+  const voidReason = reason === undefined ? undefined : boundedText(reason, MAX_REASON_LENGTH, "cancellation reason");
+  return withStateRecordLock(lockFilePath(approvalId), async assertOwned => {
+    const record = await readPendingRecord(approvalId);
+    if (connectionScopeOf(record, connectionId) !== "own") {
+      throw approvalError("this approval request belongs to a different client connection or an unbound direct server; only the requesting connection or the operator launcher can withdraw it.");
+    }
+    if (isExpired(record)) {
+      const resolved = await resolveRecordLocked(record, "expired", assertOwned);
+      return { outcome: "expired", resolved_at: resolved.resolvedAt };
+    }
+    if (record.decision === "approved") {
+      throw approvalError("the operator already approved this request; a client cannot retract that decision. The next matching execution attempt consumes it, or it expires naturally.");
+    }
+    const resolved = await resolveRecordLocked(record, "denied", assertOwned, voidReason ?? "withdrawn by the requesting client");
+    return { outcome: "denied", resolved_at: resolved.resolvedAt, ...(voidReason !== undefined ? { void_reason: voidReason } : {}) };
   });
 }
 

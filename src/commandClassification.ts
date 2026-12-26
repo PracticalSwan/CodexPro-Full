@@ -507,6 +507,8 @@ function analyzeDenial(event: SafetyDenialEvent, workspacePath: string): Outcome
       return requireApproval("unresolved_target", "dynamic shell evaluation executes a value computed at runtime; inspect the resolved payload and submit the literal command instead");
     case "encoded_command":
       return requireApproval("unresolved_target", "encoded PowerShell command hides its payload from inspection; decode the payload and submit the readable command instead");
+    case "stdin_command":
+      return requireApproval("unresolved_target", "the shell reads this command from standard input, so the payload never appears in argv and cannot be inspected; submit the literal command text instead");
     case "env_split":
       return requireApproval("unresolved_target", "env split-string builds a command from an opaque runtime string; submit the literal command with explicit arguments instead");
     case "dynamic_invocation":

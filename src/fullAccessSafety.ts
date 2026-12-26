@@ -24,6 +24,7 @@ export type SafetyDenialContext =
   | { readonly kind: "find_deletion" }
   | { readonly kind: "dynamic_evaluation" }
   | { readonly kind: "encoded_command" }
+  | { readonly kind: "stdin_command" }
   | { readonly kind: "env_split" }
   | { readonly kind: "dynamic_invocation" };
 export interface SafetyDenialEvent {
@@ -307,11 +308,22 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
       const option = a.toLowerCase().split(":")[0];
       return option === "-ec" || (option.length >= 2 && "-encodedcommand".startsWith(option));
     })) denyOrRecord("opaque encoded PowerShell command", { kind: "encoded_command" });
-    const payload = args.findIndex(a => ps ? /^-(?:c|com|comm|comma|comman|command|commandwithargs)$/i.test(a) : cmd ? /^\/\/?[ck]$/i.test(a) : /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
+    // PowerShell binds every prefix of "command" (length >= 1) to -Command and
+    // accepts -cwa (CommandWithArgs, pwsh 7.2+); both spellings carry an
+    // executable payload and are verified against the installed host. A
+    // colon-attached value (-Command:x) is refused by the host itself, so it
+    // needs no payload handling here.
+    const payload = args.findIndex(a => ps ? /^-(?:c|co|com|comm|comma|comman|command|commandwithargs|cwa)$/i.test(a) : cmd ? /^\/\/?[ck]$/i.test(a) : /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
     if (payload >= 0) {
       if (payload + 1 >= args.length) deny("missing shell command payload");
       const selected = ps || cmd ? argv.slice(payload + 1) : argv.slice(payload + 1, payload + 2);
       if (selected.some(w => w.dynamic)) deny("dynamic shell payload");
+      if (ps && selected.length === 1 && selected[0].text === "-") {
+        // The host reads the command from standard input when the -Command
+        // value is exactly "-"; the payload never appears in argv, so it asks
+        // like an opaque encoded command.
+        denyOrRecord("opaque stdin shell command", { kind: "stdin_command" });
+      }
       nestedInspection++;
       try { inspect(findings, selected.map(w => w.text).join(" "), depth + 1, ps ? "ps" : cmd ? "cmd" : "sh"); } finally { nestedInspection--; }
     } else {

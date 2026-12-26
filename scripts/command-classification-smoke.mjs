@@ -116,6 +116,24 @@ expectHardDeny(full, 'bash -c "rm build/output.log"', 'unresolved_target');
 expectHardDeny(full, "printf '%s' \"$(rm build/output.log)\"", 'unresolved_target');
 expectHardDeny(full, "eval 'rm build/output.log'", 'unresolved_target');
 expectHardDeny(full, 'wsl -e rm build/output.log', 'unresolved_target');
+// Nested PowerShell payload spellings (2026-12-27 audit): the host binds every
+// prefix of -Command plus -cwa, and reads stdin for -Command -. The nested
+// executable form sits one tier ABOVE the bare form (hard deny), -co/-cwa were
+// an allow-tier bypass before the prefix fix, and the stdin payload asks.
+expectHardDeny(full, 'powershell -Command "Clear-RecycleBin -Force"', 'storage_destruction');
+expectHardDeny(full, 'powershell -NoProfile -Command "Clear-RecycleBin -Force"', 'storage_destruction');
+expectHardDeny(full, 'pwsh -Command "Clear-RecycleBin -Force"', 'storage_destruction');
+expectHardDeny(full, 'powershell -c "Clear-RecycleBin -Force"', 'storage_destruction');
+expectHardDeny(full, 'powershell -co "Clear-RecycleBin -Force"', 'storage_destruction');
+expectHardDeny(full, 'pwsh -cwa "Clear-RecycleBin -Force"', 'storage_destruction');
+expectApproval(full, 'powershell -Command -', 'unresolved_target');
+expectApproval(full, 'powershell -c -', 'unresolved_target');
+expectApproval(full, 'powershell -Command "shutdown /r /t 0"', 'system_administration');
+expectApproval(full, 'bash -c "shutdown /r /t 0"', 'system_administration');
+// Colon-attached payload values are refused by the PowerShell host itself
+// (verified on the installed build), so the allow tier here is the safe
+// direction: the command errors before anything executes.
+expectAllowAdvisory(full, 'powershell -Command:Clear-RecycleBin', 'shell_wrapper');
 expectApproval(full, 'sudo xargs rm build/output.log', 'unresolved_target');
 // Wrapped-but-bounded forms stay allowed with their stated advisory.
 expectAllowAdvisory(full, 'command rm build/output.log', 'file_removal');
