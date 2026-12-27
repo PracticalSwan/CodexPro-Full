@@ -437,6 +437,17 @@ expectApproval(full, 'taskkill //IM svchost.exe', 'security_state');
 // paths (a path-bound registry word would make approval creation refuse).
 const regRemovalAffected = classifyCommand('ri HKLM:\\Software\\Demo', 'sh', workspace, full);
 assert.ok(regRemovalAffected.affected.every(entry => entry.binding === 'display'), 'registry removal targets bind as display words');
+// The filesystem-removal advisory must NOT ride a registry-provider deletion
+// (it would read the registry drive as a workspace-relative path, R4-02).
+const regRemovalAdvisories = classifyCommand('Remove-Item HKCU:\\Software\\Demo', 'sh', workspace, full);
+assert.ok(!regRemovalAdvisories.advisories.some(a => a.category === 'file_removal'), 'no file_removal advisory on a registry-provider deletion');
+assert.equal(regRemovalAdvisories.verdict, 'warn', 'the registry rule still owns the verdict');
+// Unquoted backslashes are escape-stripped by bash itself — the preview shows
+// the operand bash would actually pass; quote registry paths to keep separators.
+const mangledPreview = classifyCommand('Remove-Item HKCU:\\Software\\Demo', 'sh', workspace, full);
+assert.deepEqual(mangledPreview.affected.map(entry => entry.word), ['HKCU:SoftwareDemo'], 'the preview honestly shows the escape-stripped operand (R4-01)');
+const quotedPreview = classifyCommand(`Remove-Item 'HKCU:\\Software\\Demo'`, 'sh', workspace, full);
+assert.deepEqual(quotedPreview.affected.map(entry => entry.word), ['HKCU:\\Software\\Demo'], 'a quoted registry path keeps its separators');
 expectApproval(full, 'Register-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectApproval(full, 'Unregister-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectWarn(full, 'Start-ScheduledTask -TaskName CodexProbe', 'system_administration');

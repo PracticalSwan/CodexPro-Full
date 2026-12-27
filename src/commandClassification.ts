@@ -937,6 +937,14 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
     /^git[ \t]+(?:clean|reset|restore|rebase|rm|mv|prune)[ \t]+-h$/.test(command.trim());
   for (const denial of inspection.denials) {
     if (standaloneGitHelp && denial.context?.kind === "git") continue;
+    // Registry-provider removals stand down here: the registry invocation rule
+    // below owns the verdict with hive-tiered display binding, and the
+    // filesystem-removal analysis would only add a misleading file_removal
+    // advisory that reads a registry drive as a workspace-relative path
+    // (2026-12-27 audit round 4, R4-02).
+    if (denial.context?.kind === "removal" &&
+        (denial.context.exe === "remove-item" || denial.context.exe === "ri") &&
+        denial.context.argv.some(word => REGISTRY_PATH.test(word.text))) continue;
     outcomes.push(analyzeDenial(denial, workspacePath));
   }
   for (const invocation of inspection.invocations) {
