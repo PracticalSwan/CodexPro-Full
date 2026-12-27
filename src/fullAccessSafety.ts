@@ -84,38 +84,60 @@ function inspectVariableMutation(argv: Word[]): void {
   if (!target || target.dynamic || !target.text || /[*?\[\]]/.test(target.text)) denyOrRecord("unresolved PowerShell variable mutation target", { kind: "variable_mutation", scope: "unresolved" });
   if (target && target.text && target.text.split(",").some(name => reservedVariables.test(name.trim()))) denyOrRecord("reserved PowerShell variable mutation", { kind: "variable_mutation", scope: "reserved" });
 }
-// rsync's bundled getopt gives `-e` the rest of its cluster as the remote-shell
-// value, so `-en` means `-e n` — dry-run is NOT active and the deletion runs
-// for real. A cluster is only a dry-run when its `n` precedes any `e` (or no
-// `e` is present); `-ne`, `-rn`, `-arn` are inert, `-en`/`-aen` are not
-// (2026-12-28 release review F1).
+// rsync's getopt gives value-taking options the rest of their short cluster or
+// the next token as the value, so an `n` inside or after such a value is a
+// remote-shell/filter string — not dry-run. `rsyncDryRunCluster` judges one
+// short cluster (`-en` = `-e n`: not dry-run; `-ne` = `-n` then `-e`: inert),
+// and `inspectDestructiveUtility` walks options with that binding, skipping
+// value tokens (2026-12-28 release review rounds 3-4).
+// Exported for the command classifier's operand walk (src/commandClassification.ts),
+// so the preview scan and the operand count share one getopt binding model.
+export const RSYNC_VALUE_SHORT = new Set(["B", "e", "f", "T", "M"]);
+export const RSYNC_VALUE_LONG = /^--(?:filter|exclude|include|exclude-from|include-from|files-from|rsh|rsync-path|backup-dir|suffix|compare-dest|copy-dest|link-dest|partial-dir|block-size|bwlimit|timeout|contimeout|modify-window|max-size|min-size|max-alloc|port|password-file|out-format|log-file|log-file-format|protocol|iconv|usermap|groupmap|write-batch|only-write-batch|read-batch|remote-option|temp-dir)(?:=|$)/;
+const RSYNC_FLAG_LONG_DRY_RUN = /^--dry-run(?:=|$)/;
+
 function rsyncDryRunCluster(arg: string): boolean {
-  if (!arg.startsWith("-") || arg.startsWith("--")) return false;
-  const body = arg.slice(1);
-  const eIndex = body.indexOf("e");
-  const nIndex = body.indexOf("n");
-  return nIndex !== -1 && (eIndex === -1 || nIndex < eIndex);
+  const body = arg.replace(/^-/, "");
+  let dryRun = false;
+  for (let c = 0; c < body.length; c++) {
+    if (RSYNC_VALUE_SHORT.has(body[c])) {
+      // The rest of the cluster is this option's value; `n` inside it is a
+      // value string, never the dry-run flag.
+      break;
+    }
+    if (body[c] === "n") dryRun = true;
+  }
+  return dryRun;
 }
 
 function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<AdvisoryCategory>): void {
   const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
-  // The dry-run scan mirrors getopt value binding: a cluster whose `n` follows
-  // an `e` is a remote-shell value (`-en` = `-e n`), and the token after a
-  // cluster ENDING in `e` is that value too (`-e -n` or `-ne ssh` — the `n`
-  // flag in `-ne` is processed first, then `e` consumes `ssh`). The cluster
-  // test runs first because a dry-run cluster like `-ne` both carries the `n`
-  // flag and ends in `e`; the e-skip then only applies to clusters without a
-  // leading `n` (release review F1 + round-3 F3-1).
+  // The dry-run scan mirrors getopt value binding (see rsyncDryRunCluster):
+  // value-taking short and long options consume their value tokens, so `n` in
+  // a consumed position is never the dry-run flag. Unknown long options are
+  // treated as flags — rsync errors on truly unknown options, so a
+  // misclassification there cannot execute anything.
   let rsyncDryRun = false;
   for (let i = 0; i < options.length; i++) {
-    if (rsyncDryRunCluster(options[i])) { rsyncDryRun = true; break; }
-    if (/^-[a-z]*e$/.test(options[i])) { i++; continue; }
-    if (options[i] === "--dry-run" || options[i].startsWith("--dry-run=")) { rsyncDryRun = true; break; }
+    const token = options[i];
+    if (!token.startsWith("-") || token === "-") continue;
+    if (token.startsWith("--")) {
+      if (RSYNC_FLAG_LONG_DRY_RUN.test(token)) { rsyncDryRun = true; break; }
+      if (!token.includes("=") && RSYNC_VALUE_LONG.test(token)) i++;
+      continue;
+    }
+    const body = token.slice(1);
+    for (let c = 0; c < body.length; c++) {
+      if (RSYNC_VALUE_SHORT.has(body[c])) {
+        if (c + 1 >= body.length) i++; // the value is the next token
+        break;
+      }
+      if (body[c] === "n") rsyncDryRun = true;
+    }
   }
   if (exe === "rsync" && rsyncDryRun) {
     // A recognized dry-run performs no synchronization: advisory, not denial.
-    // Combined short clusters (-rn, -an, -ne) carry n too and are equally inert.
     findings.add("preview_dry_run");
   } else if (exe === "rsync" && options.some(arg => /^--(?:delete(?:-|=|$)|remove-source-files(?:=|$))/.test(arg))) {
     denyOrRecord("destructive synchronization", { kind: "sync", exe, argv });

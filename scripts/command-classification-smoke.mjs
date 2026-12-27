@@ -499,6 +499,23 @@ expectApproval(full, 'Enable-ScheduledTask -TaskName CodexProbe', 'system_admini
 expectWarn(full, 'Disable-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectWarn(full, 'Clear-ItemProperty -Path HKCU:\\Software\\Demo -Name Flag', 'windows_config_registry');
 expectApproval(full, 'Rename-Item HKLM:\\Software\\Demo Demo2', 'windows_config_registry');
+// Scheduled-task registration coverage (restored round 4 — these were unique,
+// not duplicates of the Set/Enable/Disable block above).
+expectApproval(full, 'Register-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectApproval(full, 'Unregister-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectWarn(full, 'Start-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectApproval(full, 'Unregister-ScheduledTask -TaskName "$task"', 'unresolved_target');
+// Round-4 getopt value-binding shapes: a value-bound token is never a dry-run
+// flag, so the deletion runs for real and must warn.
+expectWarn(full, 'rsync --delete -f -ne src dst', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete --filter -ne src dst', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete --rsh -ne src dst', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete -M -ne src dst', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete -fn src dst', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete --exclude -an src dst', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete --rsh -n src dst', 'destructive_synchronization');
+// Attached long values are consumed without hiding the following tokens.
+expectAllowAdvisory(full, 'rsync --filter=X -n --delete rs1 rs2', 'preview_dry_run');
 // Platform-wide WSL shutdown asks; a dynamic distribution name inside the
 // nested payload hard-denies first (opaque dynamic nesting outranks the ask).
 expectApproval(full, 'wsl --shutdown', 'system_administration');

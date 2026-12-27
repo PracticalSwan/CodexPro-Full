@@ -3,6 +3,8 @@ import { hasExpandedNativeAccess, type CodexProConfig } from "./config.js";
 import { restricted, unsafeWindowsPathComponent } from "./guard.js";
 import {
   MAX_BASH_COMMAND_UTF16,
+  RSYNC_VALUE_LONG,
+  RSYNC_VALUE_SHORT,
   inspectFullAccessSafetyForClassification,
   type SafetyAdvisory,
   type SafetyCommandInvocation,
@@ -465,13 +467,25 @@ function analyzeGit(context: { sub: string; rest: readonly SafetyWord[] }, works
 function analyzeSync(context: { exe: string; argv: readonly SafetyWord[] }, workspacePath: string): Outcome {
   const { exe, argv } = context;
   const optionLike = (text: string) => exe === "robocopy" ? /^\/[A-Za-z]/.test(text) : text.startsWith("-");
-  // rsync -e takes the remote-shell command as its value (`-e ssh`, also in
-  // combined clusters like `-ne ssh` where e is the last cluster letter): the
-  // value is not a transfer operand and must not be counted as one.
+  // rsync's getopt binds value-taking options (the shared RSYNC_VALUE_SHORT
+  // set and unattached value-taking long options) to the rest of their cluster
+  // or the next token; a bound value is never a transfer operand. The same
+  // binding model drives the inspector's dry-run scan, so the preview decision
+  // and the operand count can never disagree.
   const operands: SafetyWord[] = [];
   for (let i = 0; i < argv.length; i++) {
-    if (exe !== "robocopy" && /^-[a-z]*e$/.test(argv[i].text) && i + 1 < argv.length) { i++; continue; }
-    if (!optionLike(argv[i].text)) operands.push(argv[i]);
+    const text = argv[i].text;
+    if (exe !== "robocopy" && !text.includes("=") && RSYNC_VALUE_LONG.test(text) && i + 1 < argv.length) { i++; continue; }
+    if (exe !== "robocopy" && /^-[a-z]+$/i.test(text)) {
+      const body = text.slice(1);
+      const valueIndex = [...body].findIndex(ch => RSYNC_VALUE_SHORT.has(ch));
+      if (valueIndex !== -1) {
+        if (valueIndex === body.length - 1 && i + 1 < argv.length) i++;
+        continue;
+      }
+      continue;
+    }
+    if (!optionLike(text)) operands.push(argv[i]);
   }
   if (operands.length !== 2 || operands.some(word => word.dynamic || !literalWord(word))) {
     return requireApproval("unresolved_target", "destructive synchronization needs exactly two literal wildcard-free operands (source and destination); enumerate the exact source and destination before approving");
