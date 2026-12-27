@@ -86,34 +86,20 @@ function inspectVariableMutation(argv: Word[]): void {
 }
 // rsync's getopt gives value-taking options the rest of their short cluster or
 // the next token as the value, so an `n` inside or after such a value is a
-// remote-shell/filter string — not dry-run. `rsyncDryRunCluster` judges one
-// short cluster (`-en` = `-e n`: not dry-run; `-ne` = `-n` then `-e`: inert),
-// and `inspectDestructiveUtility` walks options with that binding, skipping
-// value tokens (2026-12-28 release review rounds 3-4).
-// Exported for the command classifier's operand walk (src/commandClassification.ts),
-// so the preview scan and the operand count share one getopt binding model.
+// remote-shell/filter string — not dry-run. `inspectDestructiveUtility` walks
+// options with that binding, skipping value tokens (`-en` = `-e n`: not
+// dry-run; `-ne` = `-n` then `-e`: inert) (2026-12-28 release review rounds
+// 3-4). Exported for the command classifier's operand walk
+// (src/commandClassification.ts), so the preview scan and the operand count
+// share one getopt binding model.
 export const RSYNC_VALUE_SHORT = new Set(["B", "e", "f", "T", "M"]);
 export const RSYNC_VALUE_LONG = /^--(?:filter|exclude|include|exclude-from|include-from|files-from|rsh|rsync-path|backup-dir|suffix|compare-dest|copy-dest|link-dest|partial-dir|block-size|bwlimit|timeout|contimeout|modify-window|max-size|min-size|max-alloc|port|password-file|out-format|log-file|log-file-format|protocol|iconv|usermap|groupmap|write-batch|only-write-batch|read-batch|remote-option|temp-dir)(?:=|$)/;
 const RSYNC_FLAG_LONG_DRY_RUN = /^--dry-run(?:=|$)/;
 
-function rsyncDryRunCluster(arg: string): boolean {
-  const body = arg.replace(/^-/, "");
-  let dryRun = false;
-  for (let c = 0; c < body.length; c++) {
-    if (RSYNC_VALUE_SHORT.has(body[c])) {
-      // The rest of the cluster is this option's value; `n` inside it is a
-      // value string, never the dry-run flag.
-      break;
-    }
-    if (body[c] === "n") dryRun = true;
-  }
-  return dryRun;
-}
-
 function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<AdvisoryCategory>): void {
   const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
-  // The dry-run scan mirrors getopt value binding (see rsyncDryRunCluster):
+  // The dry-run scan mirrors getopt value binding:
   // value-taking short and long options consume their value tokens, so `n` in
   // a consumed position is never the dry-run flag. Unknown long options are
   // treated as flags — rsync errors on truly unknown options, so a
