@@ -749,7 +749,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       // sc config parameters are `key= value` shapes (start=, type=, binpath=),
       // so a parameter token in the service position means the service name is
       // missing — it can never contain `=`.
-      if (dynamicArg || !service || /^[a-z]+=/.test(service) || argv[1]?.dynamic) return requireApproval("unresolved_target", "service configuration with an unresolved service name; submit the exact literal service name");
+      if (dynamicArg || !service || /^[a-z]+=/i.test(service) || argv[1]?.dynamic) return requireApproval("unresolved_target", "service configuration with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `reconfigures a security service (${service}); disabling protection persists until reverted, so verify the service name before approving`, displayWords(service));
       }
@@ -926,7 +926,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     // to the security tier (release review F2a).
     const displayNameTargets = psParameterTargets(args, ["-displayname"]);
     const securityHit = candidates.some(service => WINDOWS_SECURITY_SERVICES.test(service)) ||
-      displayNameTargets.some(name => /defender|security\s*health/i.test(name));
+      displayNameTargets.some(name => /defender|security\s*(?:health|center)/i.test(name));
     if (securityHit) {
       return requireApproval("security_state", `${serviceVerbLabel(exe)} a security service (${candidates.join(", ")}); the change persists until reverted, so verify the service name before approving`, displayWords(...candidates));
     }

@@ -100,7 +100,16 @@ function rsyncDryRunCluster(arg: string): boolean {
 function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<AdvisoryCategory>): void {
   const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
-  if (exe === "rsync" && options.some(arg => arg === "--dry-run" || arg.startsWith("--dry-run=") || rsyncDryRunCluster(arg))) {
+  // The dry-run scan mirrors getopt value binding: a cluster whose `n` follows
+  // an `e` is a remote-shell value, and the token after a cluster ending in `e`
+  // is that value too — neither is a dry-run flag (release review F1 and its
+  // round-2 separate-token sibling: `rsync -e -n --delete src dst` deletes).
+  let rsyncDryRun = false;
+  for (let i = 0; i < options.length; i++) {
+    if (/^-[a-z]*e$/.test(options[i])) { i++; continue; }
+    if (options[i] === "--dry-run" || options[i].startsWith("--dry-run=") || rsyncDryRunCluster(options[i])) { rsyncDryRun = true; break; }
+  }
+  if (exe === "rsync" && rsyncDryRun) {
     // A recognized dry-run performs no synchronization: advisory, not denial.
     // Combined short clusters (-rn, -an, -ne) carry n too and are equally inert.
     findings.add("preview_dry_run");
@@ -279,7 +288,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   if (argv.some(word => word.dynamic)) findings.add("dynamic_arguments");
   if (/^(?:node|nodejs|python(?:[23](?:\.\d+)?)?|py|ruby|perl|deno|bun|tsx)$/.test(exe) ||
       (["npm", "pnpm", "yarn", "bun"].includes(exe) && ["run", "run-script", "test", "exec", "dlx"].includes(args[0]))) findings.add("custom_script");
-  if (["systemctl", "service", "sc", "net", "reg", "schtasks", "get-service", "set-service", "restart-service", "suspend-service", "resume-service", "start-service", "stop-service", "get-process", "stop-process", "tasklist", "taskkill", "stop-computer", "restart-computer", "set-executionpolicy", "start-process", "register-scheduledtask", "unregister-scheduledtask", "start-scheduledtask", "stop-scheduledtask", "set-scheduledtask", "enable-scheduledtask", "disable-scheduledtask", "set-itemproperty", "new-itemproperty", "remove-itemproperty", "clear-itemproperty", "set-item", "new-item", "remove-item", "ri", "rename-item", "move-item", "add-mppreference", "set-mppreference", "remove-mppreference", "wsl"].includes(exe)) findings.add("system_utility");
+  if (["systemctl", "service", "sc", "net", "reg", "schtasks", "get-service", "set-service", "restart-service", "suspend-service", "resume-service", "start-service", "stop-service", "get-process", "stop-process", "tasklist", "taskkill", "stop-computer", "restart-computer", "set-executionpolicy", "start-process", "register-scheduledtask", "unregister-scheduledtask", "start-scheduledtask", "stop-scheduledtask", "set-scheduledtask", "enable-scheduledtask", "disable-scheduledtask", "set-itemproperty", "new-itemproperty", "remove-itemproperty", "clear-itemproperty", "set-item", "new-item", "add-mppreference", "set-mppreference", "remove-mppreference", "wsl"].includes(exe)) findings.add("system_utility");
   // xargs appends unenumerable stdin items to the removal operands, so the
   // target set is never statically bounded when xargs wraps a removal.
   if (removal.has(exe)) {

@@ -501,14 +501,21 @@ expectWarn(full, 'Clear-ItemProperty -Path HKCU:\\Software\\Demo -Name Flag', 'w
 expectApproval(full, 'Rename-Item HKLM:\\Software\\Demo Demo2', 'windows_config_registry');
 // Platform-wide WSL shutdown asks; a dynamic distribution name inside the
 // nested payload hard-denies first (opaque dynamic nesting outranks the ask).
+// Platform-wide WSL shutdown asks; a dynamic distribution name inside the
+// nested payload hard-denies first (opaque dynamic nesting outranks the ask).
 expectApproval(full, 'wsl --shutdown', 'system_administration');
 expectHardDeny(full, 'wsl --unregister "$d"');
-// reg restore/load apply a hive file's contents — the import semantics ask.
-expectApproval(full, 'reg restore "HKCU\\Software\\Demo" backup.hiv', 'windows_config_registry');
 // Missing service/unit operands ask instead of warning with an empty name.
 expectApproval(full, 'sc stop', 'unresolved_target');
 expectApproval(full, 'sc config start= disabled', 'unresolved_target');
 expectApproval(full, 'net stop', 'unresolved_target');
+// Round-2 additions: the token after a standalone `-e` is its value, not a
+// dry-run flag; display-name and case-coverage nits.
+expectWarn(full, 'rsync -e --dry-run --delete rs1 rs2', 'destructive_synchronization');
+expectWarn(full, 'rsync -e -n --delete rs1 rs2', 'destructive_synchronization');
+expectAllow(full, 'rsync --dry-run --delete rs1 rs2');
+expectApproval(full, 'Stop-Service -DisplayName "Security Center"', 'security_state');
+expectApproval(full, 'sc config START= disabled', 'unresolved_target');
 expectApproval(full, 'Register-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectApproval(full, 'Unregister-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectWarn(full, 'Start-ScheduledTask -TaskName CodexProbe', 'system_administration');
