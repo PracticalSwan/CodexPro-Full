@@ -533,6 +533,14 @@ function blockedCategory(reason: string): string {
 
 const WINDOWS_SYSTEM_IMAGES = /^(?:csrss|wininit|winlogon|services|lsass|smss|svchost|registry|dwm|system|memory compression)(?:\.exe)?$/i;
 const WINDOWS_SECURITY_SERVICES = /^(?:windefend|securityhealthservice|mpssvc|wscsvc|wdboot|wdfilter)(?:\.exe)?$/i;
+// Update-delivery chain (2026-12-27 operator decision 1): malware disables
+// these to starve OS patches and the Defender signature channel (MITRE
+// T1562.001; observed in the Tengu and Saked chains). Persistence-class verbs
+// on them ask; transient stops stay at the warn tier. WaaSMedicSvc is included
+// for intent even though SCM launch protection makes direct config changes
+// fail — the practical route is a machine-hive registry write, which already
+// asks through the machine-hive rule.
+const UPDATE_DELIVERY_SERVICES = /^(?:wuauserv|usosvc|dosvc|bits|waasmedicsvc)(?:\.exe)?$/i;
 const LINUX_SECURITY_UNITS = /^(?:firewalld|ufw|apparmor|auditd|clamav-daemon|freshclam|crowdsec)(?:\.service)?$/i;
 const REGISTRY_ROOT = /^(?:hk(?:lm|cu|cr|u|cc)|hkey_(?:local_machine|current_user|classes_root|users|current_config))$/i;
 const REGISTRY_PATH = /^(?:hk(?:lm|cu|cr|u|cc):|hkey_[a-z_]+:|(?:microsoft\.powershell\.core\\)?registry::hkey_[a-z_]+)/i;
@@ -732,6 +740,9 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `reconfigures a security service (${service}); disabling protection persists until reverted, so verify the service name before approving`, displayWords(service));
       }
+      if (UPDATE_DELIVERY_SERVICES.test(service)) {
+        return requireApproval("system_administration", `changes the startup configuration of the update-delivery service ${service}; a disabled service stops receiving OS patches and Defender signature updates until re-enabled, so record the previous value first so it can be restored`, displayWords(service));
+      }
       return warn("system_administration", `changes the configuration of service ${service}; re-run sc config with the previous value to revert`, displayWords(service));
     }
     if (verb === "stop") {
@@ -869,6 +880,12 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe} with an unresolved service name; submit the exact literal service name`);
     if (candidates.some(service => WINDOWS_SECURITY_SERVICES.test(service))) {
       return requireApproval("security_state", `${serviceVerbLabel(exe)} a security service (${candidates.join(", ")}); the change persists until reverted, so verify the service name before approving`, displayWords(...candidates));
+    }
+    // Set-Service exists to persist configuration: a startup-type change on an
+    // update-delivery service asks (operator decision 1), while stop-family
+    // verbs and metadata-only changes stay at the warn tier.
+    if (exe === "set-service" && candidates.some(service => UPDATE_DELIVERY_SERVICES.test(service)) && args.some(arg => /^-startuptype/i.test(arg))) {
+      return requireApproval("system_administration", `changes the startup configuration of the update-delivery service (${candidates.join(", ")}); a disabled service stops receiving OS patches and Defender signature updates until re-enabled, so record the previous value first so it can be restored`, displayWords(...candidates));
     }
     return warn("system_administration", `${serviceVerbLabel(exe)} service ${candidates.join(", ")}; ${exe === "set-service" ? "re-run Set-Service with the previous value to revert" : "start it again to restore"}`, displayWords(...candidates));
   }

@@ -448,6 +448,29 @@ const mangledPreview = classifyCommand('Remove-Item HKCU:\\Software\\Demo', 'sh'
 assert.deepEqual(mangledPreview.affected.map(entry => entry.word), ['HKCU:SoftwareDemo'], 'the preview honestly shows the escape-stripped operand (R4-01)');
 const quotedPreview = classifyCommand(`Remove-Item 'HKCU:\\Software\\Demo'`, 'sh', workspace, full);
 assert.deepEqual(quotedPreview.affected.map(entry => entry.word), ['HKCU:\\Software\\Demo'], 'a quoted registry path keeps its separators');
+
+// --- Update-delivery persistence split (operator decision 1, 2026-12-27) -----
+// sc config / Set-Service startup-type changes on wuauserv/UsoSvc/Dosvc/bits
+// ask (the disable persists and starves OS patches and the Defender signature
+// channel); transient stops and metadata-only changes stay at the warn tier;
+// active-protection services keep their security_state tier.
+expectWarn(full, 'sc stop wuauserv', 'system_administration');
+expectApproval(full, 'sc config wuauserv start= disabled', 'system_administration');
+expectApproval(full, 'sc config bits start= auto', 'system_administration');
+expectWarn(full, 'sc config spooler start= auto', 'system_administration');
+expectWarn(psFull, 'Stop-Service wuauserv', 'system_administration');
+expectApproval(psFull, 'Set-Service -Name wuauserv -StartupType Disabled', 'system_administration');
+expectApproval(psFull, 'Set-Service -StartupType Disabled wuauserv', 'system_administration');
+expectWarn(psFull, 'Set-Service -Name wuauserv -DisplayName "Windows Update"', 'system_administration');
+expectApproval(psFull, 'Set-Service -Name WinDefend -StartupType Disabled', 'security_state');
+expectApproval(full, 'powershell -Command "sc config wuauserv start= disabled"', 'system_administration');
+
+// Operator decision 2 (2026-12-27): script-file execution through a shell head
+// stays allow + custom_script by design — capability parity with
+// node/python/npm-exec makes a -File-only ask launcher-name gating, not
+// protection; the honest statement is the advisory.
+expectAllowAdvisory(full, 'powershell -File build.ps1', 'custom_script');
+expectAllowAdvisory(psFull, 'pwsh -File build.ps1', 'custom_script');
 expectApproval(full, 'Register-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectApproval(full, 'Unregister-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectWarn(full, 'Start-ScheduledTask -TaskName CodexProbe', 'system_administration');
