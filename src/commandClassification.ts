@@ -348,18 +348,23 @@ function analyzeRemoval(context: { exe: string; dialect: SafetyDialect; argv: re
   if (protectedTarget(workspacePath, operand.text)) {
     return requireApproval("protected_state", PROTECTED_REASON);
   }
+  // A registry-drive operand is not a filesystem path: binding it as a path
+  // would make approval creation resolve `<cwd>\HKLM:\...` and refuse. Display
+  // binding keeps the word visible on the confirmation page (2026-12-27 audit
+  // round 3 review).
+  const affected = REGISTRY_PATH.test(operand.text) ? displayWords(operand.text) : pathWords(operand.text);
   if (isDirectoryForm) {
     const kind = dialect === "sh" ? "non-recursive empty-directory removal" : "non-recursive directory removal";
     return allowAdvisory(
       "directory_cleanup",
       `${kind} of ${displayTarget(workspacePath, operand.text)}; the command fails harmlessly while the directory still contains entries — verify the removed directory was empty and intended`,
-      pathWords(operand.text)
+      affected
     );
   }
   return allowAdvisory(
     "file_removal",
     `single exact removal of ${displayTarget(workspacePath, operand.text)} — confirm the removed path was the intended exact file (Git-tracked content stays recoverable, untracked content does not)`,
-    pathWords(operand.text)
+    affected
   );
 }
 
@@ -530,7 +535,7 @@ const WINDOWS_SYSTEM_IMAGES = /^(?:csrss|wininit|winlogon|services|lsass|smss|sv
 const WINDOWS_SECURITY_SERVICES = /^(?:windefend|securityhealthservice|mpssvc|wscsvc|wdboot|wdfilter)(?:\.exe)?$/i;
 const LINUX_SECURITY_UNITS = /^(?:firewalld|ufw|apparmor|auditd|clamav-daemon|freshclam|crowdsec)(?:\.service)?$/i;
 const REGISTRY_ROOT = /^(?:hk(?:lm|cu|cr|u|cc)|hkey_(?:local_machine|current_user|classes_root|users|current_config))$/i;
-const REGISTRY_PATH = /^hk(?:lm|cu|cr|u|cc):|^hkey_[a-z_]+:/i;
+const REGISTRY_PATH = /^(?:hk(?:lm|cu|cr|u|cc):|hkey_[a-z_]+:|(?:microsoft\.powershell\.core\\)?registry::hkey_[a-z_]+)/i;
 
 // Collect PowerShell target candidates: the values of the named parameters in
 // `names` (attached `-Name:value` or the following token) plus every bare
@@ -555,6 +560,30 @@ function psParameterTargets(args: readonly string[], named: readonly string[]): 
     if (lower.has(flag) && args[i + 1] !== undefined && !args[i + 1].startsWith("-")) push(args[++i]);
   }
   return targets;
+}
+
+// schtasks names its task with `/tn <name>` or the attached `/tn:<name>` form;
+// the same `/x value` and `/x:value` shapes carry the verb's other operands.
+function schtasksTaskName(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const attached = /^\/{1,2}tn(?::\s*(.+))?$/i.exec(args[i]);
+    if (attached) {
+      if (attached[1] !== undefined) return attached[1];
+      if (args[i + 1] !== undefined && !args[i + 1].startsWith("-")) return args[++i];
+    }
+  }
+  return undefined;
+}
+
+// Reads naturally on the approval page for every service-cmdlet verb.
+function serviceVerbLabel(exe: string): string {
+  switch (exe) {
+    case "stop-service": return "stops";
+    case "restart-service": return "restarts";
+    case "suspend-service": return "pauses";
+    case "resume-service": return "resumes";
+    default: return "reconfigures";
+  }
 }
 
 // Detection of approval- and denial-class commands that today pass with at most
@@ -657,27 +686,36 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     }
     return warn("windows_config_registry", "setx persists a user environment variable in the registry; record the previous value first so it can be restored by re-running setx with it", displayWords(args[0]));
   }
-  if ((exe === "set-itemproperty" || exe === "sp") && dialect === "ps") {
+  // PowerShell provider cmdlets classify spelling-invariantly: the bare
+  // cmdlet text under the native-bash sh dialect cannot execute (exit 127),
+  // but the same text is fully executable when the runtime dialect is
+  // PowerShell or when the payload rides `powershell -Command`, so the
+  // classification never depends on the arrival dialect (2026-12-27 audit
+  // round 3: bare `Stop-Service -Name WinDefend` classified allow under sh).
+  // Registry-provider writes and deletions tier exactly like their reg.exe
+  // counterparts: HKCU warns, machine-wide or unknown hives ask. Filesystem
+  // paths return null and stay on the unchanged allow path.
+  if (["set-itemproperty", "sp", "new-itemproperty", "np", "remove-itemproperty", "rp", "set-item", "si", "new-item", "ni", "remove-item", "ri"].includes(exe)) {
     const direct = args.find(arg => REGISTRY_PATH.test(arg));
     const attached = args.map(arg => /^-[^:]*:(.+)$/.exec(arg)).find(match => match !== null && REGISTRY_PATH.test(match[1]));
     const targetText = direct ?? attached?.[1];
-    if (!targetText) return null; // Filesystem-provider property writes stay on the unchanged allow path.
-    if (/^(?:hkcu|hkey_current_user):/i.test(targetText)) {
-      return warn("windows_config_registry", "HKCU registry change via Set-ItemProperty; export the key first so it can be reverted by re-importing the exported file", displayWords(targetText));
+    if (!targetText) return null;
+    if (/^(?:(?:hkcu|hkey_current_user):|(?:microsoft\.powershell\.core\\)?registry::hkey_current_user)/i.test(targetText)) {
+      return warn("windows_config_registry", `registry change via ${exe} writes or removes HKCU state; export the key first (reg export) so it can be reverted by re-importing`, displayWords(targetText));
     }
-    return requireApproval("windows_config_registry", "machine-wide or unknown-hive registry mutation via Set-ItemProperty affects every user; export the key first and confirm the exact hive path before approving", displayWords(targetText));
+    return requireApproval("windows_config_registry", `machine-wide or unknown-hive registry mutation via ${exe} affects every user; export the key first and confirm the exact hive path before approving`, displayWords(targetText));
   }
   // Ordinary services and processes execute with a warning; security-state
   // mutations and unenumerable targets ask (2026-12-23 tier decision).
   if (exe === "taskkill") {
     const targets: string[] = [];
     for (let i = 0; i < args.length; i++) {
-      const attached = /^\/(?:pid|im)(?::\s*(.+))?$/i.exec(args[i]);
+      const attached = /^\/{1,2}(?:pid|im)(?::\s*(.+))?$/i.exec(args[i]);
       if (attached) {
         if (attached[1] !== undefined) targets.push(attached[1]);
         else if (args[i + 1] !== undefined) targets.push(args[++i]);
       }
-      if (/^\/fi(?:\s|:|$)/i.test(args[i])) return requireApproval("unresolved_target", "taskkill filters select an unenumerable process set; enumerate the exact process ids or image names first");
+      if (/^\/{1,2}fi(?:\s|:|$)/i.test(args[i])) return requireApproval("unresolved_target", "taskkill filters select an unenumerable process set; enumerate the exact process ids or image names first");
     }
     if (dynamicArg) return requireApproval("unresolved_target", "taskkill with a dynamic target cannot be classified; submit the exact literal image name or pid");
     if (targets.length === 0) return null;
@@ -759,25 +797,82 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       return warn("system_administration", `stops systemd unit ${unit}; start it again to restore`, displayWords(unit));
     }
   }
-  if (dialect === "ps" && /^(?:add|set)-mppreference$/.test(exe)) {
-    return requireApproval("security_state", "Defender policy mutation (exclusions/preferences) weakens malware protection until reverted; verify the exclusion scope before approving");
+  // wsl.exe runs for real under native bash: unregistering deletes a
+  // distribution's entire filesystem and terminating ends its processes.
+  if (exe === "wsl") {
+    const wslVerb = args.findIndex(arg => /^--(?:unregister|terminate)$/i.test(arg));
+    if (wslVerb !== -1) {
+      const distro = args[wslVerb + 1];
+      const named = distro !== undefined && !distro.startsWith("-");
+      return /^--unregister$/i.test(args[wslVerb])
+        ? requireApproval("system_administration", `unregisters the WSL distribution${named ? ` ${distro}` : ""} and deletes its entire filesystem; verify the distribution name before approving`, displayWords(...(named ? [distro] : ["WSL distribution"])))
+        : warn("system_administration", `terminates the running WSL distribution${named ? ` ${distro}` : ""}; every process inside it ends`, displayWords(...(named ? [distro] : ["WSL distribution"])));
+    }
+  }
+  if (/^(?:add|set|remove)-mppreference$/.test(exe)) {
+    return requireApproval("security_state", `${exe === "remove-mppreference" ? "removing configured Defender policy state (exclusions, rules, preferences) weakens malware protection" : "Defender policy mutation (exclusions/preferences) weakens malware protection"} until reverted; verify the exclusion scope before approving`, displayWords("Windows Defender policy"));
+  }
+  // An elevated process start runs outside this inspection entirely, so the
+  // UAC-elevating spelling asks; ordinary Start-Process launches stay allowed.
+  if (exe === "start-process") {
+    for (let i = 0; i < args.length; i++) {
+      const attached = /^-verb:(.+)$/i.exec(args[i]);
+      if (attached && /^runas$/i.test(attached[1].trim())) {
+        return requireApproval("system_administration", "Start-Process -Verb RunAs requests an elevated (UAC) process; the elevated command line runs outside this inspection, so verify the exact payload before approving");
+      }
+      if (/^-verb$/i.test(args[i]) && /^runas$/i.test((args[i + 1] ?? "").trim())) {
+        return requireApproval("system_administration", "Start-Process -Verb RunAs requests an elevated (UAC) process; the elevated command line runs outside this inspection, so verify the exact payload before approving");
+      }
+    }
+  }
+  if (exe === "set-executionpolicy") {
+    if (dynamicArg) return requireApproval("unresolved_target", "Set-ExecutionPolicy with a dynamic policy or scope; submit the exact literal policy name and scope");
+    return requireApproval("security_state", "changes the PowerShell script execution trust policy; a weaker policy such as Bypass or Unrestricted lets unsigned scripts run on this machine; record the current policy and scope (Get-ExecutionPolicy -List) first so it can be restored", displayWords(...args.filter(arg => !arg.startsWith("-"))));
+  }
+  // Scheduled tasks persist beyond the session and can auto-run at logon or
+  // boot without a further confirmation, so registration changes ask like the
+  // other persistent-state mutations (reg import, setx /M); running or
+  // stopping an already-registered task executes with a warning, like taskkill.
+  if (exe === "schtasks") {
+    // schtasks verbs are slash-switches (/create); Git Bash also passes the
+    // documented doubled-slash spelling through as a single slash at spawn, so
+    // both shapes are recognized.
+    const verb = args[0]?.toLowerCase().replace(/^\/{1,2}/, "");
+    if (verb === "create" || verb === "delete" || verb === "change") {
+      const task = schtasksTaskName(args);
+      if (dynamicArg || !task) return requireApproval("unresolved_target", `scheduled task ${verb} with an unresolved task name; submit the exact literal /tn task name`);
+      return requireApproval("system_administration", `${verb === "create" ? "creates" : verb === "delete" ? "deletes" : "modifies"} the scheduled task ${task}; the definition persists and can run automatically at logon or boot, so verify the task and its trigger before approving`, displayWords(task));
+    }
+    if (verb === "run" || verb === "end") {
+      const task = schtasksTaskName(args);
+      if (dynamicArg || !task) return requireApproval("unresolved_target", `scheduled task ${verb} with an unresolved task name; submit the exact literal /tn task name`);
+      return warn("system_administration", `${verb === "run" ? "runs" : "stops"} the scheduled task ${task} now; the task's own definition determines what executes`, displayWords(task));
+    }
+  }
+  if (exe === "register-scheduledtask" || exe === "unregister-scheduledtask") {
+    const candidates = psParameterTargets(args, ["-taskname", "-taskpath"]);
+    if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe === "register-scheduledtask" ? "task registration" : "task deletion"} with an unresolved task name; submit the exact literal task name`);
+    return requireApproval("system_administration", `${exe === "register-scheduledtask" ? "registers a scheduled task" : "deletes the scheduled task registration"} (${candidates.join(", ")}); the definition persists and can run automatically at logon or boot, so verify the task and its trigger before approving`, displayWords(...candidates));
+  }
+  if (exe === "start-scheduledtask" || exe === "stop-scheduledtask") {
+    const candidates = psParameterTargets(args, ["-taskname", "-taskpath"]);
+    if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe === "start-scheduledtask" ? "task start" : "task stop"} with an unresolved task name; submit the exact literal task name`);
+    return warn("system_administration", `${exe === "start-scheduledtask" ? "runs" : "stops"} the scheduled task ${candidates.join(", ")} now; the task's own definition determines what executes`, displayWords(...candidates));
   }
   // PowerShell-native service/process equivalents of the sc/net/taskkill
   // rules above; the same security-state check applies to the same targets.
   // Named parameters may precede positionals (`Set-Service -StartupType
   // Disabled WinDefend`), so collect -Name/-DisplayName values AND every bare
   // positional and test each candidate against the security list.
-  if (dialect === "ps" && /^(?:stop|set)-service$/.test(exe)) {
+  if (/^(?:stop|set|restart|suspend|resume)-service$/.test(exe)) {
     const candidates = psParameterTargets(args, ["-name", "-displayname", "-servicename"]);
     if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe} with an unresolved service name; submit the exact literal service name`);
     if (candidates.some(service => WINDOWS_SECURITY_SERVICES.test(service))) {
-      return requireApproval("security_state", `${exe === "stop-service" ? "stops" : "reconfigures"} a security service (${candidates.join(", ")}); the change persists until reverted, so verify the service name before approving`, displayWords(...candidates));
+      return requireApproval("security_state", `${serviceVerbLabel(exe)} a security service (${candidates.join(", ")}); the change persists until reverted, so verify the service name before approving`, displayWords(...candidates));
     }
-    return exe === "stop-service"
-      ? warn("system_administration", `stops service ${candidates.join(", ")}; start it again to restore`, displayWords(...candidates))
-      : warn("system_administration", `changes the configuration of service ${candidates.join(", ")}; re-run Set-Service with the previous value to revert`, displayWords(...candidates));
+    return warn("system_administration", `${serviceVerbLabel(exe)} service ${candidates.join(", ")}; ${exe === "set-service" ? "re-run Set-Service with the previous value to revert" : "start it again to restore"}`, displayWords(...candidates));
   }
-  if (dialect === "ps" && exe === "stop-process") {
+  if (exe === "stop-process") {
     const targets = psParameterTargets(args, ["-name", "-id"]).map(target => target.replace(/\.exe$/i, ""));
     if (dynamicArg) return requireApproval("unresolved_target", "process stop with a dynamic target cannot be classified; submit the exact literal process name or id");
     if (targets.length === 0) return null;
@@ -788,7 +883,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
   }
   // Machine power state: restarting or shutting down the host ends every
   // session on it, including this server's.
-  if (exe === "shutdown" || (dialect === "ps" && /^(?:stop|restart)-computer$/.test(exe))) {
+  if (exe === "shutdown" || /^(?:stop|restart)-computer$/.test(exe)) {
     return requireApproval("system_administration", "shuts down or restarts this machine; every running session ends, including this server — confirm no unsaved work is pending before approving");
   }
   return null;

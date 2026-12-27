@@ -263,7 +263,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   if (argv.some(word => word.dynamic)) findings.add("dynamic_arguments");
   if (/^(?:node|nodejs|python(?:[23](?:\.\d+)?)?|py|ruby|perl|deno|bun|tsx)$/.test(exe) ||
       (["npm", "pnpm", "yarn", "bun"].includes(exe) && ["run", "run-script", "test", "exec", "dlx"].includes(args[0]))) findings.add("custom_script");
-  if (["systemctl", "service", "sc", "net", "reg", "get-service", "get-process", "tasklist", "taskkill", "wsl"].includes(exe)) findings.add("system_utility");
+  if (["systemctl", "service", "sc", "net", "reg", "schtasks", "get-service", "set-service", "restart-service", "suspend-service", "resume-service", "start-service", "stop-service", "get-process", "stop-process", "tasklist", "taskkill", "stop-computer", "restart-computer", "set-executionpolicy", "start-process", "register-scheduledtask", "unregister-scheduledtask", "start-scheduledtask", "stop-scheduledtask", "set-itemproperty", "new-itemproperty", "remove-itemproperty", "set-item", "new-item", "add-mppreference", "set-mppreference", "remove-mppreference", "wsl"].includes(exe)) findings.add("system_utility");
   // xargs appends unenumerable stdin items to the removal operands, so the
   // target set is never statically bounded when xargs wraps a removal.
   if (removal.has(exe)) {
@@ -280,6 +280,35 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     if (argv.length < 2) deny("missing WSL command payload");
     nestedInspection++;
     try { inspectWords(findings, argv.slice(1), depth + 1, "sh", []); } finally { nestedInspection--; }
+  } else if (exe === "wsl") {
+    // The default form hands everything after WSL's own global options to the
+    // WSL default shell, and wsl.exe runs for real under native bash — the
+    // same live-execution shape as -e/--exec, so the payload gets the same
+    // nested inspection (2026-12-27 audit round 3). `--` ends WSL's options;
+    // value-taking options consume their next token; a `~` operand is a
+    // start-in-directory directive, not a command; --system enters the
+    // system distro (a switch, not a value consumer). When no payload
+    // remains, the form launches an interactive WSL shell — an opaque
+    // execution surface that hard-denies like every other opaque nesting.
+    const wslValueOptions = new Set(["--cd", "-d", "--distribution", "-u", "--user", "--shell-type"]);
+    const wslManagementSwitches = new Set(["--list", "--list-online", "--running", "--status", "--version", "--help"]);
+    let index = 0;
+    let interactiveOnly = args.length === 0;
+    while (index < args.length) {
+      const arg = args[index].toLowerCase();
+      if (arg === "--") { index++; break; }
+      if (wslValueOptions.has(arg)) { index += 2; interactiveOnly = true; continue; }
+      if (arg === "~" || arg.startsWith("~/")) { index++; interactiveOnly = true; continue; }
+      if (wslManagementSwitches.has(arg)) { index++; continue; }
+      if (arg.startsWith("-")) { index++; interactiveOnly = arg === "--system"; continue; }
+      break;
+    }
+    if (index >= args.length) {
+      if (interactiveOnly) deny("opaque interactive WSL shell");
+    } else {
+      nestedInspection++;
+      try { inspectWords(findings, argv.slice(index), depth + 1, "sh", []); } finally { nestedInspection--; }
+    }
   }
   inspectDestructiveUtility(exe, argv, findings);
   if (dialect === "ps" && variableMutators.has(exe)) inspectVariableMutation(argv);

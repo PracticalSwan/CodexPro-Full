@@ -373,6 +373,105 @@ expectWarn(psFull, 'Stop-Service spooler -Force', 'system_administration');
 expectApproval(psFull, 'Stop-Process -Name notepad, winlogon', 'security_state');
 expectApproval(psFull, 'Stop-Process winlogon', 'security_state');
 expectWarn(psFull, 'Stop-Process -Id 4124', 'system_administration');
+
+// --- PowerShell cmdlet parity under the sh dialect (2026-12-27 audit round 3) --
+// Classification is spelling-invariant: the bare cmdlet text arrives as sh
+// under the native-bash runtime (and exits 127 there), but the same text is
+// fully executable when the runtime dialect is PowerShell or the payload rides
+// `powershell -Command`, so every cmdlet rule must fire regardless of the
+// arrival dialect. The round-3 report caught `Stop-Service -Name WinDefend`
+// classifying allow/none bare while the wrapped form asked.
+expectWarn(full, 'Stop-Service spooler', 'system_administration');
+expectApproval(full, 'Stop-Service WinDefend', 'security_state');
+expectApproval(full, 'Stop-Service -Name WinDefend', 'security_state');
+expectWarn(full, 'Set-Service spooler -StartupType disabled', 'system_administration');
+expectApproval(full, 'Set-Service -StartupType Disabled WinDefend', 'security_state');
+expectApproval(full, 'Stop-Service -Name:WinDefend', 'security_state');
+expectWarn(full, 'Stop-Process -Id 4124', 'system_administration');
+expectApproval(full, 'Stop-Process -Name winlogon', 'security_state');
+expectApproval(full, 'Stop-Computer -Force', 'system_administration');
+expectApproval(full, 'Restart-Computer', 'system_administration');
+expectApproval(full, 'Add-MpPreference -ExclusionPath C:\\temp', 'security_state');
+// The Defender rule asks unconditionally — dynamic tokens cannot downgrade it.
+expectApproval(full, 'Set-MpPreference -DisableRealtimeMonitoring $true', 'security_state');
+expectApproval(psFull, 'Set-MpPreference -DisableRealtimeMonitoring $true', 'security_state');
+expectWarn(full, 'Set-ItemProperty -Path HKCU:\\Software\\Demo -Name Flag -Value 1', 'windows_config_registry');
+expectApproval(full, 'Set-ItemProperty -Path HKLM:\\Software\\Demo -Name Flag -Value 1', 'windows_config_registry');
+expectAllow(full, 'Set-ItemProperty -Path notes.txt -Name IsReadOnly -Value $true');
+// Remove-Item on a registry drive is the registry-provider counterpart of
+// `reg delete` — it tiers exactly like one instead of resolving as a mangled
+// file path: HKCU warns, machine-wide or unknown hives ask.
+expectWarn(full, 'Remove-Item HKCU:\\Software\\Demo', 'windows_config_registry');
+expectWarn(psFull, 'Remove-Item HKCU:\\Software\\Demo', 'windows_config_registry');
+expectApproval(psFull, 'ri HKLM:\\Software\\Demo', 'windows_config_registry');
+// The whole registry-provider write family tiers like its reg.exe counterpart.
+expectWarn(full, 'New-Item HKCU:\\Software\\Demo', 'windows_config_registry');
+expectApproval(full, 'New-Item HKLM:\\Software\\Demo', 'windows_config_registry');
+expectAllow(full, 'New-Item notes-dir -ItemType Directory');
+expectWarn(full, 'Set-Item HKCU:\\Software\\Demo -Value 1', 'windows_config_registry');
+expectWarn(full, 'Remove-ItemProperty -Path HKCU:\\Software\\Demo -Name Flag', 'windows_config_registry');
+expectApproval(full, 'Remove-ItemProperty -Path HKLM:\\Software\\Demo -Name Flag', 'windows_config_registry');
+expectApproval(full, 'New-ItemProperty -Path HKLM:\\Software\\Demo -Name Flag -Value 1', 'windows_config_registry');
+// Provider-qualified spelling reaches the same registry rules (quoted, as the
+// shell requires: unquoted backslashes are escape-stripped by bash itself).
+expectApproval(full, `Set-ItemProperty -Path 'Registry::HKEY_LOCAL_MACHINE\\Software\\Demo' -Name Flag -Value 1`, 'windows_config_registry');
+// Set-ExecutionPolicy weakens script execution trust in every dialect.
+expectApproval(full, 'Set-ExecutionPolicy Bypass -Scope Process', 'security_state');
+expectApproval(psFull, 'Set-ExecutionPolicy Bypass -Scope LocalMachine', 'security_state');
+// Scheduled tasks persist and can auto-run at logon or boot: registration
+// changes ask, running or stopping an existing task warns like taskkill.
+expectApproval(full, 'schtasks /create /tn CodexProbe /tr cmd', 'system_administration');
+expectApproval(full, 'schtasks /delete /tn CodexProbe /f', 'system_administration');
+expectApproval(full, 'schtasks /change /tn CodexProbe /enable', 'system_administration');
+expectWarn(full, 'schtasks /run /tn CodexProbe', 'system_administration');
+expectWarn(psFull, 'schtasks /run /tn CodexProbe', 'system_administration');
+expectAllow(full, 'schtasks /query /tn CodexProbe');
+expectApproval(full, 'schtasks /create', 'unresolved_target');
+// The documented Git Bash doubled-slash spelling reaches the same rules (MSYS
+// converts //x to /x at spawn; recognizing only single slashes would bypass).
+expectApproval(full, 'schtasks //create //tn CodexProbe //tr cmd', 'system_administration');
+expectWarn(full, 'schtasks //run //tn CodexProbe', 'system_administration');
+expectWarn(full, 'taskkill //IM notepad.exe', 'system_administration');
+expectApproval(full, 'taskkill //IM svchost.exe', 'security_state');
+// Registry-drive removal operands bind as display words, never as filesystem
+// paths (a path-bound registry word would make approval creation refuse).
+const regRemovalAffected = classifyCommand('ri HKLM:\\Software\\Demo', 'sh', workspace, full);
+assert.ok(regRemovalAffected.affected.every(entry => entry.binding === 'display'), 'registry removal targets bind as display words');
+expectApproval(full, 'Register-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectApproval(full, 'Unregister-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectWarn(full, 'Start-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectApproval(full, 'Unregister-ScheduledTask -TaskName "$task"', 'unresolved_target');
+expectApproval(full, 'powershell -Command "Register-ScheduledTask -TaskName CodexProbe"', 'system_administration');
+// Remaining service verbs and security families (parity sweep, round 3).
+expectWarn(full, 'Restart-Service spooler', 'system_administration');
+expectWarn(full, 'Suspend-Service spooler', 'system_administration');
+expectWarn(full, 'Resume-Service spooler', 'system_administration');
+expectApproval(full, 'Stop-Service -Name mpssvc', 'security_state');
+expectApproval(full, 'Remove-MpPreference -ExclusionPath C:\\temp', 'security_state');
+// An elevated (UAC) process start runs outside inspection; ordinary starts stay allowed.
+expectApproval(full, 'Start-Process powershell -Verb RunAs', 'system_administration');
+expectApproval(full, 'Start-Process cmd -Verb runas -WindowStyle Hidden', 'system_administration');
+expectAllow(full, 'Start-Process notepad');
+// The WSL default form executes its payload for real under native bash, so it
+// nests like -e/--exec; management-only forms stay allowed and bare `wsl`
+// (interactive shell) is an opaque surface.
+expectHardDeny(full, 'wsl rm -rf build');
+expectHardDeny(full, 'wsl -d Ubuntu -- rm -rf build');
+expectAllow(full, 'wsl --list');
+expectAllow(full, 'wsl --status');
+expectAllow(full, 'wsl --list --verbose');
+// Option-only and `~` forms launch the interactive WSL shell — an opaque
+// execution surface that hard-denies like every other opaque nesting.
+expectHardDeny(full, 'wsl');
+expectHardDeny(full, 'wsl -d Ubuntu');
+expectHardDeny(full, 'wsl --cd /tmp');
+expectHardDeny(full, 'wsl ~');
+// --system alone enters the system distro interactively; with a payload it nests.
+expectHardDeny(full, 'wsl --system');
+expectAllow(full, 'wsl --system cat /etc/hostname');
+// Destructive WSL management verbs tier explicitly.
+expectApproval(full, 'wsl --unregister Ubuntu', 'system_administration');
+expectWarn(full, 'wsl --terminate Ubuntu', 'system_administration');
 // reg copy follows the more severe side of the copy.
 expectApproval(full, 'reg copy "HKCU\\Software\\Demo" "HKLM\\Software\\Demo2"', 'windows_config_registry');
 expectWarn(full, 'reg copy "HKCU\\Software\\Demo" "HKCU\\Software\\Demo2"', 'windows_config_registry');
