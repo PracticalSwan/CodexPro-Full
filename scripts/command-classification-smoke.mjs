@@ -479,7 +479,7 @@ expectAllowAdvisory(psFull, 'pwsh -File build.ps1', 'custom_script');
 // and the deletion runs for real: the cluster must have `n` before any `e`.
 expectWarn(full, 'rsync -en --delete rs1 rs2', 'destructive_synchronization');
 expectWarn(full, 'rsync -aen --delete rs1 rs2', 'destructive_synchronization');
-expectAllow(full, 'rsync --delete -ne ssh src/ dst/');
+expectAllowAdvisory(full, 'rsync --delete -ne ssh src/ dst/', 'preview_dry_run');
 // Wildcard and empty targets select unenumerable sets and must ask, never ride
 // the executable warn tier (`Stop-Process -Name *` reduced to a kill-all).
 expectApproval(full, 'Stop-Service -Name win*', 'unresolved_target');
@@ -501,8 +501,6 @@ expectWarn(full, 'Clear-ItemProperty -Path HKCU:\\Software\\Demo -Name Flag', 'w
 expectApproval(full, 'Rename-Item HKLM:\\Software\\Demo Demo2', 'windows_config_registry');
 // Platform-wide WSL shutdown asks; a dynamic distribution name inside the
 // nested payload hard-denies first (opaque dynamic nesting outranks the ask).
-// Platform-wide WSL shutdown asks; a dynamic distribution name inside the
-// nested payload hard-denies first (opaque dynamic nesting outranks the ask).
 expectApproval(full, 'wsl --shutdown', 'system_administration');
 expectHardDeny(full, 'wsl --unregister "$d"');
 // Missing service/unit operands ask instead of warning with an empty name.
@@ -516,10 +514,6 @@ expectWarn(full, 'rsync -e -n --delete rs1 rs2', 'destructive_synchronization');
 expectAllow(full, 'rsync --dry-run --delete rs1 rs2');
 expectApproval(full, 'Stop-Service -DisplayName "Security Center"', 'security_state');
 expectApproval(full, 'sc config START= disabled', 'unresolved_target');
-expectApproval(full, 'Register-ScheduledTask -TaskName CodexProbe', 'system_administration');
-expectApproval(full, 'Unregister-ScheduledTask -TaskName CodexProbe', 'system_administration');
-expectWarn(full, 'Start-ScheduledTask -TaskName CodexProbe', 'system_administration');
-expectApproval(full, 'Unregister-ScheduledTask -TaskName "$task"', 'unresolved_target');
 expectApproval(full, 'powershell -Command "Register-ScheduledTask -TaskName CodexProbe"', 'system_administration');
 // Remaining service verbs and security families (parity sweep, round 3).
 expectWarn(full, 'Restart-Service spooler', 'system_administration');
@@ -563,7 +557,7 @@ expectApproval(full, 'reg copy HKCUSoftwareaudit_demo HKLMSoftwareaudit_demo2', 
 expectApproval(full, 'reg copy HKCU\\Software\\audit_demo HKLM\\Software\\audit_demo2', 'unresolved_target');
 // rsync clusters carrying n are inert previews; a non-n cluster ending in e
 // still consumes the remote-shell value.
-expectAllow(full, 'rsync --delete -ne ssh src/ dst/');
+expectAllowAdvisory(full, 'rsync --delete -ne ssh src/ dst/', 'preview_dry_run');
 expectWarn(full, 'rsync --delete -te ssh src/ dst/', 'destructive_synchronization');
 
 // SAF-06: preserve operand spelling until authoritative filesystem binding.

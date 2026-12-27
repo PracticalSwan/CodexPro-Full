@@ -101,13 +101,17 @@ function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<Advi
   const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
   // The dry-run scan mirrors getopt value binding: a cluster whose `n` follows
-  // an `e` is a remote-shell value, and the token after a cluster ending in `e`
-  // is that value too — neither is a dry-run flag (release review F1 and its
-  // round-2 separate-token sibling: `rsync -e -n --delete src dst` deletes).
+  // an `e` is a remote-shell value (`-en` = `-e n`), and the token after a
+  // cluster ENDING in `e` is that value too (`-e -n` or `-ne ssh` — the `n`
+  // flag in `-ne` is processed first, then `e` consumes `ssh`). The cluster
+  // test runs first because a dry-run cluster like `-ne` both carries the `n`
+  // flag and ends in `e`; the e-skip then only applies to clusters without a
+  // leading `n` (release review F1 + round-3 F3-1).
   let rsyncDryRun = false;
   for (let i = 0; i < options.length; i++) {
+    if (rsyncDryRunCluster(options[i])) { rsyncDryRun = true; break; }
     if (/^-[a-z]*e$/.test(options[i])) { i++; continue; }
-    if (options[i] === "--dry-run" || options[i].startsWith("--dry-run=") || rsyncDryRunCluster(options[i])) { rsyncDryRun = true; break; }
+    if (options[i] === "--dry-run" || options[i].startsWith("--dry-run=")) { rsyncDryRun = true; break; }
   }
   if (exe === "rsync" && rsyncDryRun) {
     // A recognized dry-run performs no synchronization: advisory, not denial.
