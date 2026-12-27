@@ -343,7 +343,9 @@ expectApproval(full, 'git reset && git push --force origin main', 'git_maintenan
 // --- 2026-12-26 audit: machine-wide mutation verbs previously fell through to a silent allow
 expectApproval(full, 'reg import tweaks.reg', 'windows_config_registry');
 expectApproval(full, 'reg restore "HKLM\\Software\\Demo" backup.hiv', 'windows_config_registry');
-expectWarn(full, 'reg restore "HKCU\\Software\\Demo" backup.hiv', 'windows_config_registry');
+// Hive-file application asks for every hive (the import semantics), not only
+// machine-wide ones.
+expectApproval(full, 'reg restore "HKCU\\Software\\Demo" backup.hiv', 'windows_config_registry');
 expectAllow(full, 'reg save "HKLM\\Software\\Demo" backup.hiv'); // backup operation stays non-mutating
 expectWarn(full, 'sc stop spooler', 'system_administration');
 expectApproval(full, 'sc stop WinDefend', 'security_state');
@@ -471,6 +473,42 @@ expectApproval(full, 'powershell -Command "sc config wuauserv start= disabled"',
 // protection; the honest statement is the advisory.
 expectAllowAdvisory(full, 'powershell -File build.ps1', 'custom_script');
 expectAllowAdvisory(psFull, 'pwsh -File build.ps1', 'custom_script');
+
+// --- Release-review round 1 fixes (2026-12-28) --------------------------------
+// rsync `-en` binds `n` as the -e remote-shell value, so dry-run is NOT active
+// and the deletion runs for real: the cluster must have `n` before any `e`.
+expectWarn(full, 'rsync -en --delete rs1 rs2', 'destructive_synchronization');
+expectWarn(full, 'rsync -aen --delete rs1 rs2', 'destructive_synchronization');
+expectAllow(full, 'rsync --delete -ne ssh src/ dst/');
+// Wildcard and empty targets select unenumerable sets and must ask, never ride
+// the executable warn tier (`Stop-Process -Name *` reduced to a kill-all).
+expectApproval(full, 'Stop-Service -Name win*', 'unresolved_target');
+expectApproval(full, 'Stop-Process -Name *', 'unresolved_target');
+expectApproval(full, 'taskkill /IM *', 'unresolved_target');
+// Display-name spellings of security services reach the security tier.
+expectApproval(full, 'Stop-Service -DisplayName "Windows Defender Antivirus Service"', 'security_state');
+expectWarn(full, 'Stop-Service -DisplayName "Windows Update"', 'system_administration');
+// Conservative prefix coverage for the UAC-elevation ask.
+expectApproval(full, 'Start-Process notepad -v RunAs', 'system_administration');
+// -WhatIf only downgrades the PowerShell cmdlets that implement it.
+expectApproval(full, 'diskpart -whatif /s evil.txt', 'storage_destruction');
+expectAllowAdvisory(full, 'Clear-RecycleBin -WhatIf', 'preview_dry_run');
+// Persistence-class scheduled-task siblings and registry-provider siblings.
+expectApproval(full, 'Set-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectApproval(full, 'Enable-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectWarn(full, 'Disable-ScheduledTask -TaskName CodexProbe', 'system_administration');
+expectWarn(full, 'Clear-ItemProperty -Path HKCU:\\Software\\Demo -Name Flag', 'windows_config_registry');
+expectApproval(full, 'Rename-Item HKLM:\\Software\\Demo Demo2', 'windows_config_registry');
+// Platform-wide WSL shutdown asks; a dynamic distribution name inside the
+// nested payload hard-denies first (opaque dynamic nesting outranks the ask).
+expectApproval(full, 'wsl --shutdown', 'system_administration');
+expectHardDeny(full, 'wsl --unregister "$d"');
+// reg restore/load apply a hive file's contents — the import semantics ask.
+expectApproval(full, 'reg restore "HKCU\\Software\\Demo" backup.hiv', 'windows_config_registry');
+// Missing service/unit operands ask instead of warning with an empty name.
+expectApproval(full, 'sc stop', 'unresolved_target');
+expectApproval(full, 'sc config start= disabled', 'unresolved_target');
+expectApproval(full, 'net stop', 'unresolved_target');
 expectApproval(full, 'Register-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectApproval(full, 'Unregister-ScheduledTask -TaskName CodexProbe', 'system_administration');
 expectWarn(full, 'Start-ScheduledTask -TaskName CodexProbe', 'system_administration');

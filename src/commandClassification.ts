@@ -643,6 +643,13 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       const root = keyName.split(/[\\/]/)[0] ?? "";
       if (!keyName || dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "registry mutation with an unresolved root key; resolve the literal hive name first");
       if (/^\\\\/.test(keyName)) return requireApproval("windows_config_registry", "remote-registry mutation targets a machine outside this one; verify the intended host and hive before approving", displayWords(keyName));
+      // reg restore and reg load apply the contents of a hive file to the key —
+      // the same import semantics that make `reg import` ask — so they ask for
+      // every hive instead of riding the value-change warning (release review
+      // F7, 2026-12-28).
+      if ((verb === "restore" || verb === "load") && /^(?:hkcu|hkey_current_user)$/i.test(root)) {
+        return requireApproval("windows_config_registry", `registry ${verb} applies the contents of a hive file to an HKCU key; review the file's contents and export the affected key before approving`, displayWords(keyName));
+      }
       if (/^(?:hkcu|hkey_current_user)$/i.test(root)) {
         return warn("windows_config_registry", "HKCU registry change; export the key first (reg export) so it can be reverted by re-importing the exported file", displayWords(keyName));
       }
@@ -703,7 +710,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
   // Registry-provider writes and deletions tier exactly like their reg.exe
   // counterparts: HKCU warns, machine-wide or unknown hives ask. Filesystem
   // paths return null and stay on the unchanged allow path.
-  if (["set-itemproperty", "sp", "new-itemproperty", "np", "remove-itemproperty", "rp", "set-item", "si", "new-item", "ni", "remove-item", "ri"].includes(exe)) {
+  if (["set-itemproperty", "sp", "new-itemproperty", "np", "remove-itemproperty", "rp", "clear-itemproperty", "clp", "set-item", "si", "new-item", "ni", "remove-item", "ri", "rename-item", "rni", "move-item", "mi"].includes(exe)) {
     const direct = args.find(arg => REGISTRY_PATH.test(arg));
     const attached = args.map(arg => /^-[^:]*:(.+)$/.exec(arg)).find(match => match !== null && REGISTRY_PATH.test(match[1]));
     const targetText = direct ?? attached?.[1];
@@ -727,6 +734,9 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     }
     if (dynamicArg) return requireApproval("unresolved_target", "taskkill with a dynamic target cannot be classified; submit the exact literal image name or pid");
     if (targets.length === 0) return null;
+    if (targets.some(target => /[*?]/.test(target))) {
+      return requireApproval("unresolved_target", "wildcard image names select an unenumerable process set; enumerate the exact image names or pids first");
+    }
     if (targets.some(target => WINDOWS_SYSTEM_IMAGES.test(target.replace(/^\*$/, "")))) {
       return requireApproval("security_state", `terminates a system-critical process (${targets.join(", ")}); termination can crash or destabilize Windows and lose session state, so verify the image name before approving`, displayWords(...targets));
     }
@@ -736,7 +746,10 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     const verb = args[0]?.toLowerCase();
     if (verb === "config") {
       const service = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service configuration with an unresolved service name; submit the exact literal service name");
+      // sc config parameters are `key= value` shapes (start=, type=, binpath=),
+      // so a parameter token in the service position means the service name is
+      // missing — it can never contain `=`.
+      if (dynamicArg || !service || /^[a-z]+=/.test(service) || argv[1]?.dynamic) return requireApproval("unresolved_target", "service configuration with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `reconfigures a security service (${service}); disabling protection persists until reverted, so verify the service name before approving`, displayWords(service));
       }
@@ -747,7 +760,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     }
     if (verb === "stop") {
       const service = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service stop with an unresolved service name; submit the exact literal service name");
+      if (dynamicArg || !service || argv[1]?.dynamic) return requireApproval("unresolved_target", "service stop with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `stops a security service (${service}); protection stays off until the service starts again, so verify the service name before approving`, displayWords(service));
       }
@@ -755,7 +768,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     }
     if (verb === "delete") {
       const service = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service deletion with an unresolved service name; submit the exact literal service name");
+      if (dynamicArg || !service || argv[1]?.dynamic) return requireApproval("unresolved_target", "service deletion with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `deletes a security service registration (${service}); removing protection persists until the service is recreated, so verify the service name before approving`, displayWords(service));
       }
@@ -763,7 +776,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     }
     if (verb === "sdset") {
       const service = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service security-descriptor mutation with an unresolved service name; submit the exact literal service name and SDDL string");
+      if (dynamicArg || !service || argv[1]?.dynamic) return requireApproval("unresolved_target", "service security-descriptor mutation with an unresolved service name; submit the exact literal service name and SDDL string");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `changes the security descriptor of a security service (${service}); access control persists until reverted, so verify the service name and SDDL before approving`, displayWords(service));
       }
@@ -774,7 +787,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     const verb = args[0]?.toLowerCase();
     if (verb === "stop") {
       const service = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service stop with an unresolved service name; submit the exact literal service name");
+      if (dynamicArg || !service || argv[1]?.dynamic) return requireApproval("unresolved_target", "service stop with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `stops a security service (${service}); protection stays off until the service starts again, so verify the service name before approving`, displayWords(service));
       }
@@ -782,7 +795,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     }
     if (verb === "pause" || verb === "continue") {
       const service = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "service pause/resume with an unresolved service name; submit the exact literal service name");
+      if (dynamicArg || !service || argv[1]?.dynamic) return requireApproval("unresolved_target", "service pause/resume with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `pauses or suspends a security service (${service}); protection is degraded while paused, so verify the service name before approving`, displayWords(service));
       }
@@ -793,7 +806,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     const verb = args[0]?.toLowerCase();
     if (verb === "restart") {
       const unit = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "systemctl with an unresolved unit name; submit the exact literal unit name");
+      if (dynamicArg || !unit || argv[1]?.dynamic) return requireApproval("unresolved_target", "systemctl with an unresolved unit name; submit the exact literal unit name");
       if (LINUX_SECURITY_UNITS.test(unit)) {
         return requireApproval("security_state", `restarting a security unit (${unit}) can leave the system unprotected while it is down; verify the unit name before approving`, displayWords(unit));
       }
@@ -801,7 +814,7 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     }
     if (verb === "stop") {
       const unit = args[1] ?? "";
-      if (dynamicArg || argv[1]?.dynamic) return requireApproval("unresolved_target", "systemctl stop with an unresolved unit name; submit the exact literal unit name");
+      if (dynamicArg || !unit || argv[1]?.dynamic) return requireApproval("unresolved_target", "systemctl stop with an unresolved unit name; submit the exact literal unit name");
       if (LINUX_SECURITY_UNITS.test(unit)) {
         return requireApproval("security_state", `stopping a security unit (${unit}) leaves the system unprotected until it starts again; verify the unit name before approving`, displayWords(unit));
       }
@@ -809,8 +822,15 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     }
   }
   // wsl.exe runs for real under native bash: unregistering deletes a
-  // distribution's entire filesystem and terminating ends its processes.
+  // distribution's entire filesystem, terminating ends its processes, and a
+  // platform shutdown ends every distribution plus the lightweight VM.
   if (exe === "wsl") {
+    if (dynamicArg && args.some(arg => /^--(?:unregister|terminate)$/i.test(arg))) {
+      return requireApproval("unresolved_target", "WSL management command with a dynamic distribution name; submit the exact literal name");
+    }
+    if (args.some(arg => /^--shutdown$/i.test(arg))) {
+      return requireApproval("system_administration", "shuts down the entire WSL platform, terminating every distribution and the lightweight VM; confirm no work is running inside any distribution before approving");
+    }
     const wslVerb = args.findIndex(arg => /^--(?:unregister|terminate)$/i.test(arg));
     if (wslVerb !== -1) {
       const distro = args[wslVerb + 1];
@@ -825,13 +845,20 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
   }
   // An elevated process start runs outside this inspection entirely, so the
   // UAC-elevating spelling asks; ordinary Start-Process launches stay allowed.
+  // Prefix abbreviations are covered conservatively: the exact prefix-binding
+  // rules differ between hosts, and the only cost of asking on a spelling that
+  // errors out is one unnecessary confirmation (release review F3).
   if (exe === "start-process") {
     for (let i = 0; i < args.length; i++) {
-      const attached = /^-verb:(.+)$/i.exec(args[i]);
-      if (attached && /^runas$/i.test(attached[1].trim())) {
-        return requireApproval("system_administration", "Start-Process -Verb RunAs requests an elevated (UAC) process; the elevated command line runs outside this inspection, so verify the exact payload before approving");
+      const attached = /^-(?:v|ve|ver|verb)(?::(.+))?$/i.exec(args[i]);
+      if (attached) {
+        const value = attached[1] ?? (args[i + 1] ?? "");
+        if (/^runas$/i.test(value.trim())) {
+          return requireApproval("system_administration", "Start-Process -Verb RunAs requests an elevated (UAC) process; the elevated command line runs outside this inspection, so verify the exact payload before approving");
+        }
+        continue;
       }
-      if (/^-verb$/i.test(args[i]) && /^runas$/i.test((args[i + 1] ?? "").trim())) {
+      if (/^-(?:v|ve|ver|verb)$/i.test(args[i]) && /^runas$/i.test((args[i + 1] ?? "").trim())) {
         return requireApproval("system_administration", "Start-Process -Verb RunAs requests an elevated (UAC) process; the elevated command line runs outside this inspection, so verify the exact payload before approving");
       }
     }
@@ -865,6 +892,18 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe === "register-scheduledtask" ? "task registration" : "task deletion"} with an unresolved task name; submit the exact literal task name`);
     return requireApproval("system_administration", `${exe === "register-scheduledtask" ? "registers a scheduled task" : "deletes the scheduled task registration"} (${candidates.join(", ")}); the definition persists and can run automatically at logon or boot, so verify the task and its trigger before approving`, displayWords(...candidates));
   }
+  // Editing or re-arming a registered task is the same persistence surface as
+  // registering it; disabling one softens persistence and warns.
+  if (exe === "set-scheduledtask" || exe === "enable-scheduledtask") {
+    const candidates = psParameterTargets(args, ["-taskname", "-taskpath"]);
+    if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe === "set-scheduledtask" ? "task modification" : "task re-enablement"} with an unresolved task name; submit the exact literal task name`);
+    return requireApproval("system_administration", `${exe === "set-scheduledtask" ? "modifies the definition of" : "re-enables"} the scheduled task (${candidates.join(", ")}); the definition persists and can run automatically at logon or boot, so verify the task and its trigger before approving`, displayWords(...candidates));
+  }
+  if (exe === "disable-scheduledtask") {
+    const candidates = psParameterTargets(args, ["-taskname", "-taskpath"]);
+    if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", "task disablement with an unresolved task name; submit the exact literal task name");
+    return warn("system_administration", `disables the scheduled task ${candidates.join(", ")}; already-registered triggers stop firing and the task can be re-enabled`, displayWords(...candidates));
+  }
   if (exe === "start-scheduledtask" || exe === "stop-scheduledtask") {
     const candidates = psParameterTargets(args, ["-taskname", "-taskpath"]);
     if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe === "start-scheduledtask" ? "task start" : "task stop"} with an unresolved task name; submit the exact literal task name`);
@@ -878,7 +917,17 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
   if (/^(?:stop|set|restart|suspend|resume)-service$/.test(exe)) {
     const candidates = psParameterTargets(args, ["-name", "-displayname", "-servicename"]);
     if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", `${exe} with an unresolved service name; submit the exact literal service name`);
-    if (candidates.some(service => WINDOWS_SECURITY_SERVICES.test(service))) {
+    if (candidates.some(candidate => /[*?]/.test(candidate))) {
+      return requireApproval("unresolved_target", "wildcard service names select an unenumerable service set; name the exact literal service name");
+    }
+    // -DisplayName values are long-form names ("Windows Defender Antivirus
+    // Service"), so the short-name list cannot match them; the recognizable
+    // substrings route the documented display spellings of security services
+    // to the security tier (release review F2a).
+    const displayNameTargets = psParameterTargets(args, ["-displayname"]);
+    const securityHit = candidates.some(service => WINDOWS_SECURITY_SERVICES.test(service)) ||
+      displayNameTargets.some(name => /defender|security\s*health/i.test(name));
+    if (securityHit) {
       return requireApproval("security_state", `${serviceVerbLabel(exe)} a security service (${candidates.join(", ")}); the change persists until reverted, so verify the service name before approving`, displayWords(...candidates));
     }
     // Set-Service exists to persist configuration: a startup-type change on an
@@ -893,6 +942,9 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     const targets = psParameterTargets(args, ["-name", "-id"]).map(target => target.replace(/\.exe$/i, ""));
     if (dynamicArg) return requireApproval("unresolved_target", "process stop with a dynamic target cannot be classified; submit the exact literal process name or id");
     if (targets.length === 0) return null;
+    if (targets.some(target => /[*?]/.test(target) || target === "")) {
+      return requireApproval("unresolved_target", "wildcard process names select an unenumerable set; enumerate the exact process ids or image names first");
+    }
     if (targets.some(target => WINDOWS_SYSTEM_IMAGES.test(target.replace(/^\*$/, "")))) {
       return requireApproval("security_state", `terminates a system-critical process (${targets.join(", ")}); termination can crash or destabilize Windows and lose session state, so verify the process name before approving`, displayWords(...targets));
     }

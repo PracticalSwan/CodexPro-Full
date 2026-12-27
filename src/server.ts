@@ -748,6 +748,8 @@ const CONNECTION_TEST_HIDDEN_TOOLS = new Set<string>([
   "cancel_job",
   "resume_job",
   "approval_cancel",
+  "create_directory",
+  "move_path",
   "codegraph_sync",
   "git_stage",
   "git_commit",

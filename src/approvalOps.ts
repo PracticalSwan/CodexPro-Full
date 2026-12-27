@@ -1271,7 +1271,7 @@ export async function cancelPendingApproval(
 ): Promise<{ outcome: "denied" | "expired"; resolved_at: string; void_reason?: string }> {
   validateApprovalId(approvalId);
   await ensureLayout();
-  const voidReason = reason === undefined ? undefined : boundedText(reason, MAX_REASON_LENGTH, "cancellation reason");
+  const voidReason = reason === undefined ? undefined : redactSensitiveText(boundedText(reason, MAX_REASON_LENGTH, "cancellation reason"));
   return withStateRecordLock(lockFilePath(approvalId), async assertOwned => {
     const record = await readPendingRecord(approvalId);
     if (connectionScopeOf(record, connectionId) !== "own") {

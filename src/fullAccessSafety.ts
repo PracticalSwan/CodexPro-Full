@@ -84,12 +84,25 @@ function inspectVariableMutation(argv: Word[]): void {
   if (!target || target.dynamic || !target.text || /[*?\[\]]/.test(target.text)) denyOrRecord("unresolved PowerShell variable mutation target", { kind: "variable_mutation", scope: "unresolved" });
   if (target && target.text && target.text.split(",").some(name => reservedVariables.test(name.trim()))) denyOrRecord("reserved PowerShell variable mutation", { kind: "variable_mutation", scope: "reserved" });
 }
+// rsync's bundled getopt gives `-e` the rest of its cluster as the remote-shell
+// value, so `-en` means `-e n` — dry-run is NOT active and the deletion runs
+// for real. A cluster is only a dry-run when its `n` precedes any `e` (or no
+// `e` is present); `-ne`, `-rn`, `-arn` are inert, `-en`/`-aen` are not
+// (2026-12-28 release review F1).
+function rsyncDryRunCluster(arg: string): boolean {
+  if (!arg.startsWith("-") || arg.startsWith("--")) return false;
+  const body = arg.slice(1);
+  const eIndex = body.indexOf("e");
+  const nIndex = body.indexOf("n");
+  return nIndex !== -1 && (eIndex === -1 || nIndex < eIndex);
+}
+
 function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<AdvisoryCategory>): void {
   const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
-  if (exe === "rsync" && options.some(arg => /^(?:-[a-z]*n|--dry-run(?:=|$))/.test(arg))) {
+  if (exe === "rsync" && options.some(arg => arg === "--dry-run" || arg.startsWith("--dry-run=") || rsyncDryRunCluster(arg))) {
     // A recognized dry-run performs no synchronization: advisory, not denial.
-    // Combined short clusters (-rn, -an) carry n too and are equally inert.
+    // Combined short clusters (-rn, -an, -ne) carry n too and are equally inert.
     findings.add("preview_dry_run");
   } else if (exe === "rsync" && options.some(arg => /^--(?:delete(?:-|=|$)|remove-source-files(?:=|$))/.test(arg))) {
     denyOrRecord("destructive synchronization", { kind: "sync", exe, argv });
@@ -101,9 +114,12 @@ function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<Advi
     findings.add("preview_dry_run");
   } else if (exe === "robocopy" && args.some(arg => /^\/{1,2}(?:mir|purge|mov|move)$/i.test(arg))) denyOrRecord("destructive synchronization or move", { kind: "sync", exe, argv });
   // PowerShell -WhatIf (exact spelling only: -WhatIf:$false stays a real
-  // operation) is a no-op preview for every destructive utility site here,
-  // not just removals.
-  const whatIfPreview = args.some(arg => /^-whatif$/i.test(arg));
+  // operation) is a no-op preview — but only for the PowerShell cmdlets here,
+  // which implement it. The native tools (diskpart, format, vssadmin, ...)
+  // do not, so an unrecognized -WhatIf token must never downgrade them
+  // (2026-12-28 release review F4).
+  const whatIfPreview = args.some(arg => /^-whatif$/i.test(arg)) &&
+    (exe === "clear-recyclebin" || ["format-volume", "clear-disk", "remove-partition", "initialize-disk"].includes(exe));
   if (exe === "clear-recyclebin") {
     if (whatIfPreview) findings.add("preview_dry_run");
     else denyOrRecord("potentially destructive storage operation", { kind: "recycle_bin" });
@@ -263,7 +279,7 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   if (argv.some(word => word.dynamic)) findings.add("dynamic_arguments");
   if (/^(?:node|nodejs|python(?:[23](?:\.\d+)?)?|py|ruby|perl|deno|bun|tsx)$/.test(exe) ||
       (["npm", "pnpm", "yarn", "bun"].includes(exe) && ["run", "run-script", "test", "exec", "dlx"].includes(args[0]))) findings.add("custom_script");
-  if (["systemctl", "service", "sc", "net", "reg", "schtasks", "get-service", "set-service", "restart-service", "suspend-service", "resume-service", "start-service", "stop-service", "get-process", "stop-process", "tasklist", "taskkill", "stop-computer", "restart-computer", "set-executionpolicy", "start-process", "register-scheduledtask", "unregister-scheduledtask", "start-scheduledtask", "stop-scheduledtask", "set-itemproperty", "new-itemproperty", "remove-itemproperty", "set-item", "new-item", "add-mppreference", "set-mppreference", "remove-mppreference", "wsl"].includes(exe)) findings.add("system_utility");
+  if (["systemctl", "service", "sc", "net", "reg", "schtasks", "get-service", "set-service", "restart-service", "suspend-service", "resume-service", "start-service", "stop-service", "get-process", "stop-process", "tasklist", "taskkill", "stop-computer", "restart-computer", "set-executionpolicy", "start-process", "register-scheduledtask", "unregister-scheduledtask", "start-scheduledtask", "stop-scheduledtask", "set-scheduledtask", "enable-scheduledtask", "disable-scheduledtask", "set-itemproperty", "new-itemproperty", "remove-itemproperty", "clear-itemproperty", "set-item", "new-item", "remove-item", "ri", "rename-item", "move-item", "add-mppreference", "set-mppreference", "remove-mppreference", "wsl"].includes(exe)) findings.add("system_utility");
   // xargs appends unenumerable stdin items to the removal operands, so the
   // target set is never statically bounded when xargs wraps a removal.
   if (removal.has(exe)) {
