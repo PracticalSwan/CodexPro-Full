@@ -324,17 +324,24 @@ try {
     assert.equal(await waitForRecordedProcessExit(child.pid, startKey, 3000), true, "the watchdog must terminate the recorded instance");
   }
 
-  // (k) mismatched record: prompt retirement, no signal, instance survives
+  // (k) mismatched record: prompt retirement, no signal, instance survives.
+  // The mismatch path retires at its FIRST identity probe, so the promptness
+  // bound is measured against this case's own long force deadline: any
+  // retire before it proves the mismatch path fired (a deadline force would
+  // land at the deadline itself with a refused signal). The fixed 100 ms
+  // margin below forceAfterMs 1500 was load-fragile on hosts with hundreds
+  // of ambient node processes (2026-12-29 chain failure, isolated rerun
+  // green).
   {
     const child = spawnIgnored(HUNG_CHILD_SCRIPT);
     const startKey = await waitForIdentity(child.pid);
     assert.ok(startKey);
     const startedAt = Date.now();
-    const watchdog = spawnShutdownWatchdog({ pid: child.pid, startKey: `${startKey}-wrong`, forceAfterMs: 1500 });
+    const watchdog = spawnShutdownWatchdog({ pid: child.pid, startKey: `${startKey}-wrong`, forceAfterMs: 8000 });
     assert.ok(watchdog);
-    const exitCode = await withTimeout(exited(watchdog), 15000, "watchdog did not retire promptly on a mismatched record");
+    const exitCode = await withTimeout(exited(watchdog), 30000, "watchdog did not retire promptly on a mismatched record");
     assert.equal(exitCode, 0);
-    assert.ok(Date.now() - startedAt < 1400, "a mismatched record retires the watchdog before the deadline");
+    assert.ok(Date.now() - startedAt < 8000, "a mismatched record retires the watchdog before the deadline");
     assert.equal(processStartIdentity(child.pid), startKey, "the live instance must not be signalled");
     child.kill("SIGKILL");
     await exited(child);
