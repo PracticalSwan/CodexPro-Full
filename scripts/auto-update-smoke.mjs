@@ -47,7 +47,7 @@ try {
   const reusedPid=(process.pid*7919)%400000+8;
   writeRecord('reused.json',{pid:reusedPid,pidStartKey:'win32:definitely-mismatched',runtimePid:reusedPid,runtimePidStartKey:'win32:definitely-mismatched'});
   assert.equal(recordsBusy(recordsHome),false,'a reused PID with a mismatched start key must not read as an active runtime');
-  writeRecord('keyless-live.json',{pid:process.pid,pidStartKey:(processStartIdentity(process.pid)||{identity:''}).identity+'',runtimePid:process.pid,runtimePidStartKey:''});
+  writeRecord('keyless-live.json',{pid:process.pid,pidStartKey:processStartIdentity(process.pid)||'',runtimePid:process.pid,runtimePidStartKey:''});
   assert.equal(recordsBusy(recordsHome),true,'a live self runtime defers');
   fs.unlinkSync(path.join(runtimeDir,'keyless-live.json'));
   // The keyless-dead fixture uses a PID beyond every supported platform's
