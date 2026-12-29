@@ -47,7 +47,11 @@ class McpStdioClient {
     return new Promise((resolve, reject) => {
       const toolName = method === 'tools/call' && params?.name ? String(params.name) : '';
       const detail = toolName ? ` (${toolName})` : '';
-      const timeoutMs = toolName === 'codexpro_self_test' ? 60_000 : 15_000;
+      // The bash call runs the guard hook, whose inspection can outlast a
+      // one-shot 15 s bound on an ambient-heavy host (hundreds of node
+      // processes) — the assertions are about the RESULT, not speed
+      // (round-12 chain-load diagnosis).
+      const timeoutMs = toolName === 'codexpro_self_test' || toolName === 'bash' ? 60_000 : 30_000;
       const timer = setTimeout(() => reject(new Error(`timeout waiting for ${method}${detail} after ${timeoutMs}ms`)), timeoutMs);
       timer.unref();
       this.pending.set(id, { resolve, reject, timer });
@@ -1429,7 +1433,10 @@ if (process.platform !== 'win32') {
   }
   const descendantPid = Number(await fs.readFile(descendantPidPath, 'utf8'));
   let descendantAlive = true;
-  for (let attempt = 0; attempt < 20 && descendantAlive; attempt += 1) {
+  // The timeout kill's tree sweep is bounded work, not a speed assertion: a
+  // fully loaded host needs more than 2 s for the msys descendant sweep to
+  // release the last pid (round-12 chain-load diagnosis).
+  for (let attempt = 0; attempt < 100 && descendantAlive; attempt += 1) {
     try {
       process.kill(descendantPid, 0);
       await new Promise((resolve) => setTimeout(resolve, 100));
