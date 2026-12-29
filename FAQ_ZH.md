@@ -94,6 +94,18 @@ ChatGPT 控制活动分组及保留。需要详细的已保留输出时指定 `t
 
 打开 **Settings > Hooks** 获取本地终端命令。创建或编辑钩子不会授予信任。启用前审查实际脚本。参见[可信项目钩子](docs/hooks.md)。
 
+### 如何开启脚本审批门控？
+
+门控默认关闭。可通过启动参数 `--script-approval on`、环境变量 `CODEXPRO_SCRIPT_EXECUTION_APPROVAL`、`codexpro settings user-default --script-approval on` 或启动器编辑器的全局偏好复选框开启；保存的默认值在下次手动启动时生效。参见[脚本执行审批门控](docs/usage-workflows.md#optional-script-execution-approval-gate)。
+
+### 在哪里修改最大读取大小或屏蔽路径等限制？
+
+按项目在工作区策略中修改：在启动器按 `o`，打开 **Settings** 并使用工作区策略编辑器（写入 `.codexpro-policy.json`，每次保存都交由打包的校验器验证，被拒时回滚）。策略只能收紧当前生效配置——更低的限额和屏蔽路径生效，更宽泛的值会被忽略。参见[工作区策略](docs/workspace-policy.md)。
+
+### 仅环境变量形式的配置项在哪里查看？
+
+服务器 `/setup` 页面的**高级环境参考**面板列出每个 `CODEXPRO_*` 配置项的当前值、默认值和取值范围，并提供可直接复制的启动命令。该面板仅供参考；环境变量在启动时设置，不能通过网页界面修改。参见[配置参考](FEATURES.md#configuration-reference)。
+
 ### 为什么密钥扫描会阻止编辑？
 
 扫描检测新引入或重复的疑似密钥，不公开其值。检测是启发式的；发布前仍需审查暂存变更。参见[安全说明](SECURITY.md#data-handling)。

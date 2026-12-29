@@ -99,6 +99,7 @@ Usage:
   codexpro hooks global list|set [--json] [--staged-commit-safety on|off]
   codexpro hooks staged-commit status|enable|disable
   codexpro hooks project status|init|add|list|set-hook|enable|disable --root /path/to/repo
+  codexpro policy validate --root /path/to/repo
   codexpro tailscale --hostname your-device.your-tailnet.ts.net
   codexpro stable --hostname codexpro.example.com --tunnel-name codexpro
   codexpro pro-bundle --root /path/to/repo --copy
@@ -5080,6 +5081,50 @@ async function runGlobalHooksCommand(argv) {
   ]);
 }
 
+// Workspace policy documents (.codexpro-policy.json) are validated by the
+// packaged schema in dist/policyOps. The local settings editor round-trips
+// every save through this command, so the GUI can never persist an invalid
+// policy file and the operator gets the same verdict in their terminal.
+async function runPolicy(argv) {
+  const action = argv[0] && !argv[0].startsWith('--') ? argv[0] : '';
+  const args = parseArgs(action ? argv.slice(1) : argv);
+  if (!action || action === 'help' || args.help) {
+    console.log('Usage: codexpro policy validate --root <workspace>');
+    console.log('Prints one JSON line: {"valid":true,"version":1|2|null} when the workspace policy is absent or valid, {"valid":false,"error":"<redacted reason>"} otherwise; exit code 0 when valid, 1 when not.');
+    return;
+  }
+  if (action !== 'validate') throw new Error(`Unknown policy action: ${action}`);
+  const root = realDir(args.root ?? process.env.CODEXPRO_ROOT ?? process.cwd());
+  const policyOps = await import(pathToFileURL(path.join(projectRoot, 'dist', 'policyOps.js')).href);
+  let policy;
+  try {
+    policy = await policyOps.loadWorkspacePolicy(root);
+  } catch (error) {
+    const message = String(error instanceof Error ? error.message : error).replace(/\s+/g, ' ').trim().slice(0, 480);
+    console.log(JSON.stringify({ valid: false, error: message || 'workspace policy validation failed.' }));
+    process.exitCode = 1;
+    return;
+  }
+  if (policy) {
+    // A schema-valid document can still raise one effective limit above
+    // another it must stay under (applyWorkspacePolicy enforces the ceilings
+    // invariant, e.g. a bash observed-output cap at or below maxOutputBytes),
+    // and the runtime registry refuses exactly those. loadConfig reads the
+    // same env the launcher passes, so the verdict mirrors the real
+    // configuration rather than a bare-default approximation.
+    try {
+      const configOps = await import(pathToFileURL(path.join(projectRoot, 'dist', 'config.js')).href);
+      policyOps.applyWorkspacePolicy(configOps.loadConfig(['--root', root]), policy);
+    } catch (error) {
+      const message = String(error instanceof Error ? error.message : error).replace(/\s+/g, ' ').trim().slice(0, 480);
+      console.log(JSON.stringify({ valid: false, error: message || 'workspace policy validation failed.' }));
+      process.exitCode = 1;
+      return;
+    }
+  }
+  console.log(JSON.stringify({ valid: true, version: policy ? policy.version : null }));
+}
+
 async function runSettings(argv) {
   const action = argv[0] && !argv[0].startsWith('--') ? argv[0] : '';
   const args = parseArgs(action ? argv.slice(1) : argv);
@@ -5494,6 +5539,10 @@ async function main() {
   }
   if (subcommand === 'hooks') {
     await runGlobalHooksCommand(argv.slice(1));
+    return;
+  }
+  if (subcommand === 'policy') {
+    await runPolicy(argv.slice(1));
     return;
   }
   if (subcommand === 'settings' || subcommand === 'config') {

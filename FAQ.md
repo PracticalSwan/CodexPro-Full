@@ -94,6 +94,18 @@ Use SHA-256 preconditions and separate worktrees for substantial parallel work. 
 
 Open **Settings > Hooks** for local-terminal shortcuts. Creating or editing hooks does not grant trust. Review scripts before enabling them. See [trusted project hooks](docs/hooks.md).
 
+### How do I turn on the script approval gate?
+
+It is off by default. Enable it with the launch flag `--script-approval on`, the `CODEXPRO_SCRIPT_EXECUTION_APPROVAL` environment variable, `codexpro settings user-default --script-approval on`, or the launcher editor's Global-preferences checkbox; a saved default applies at the next manual launch. See [the script-execution gate](docs/usage-workflows.md#optional-script-execution-approval-gate).
+
+### Where do I change limits like max read size or blocked paths?
+
+Per project, in the workspace policy: press `o` in the launcher, open **Settings** and use the workspace policy editor (it writes `.codexpro-policy.json` and rolls a save back whenever the packaged validator rejects it). A policy can only tighten the running configuration — lower limits and blocked paths apply, broader values are ignored. See [workspace policy](docs/workspace-policy.md).
+
+### Where are the environment-variable-only knobs documented?
+
+The **Advanced environment reference** panel on the server `/setup` page lists every `CODEXPRO_*` knob with its live value, default and accepted range, plus copy-ready launch recipes. It is a reference only; environment values are set at launch, not through the web UI. See [the configuration reference](FEATURES.md#configuration-reference).
+
 ### Why does secret scanning block an edit?
 
 It detects newly introduced or duplicated secret-like values without exposing them. Detection is heuristic; review staged changes before publication. See [Security](SECURITY.md#data-handling).

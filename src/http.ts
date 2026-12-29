@@ -39,6 +39,7 @@ import { WorkspacePolicyRegistry, toolRulesForPolicy, type PolicySnapshotStatus 
 import { evaluatePolicyRules } from "./policyRules.js";
 import { resolveAnalysisProviders } from "./analysis/providers.js";
 import { explainCapabilities, type CapabilityExplanationInput } from "./capabilityExplain.js";
+import { envReferenceRows } from "./envReference.js";
 
 const runningGeneration = /^[a-f0-9]{32,64}$/.test(process.env.CODEXPRO_RUNTIME_GENERATION_ID ?? "") ? process.env.CODEXPRO_RUNTIME_GENERATION_ID : undefined;
 function ownsRuntimeRecord(runtime: { runtimePid?: number | null; runtimeGenerationId?: string }): boolean {
@@ -1827,6 +1828,12 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
       <p class="note">Copy these for manual restarts. Browser settings never restart your runtime.</p>
       <div class="controls">${controls}</div>
     </details>
+    <details class="panel details-panel" id="env-reference" data-view="diagnostics">
+      <summary>Advanced environment reference <small>Launch environment variables with their live values</small></summary>
+      <p class="note">Launch-infrastructure settings only; workspace and profile preferences stay in the settings form and local editor. Copy a recipe, run it in your shell, then start CodexPro Full manually: bash and zsh use the shown <code>export NAME='value'</code>, PowerShell uses <code>$env:NAME="value"</code>. Changes apply at the next launcher start. Credential variables are never listed.</p>
+      <div class="actions"><button type="button" class="copy-mini" data-refresh-env-reference>Refresh</button></div>
+      <div data-env-reference>Loading environment reference...</div>
+    </details>
     <details class="panel details-panel" data-view="diagnostics">
       <summary>Allowed roots</summary>
       <ul class="roots">${allowedRoots}</ul>
@@ -1926,6 +1933,54 @@ function onboardingPage(config: CodexProConfig, nonce: string, providerStatuses?
     };
     document.querySelector("[data-refresh-diagnostics]")?.addEventListener("click", refreshDiagnostics);
     refreshDiagnostics();
+
+    const envReferenceOutput = document.querySelector("[data-env-reference]");
+    if (envReferenceOutput) {
+      const refreshEnvReference = async () => {
+        try {
+          const headers = connectorToken ? { Authorization: "Bearer " + connectorToken } : {};
+          const response = await fetch("/admin/env-reference", { headers });
+          if (!response.ok) throw new Error("Environment reference request failed: " + response.status);
+          const payload = await response.json();
+          const rows = Array.isArray(payload.rows) ? payload.rows : [];
+          if (!rows.length) throw new Error("Environment reference returned no rows.");
+          const escapeValue = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+          const groups = [];
+          for (const row of rows) {
+            let bucket = groups.find(item => item.name === row.group);
+            if (!bucket) { bucket = { name: String(row.group), rows: [] }; groups.push(bucket); }
+            bucket.rows.push(row);
+          }
+          const renderRow = row => {
+            const recipe = typeof row.bashRecipe === "string" ? row.bashRecipe : "";
+            const currentText = typeof row.current === "string" && row.current !== "" ? row.current : "(unset)";
+            const facts = "default " + escapeValue(row.default) + " · range " + escapeValue(row.range) + " · current " + escapeValue(currentText);
+            const detail = recipe
+              ? "<code>" + escapeValue(recipe) + '</code><p class="field-help">' + facts + "</p>"
+              : '<p class="field-help">' + facts + (row.guiCovered ? " · set in the settings form or local editor" : "") + "</p>";
+            const button = recipe ? '<button type="button" class="copy-mini" data-copy-env="' + escapeValue(recipe) + '">Copy</button>' : "";
+            return '<div class="control"><div><strong>' + escapeValue(row.envVar) + "</strong><p>" + escapeValue(row.description) + "</p>" + detail + "</div>" + button + "</div>";
+          };
+          const renderGroup = group => "<h3>" + escapeValue(group.name) + '</h3><div class="controls">' + group.rows.map(renderRow).join("") + "</div>";
+          envReferenceOutput.innerHTML = groups.map(renderGroup).join("");
+        } catch (error) {
+          envReferenceOutput.textContent = error instanceof Error ? error.message : String(error);
+        }
+      };
+      document.querySelector("[data-refresh-env-reference]")?.addEventListener("click", refreshEnvReference);
+      envReferenceOutput.addEventListener("click", async (event) => {
+        const button = event.target instanceof Element ? event.target.closest("[data-copy-env]") : null;
+        if (!button) return;
+        try {
+          await navigator.clipboard.writeText(button.getAttribute("data-copy-env") || "");
+          button.textContent = "Copied";
+          setTimeout(() => { button.textContent = "Copy"; }, 1400);
+        } catch {
+          button.textContent = "Select";
+        }
+      });
+      refreshEnvReference();
+    }
 
     const profileForm = document.querySelector("[data-profile-form]");
     const settingsQuery = document.querySelector("[data-settings-query]");
@@ -2886,6 +2941,13 @@ async function main(): Promise<void> {
     const { connection: baseConnection, ...snapshotRest } = snapshot;
     const connection = { ...(baseConnection as Record<string, unknown>), ...sessionlessDiagnostics(snapshotCounts) };
     res.json(redactConfigPaths(config, { ...snapshotRest, connection, policy_snapshot: status.policyStatus }, { labelUnknownPaths: true }));
+  });
+
+  // Read-only companion to /admin/diagnostics: launch environment reference for
+  // the setup workbench panel. Same read-only posture — authenticated by the
+  // shared middleware above, and no credential material appears in any row.
+  app.get("/admin/env-reference", (_req, res) => {
+    res.json({ rows: envReferenceRows(config) });
   });
 
   app.get("/admin/profile", async (_req, res) => {

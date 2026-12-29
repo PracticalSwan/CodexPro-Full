@@ -340,6 +340,147 @@ try {
   const codexBrowse=await (await get('folders?path='+encodeURIComponent(codexHomeFixture))).json();
   assert.equal(codexBrowse.path,codexHomeFixture,'the Codex CLI home must be browsable as a project directory (D-046)');
   console.log('Local operator authentication, canonical validation, exact review, persistence and stale conflicts passed');
+  // Workspace policy editor pins. The policy file lives only inside the scratch
+  // fixture primary root and is removed again before the next launcher start,
+  // so no suite convention, runtime or real workspace is touched.
+  const policyFile=path.join(root,'.codexpro-policy.json');
+  const policyCli=args=>spawnSync(process.execPath,[launcher,'policy',...args],{env:process.env,cwd:root,encoding:'utf8',timeout:20000,windowsHide:true});
+  const policyVerdict=result=>{assert.equal(result.status,0,result.stderr||result.stdout);return JSON.parse(result.stdout.trim().split(/\r?\n/).pop());};
+  assert.equal((await get('policy',fixtureCredential)).status,401,'policy endpoints share the local operator credential');
+  const emptyPolicy=await (await get('policy')).json();
+  assert.equal(emptyPolicy.exists,false);
+  assert.equal(emptyPolicy.raw,null);
+  assert.equal(emptyPolicy.bytes,0);
+  assert.equal(typeof emptyPolicy.revision,'string');
+  const policyUsage=policyCli([]);
+  assert.equal(policyUsage.status,0);
+  assert.match(policyUsage.stdout,/Usage: codexpro policy validate/);
+  const policyHelp=policyCli(['validate','--help']);
+  assert.equal(policyHelp.status,0);
+  assert.match(policyHelp.stdout,/Usage: codexpro policy validate/);
+  const policyUnknown=policyCli(['bogus','--root',root]);
+  assert.notEqual(policyUnknown.status,0);
+  assert.match(policyUnknown.stderr+policyUnknown.stdout,/Unknown policy action/);
+  assert.deepEqual(policyVerdict(policyCli(['validate','--root',root])),{valid:true,version:null},'an absent policy file is valid with no version');
+  const minimalText=JSON.stringify({version:1,blockedGlobs:['secrets/**'],limits:{maxReadBytes:12345}},null,2)+'\n';
+  const saveMinimal=await post('policy',{revision:emptyPolicy.revision,expectExists:false,text:minimalText});
+  assert.equal(saveMinimal.status,200);
+  assert.deepEqual(await saveMinimal.json(),{saved:true,version:1});
+  assert.deepEqual(policyVerdict(policyCli(['validate','--root',root])),{valid:true,version:1},'the packaged CLI must agree the saved v1 policy is valid');
+  const savedPolicy=await (await get('policy')).json();
+  assert.equal(savedPolicy.exists,true);
+  assert.equal(savedPolicy.raw,minimalText);
+  assert.equal(savedPolicy.bytes,Buffer.byteLength(minimalText));
+  assert.notEqual(savedPolicy.revision,emptyPolicy.revision);
+  // Invalid documents are refused and the prior file is restored byte-identical.
+  const policyPriorBytes=await fs.readFile(policyFile);
+  const invalidLimitSave=await post('policy',{revision:savedPolicy.revision,expectExists:true,text:JSON.stringify({version:1,limits:{maxReadBytes:-5}},null,2)+'\n'});
+  assert.equal(invalidLimitSave.status,400);
+  assert.match((await invalidLimitSave.json()).error,/maxReadBytes/,'the zod issue must surface in the error');
+  assert.deepEqual(await fs.readFile(policyFile),policyPriorBytes);
+  const invalidKeySave=await post('policy',{revision:savedPolicy.revision,expectExists:true,text:JSON.stringify({version:1,unexpectedKey:true},null,2)+'\n'});
+  assert.equal(invalidKeySave.status,400);
+  assert.match((await invalidKeySave.json()).error,/unexpectedKey/);
+  assert.deepEqual(await fs.readFile(policyFile),policyPriorBytes);
+  const brokenSave=await post('policy',{revision:savedPolicy.revision,expectExists:true,text:'{"version":1,'});
+  assert.equal(brokenSave.status,400);
+  assert.match((await brokenSave.json()).error,/JSON/);
+  assert.deepEqual(await fs.readFile(policyFile),policyPriorBytes);
+  const oversizeSave=await post('policy',{revision:savedPolicy.revision,expectExists:true,text:'a'.repeat(70000)});
+  assert.equal(oversizeSave.status,413);
+  assert.deepEqual(await fs.readFile(policyFile),policyPriorBytes);
+  // A schema-valid document that violates the apply-time ceilings invariant
+  // (bash observed output must exceed maxOutputBytes) is refused by the save
+  // path and the prior file restored; the packaged CLI independently rejects
+  // the same content on disk, and GET surfaces that verdict with the reason.
+  const ceilingsText=JSON.stringify({version:1,limits:{maxBashObservedOutputBytes:100000}},null,2)+'\n';
+  const ceilingsSave=await post('policy',{revision:savedPolicy.revision,expectExists:true,text:ceilingsText});
+  assert.equal(ceilingsSave.status,400);
+  assert.match((await ceilingsSave.json()).error,/exceed|Invalid workspace policy/i,'the apply-time invariant must surface in the refusal');
+  assert.deepEqual(await fs.readFile(policyFile),policyPriorBytes);
+  // On disk, the same content fails the packaged CLI's apply-time check…
+  await fs.writeFile(policyFile,ceilingsText);
+  const ceilingsCli=policyCli(['validate','--root',root]);
+  assert.equal(ceilingsCli.status,1,'the CLI must reject an apply-invalid policy with exit code 1');
+  assert.equal(JSON.parse(ceilingsCli.stdout.trim().split(/\r?\n/).pop()).valid,false);
+  // …and GET surfaces that verdict with the reason.
+  const ceilingsPolicy=await (await get('policy')).json();
+  assert.equal(ceilingsPolicy.valid,false,'GET must surface the validator verdict for an apply-invalid policy');
+  assert.match(ceilingsPolicy.invalidReason,/exceed|Invalid workspace policy/i);
+  await fs.writeFile(policyFile,policyPriorBytes);
+  // An oversize policy file already on disk is refused on read too.
+  await fs.writeFile(policyFile,Buffer.alloc(65537,0x20));
+  assert.equal((await get('policy')).status,413);
+  await fs.writeFile(policyFile,policyPriorBytes);
+  // Concurrent external edits are refused through the identity-checked revision guard.
+  const externalText=JSON.stringify({version:1,recommendedVerification:['npm test']},null,2)+'\n';
+  await fs.writeFile(policyFile,externalText);
+  assert.equal((await post('policy',{revision:savedPolicy.revision,expectExists:true,text:minimalText})).status,409);
+  const freshPolicy=await (await get('policy')).json();
+  assert.equal(freshPolicy.raw,externalText);
+  assert.equal((await post('policy',{revision:freshPolicy.revision,expectExists:false,text:minimalText})).status,409,'an unexpected existing file must not be overwritten');
+  // A symlink at the policy path is refused on both read and save.
+  const symlinkTarget=path.join(home,'symlink-policy-target.txt');
+  await fs.writeFile(symlinkTarget,'{}');
+  let symlinkTested=false;
+  await fs.unlink(policyFile);
+  try{nativeFs.symlinkSync(symlinkTarget,policyFile,'file');symlinkTested=true;}
+  catch(error){
+    if(!['EPERM','EACCES'].includes(error.code))throw error;
+    console.log('File symlink creation is not permitted in this environment; the symlink refusal pin was skipped');
+  }
+  if(symlinkTested){
+    const symlinkGet=await get('policy');
+    assert.equal(symlinkGet.status,400);
+    assert.match((await symlinkGet.json()).error,/symlink/);
+    const symlinkSave=await post('policy',{revision:freshPolicy.revision,expectExists:true,text:minimalText});
+    assert.equal(symlinkSave.status,400);
+    assert.match((await symlinkSave.json()).error,/symlink/);
+    await fs.unlink(policyFile);
+  }
+  // Junctions are reparse points as well, and creating one needs no symlink
+  // privilege on Windows — the same server guard refuses them, so this pin
+  // runs wherever junctions can be created and skips elsewhere.
+  if(process.platform==='win32'){
+    let junctionTested=false;
+    try{nativeFs.symlinkSync(root,policyFile,'junction');junctionTested=true;}
+    catch(error){
+      if(!['EPERM','EACCES'].includes(error.code))throw error;
+      console.log('Junction creation is not permitted in this environment; the junction refusal pin was skipped');
+    }
+    if(junctionTested){
+      const junctionGet=await get('policy');
+      assert.equal(junctionGet.status,400);
+      assert.match((await junctionGet.json()).error,/symlink|reparse/i);
+      await fs.unlink(policyFile);
+    }
+  }
+  await fs.writeFile(policyFile,externalText);
+  const afterSymlink=await (await get('policy')).json();
+  assert.equal(afterSymlink.exists,true);
+  assert.equal(afterSymlink.raw,externalText);
+  // A version 2 document with tool rules saves and validates as version 2.
+  const v2Text=JSON.stringify({version:2,bashMode:'safe',analysisLimits:{maxSymbols:50000},toolRules:[{action:'bash',resource:'git push*',effect:'deny'}]},null,2)+'\n';
+  const saveV2=await post('policy',{revision:afterSymlink.revision,expectExists:true,text:v2Text});
+  assert.equal(saveV2.status,200);
+  assert.deepEqual(await saveV2.json(),{saved:true,version:2});
+  assert.deepEqual(policyVerdict(policyCli(['validate','--root',root])),{valid:true,version:2},'the packaged CLI must agree the saved v2 policy is valid');
+  const v2Policy=await (await get('policy')).json();
+  assert.equal(v2Policy.raw,v2Text);
+  assert.equal(v2Policy.bytes,Buffer.byteLength(v2Text));
+  // Removal is identity-checked, exact and only possible while the file exists.
+  assert.equal((await post('policy/remove',{revision:emptyPolicy.revision})).status,409);
+  const removeRun=await post('policy/remove',{revision:v2Policy.revision});
+  assert.equal(removeRun.status,200);
+  assert.deepEqual(await removeRun.json(),{removed:true});
+  assert.equal(nativeFs.existsSync(policyFile),false);
+  assert.deepEqual(policyVerdict(policyCli(['validate','--root',root])),{valid:true,version:null},'removal restores the no-policy default');
+  assert.equal((await post('policy/remove',{revision:v2Policy.revision})).status,409);
+  const finalPolicy=await (await get('policy')).json();
+  assert.equal(finalPolicy.exists,false);
+  await fs.rm(symlinkTarget,{force:true});
+  await fs.rm(policyFile,{force:true});
+  console.log('Workspace policy editor: guarded read, validated saves with byte-identical restore, symlink and size refusals, revision guard, v2 tool rules and exact removal passed');
 
   async function checkStart(expected, extraArgs=[], expectedProfile='full') {
     const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^CODEXPRO_|^CODEBASE_BRIDGE_/i.test(key)));

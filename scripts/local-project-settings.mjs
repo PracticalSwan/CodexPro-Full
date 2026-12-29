@@ -11,6 +11,7 @@ import { readWorkspaceProfile, saveWorkspaceProfile, codexProHome } from '../dis
 import { resolveBashRuntime } from '../dist/bashOps.js';
 import { readSettingsJson, updateSettingsJson, SettingsConflictError } from './settings-storage.mjs';
 import { MAX_ACTIVE_APPROVAL_CONFIRMATIONS } from '../dist/approvalOps.js';
+import { MAX_WORKSPACE_POLICY_BYTES, WORKSPACE_POLICY_FILE } from '../dist/policyOps.js';
 
 // Only the launcher's owned HTTP child can populate this process-local inbox.
 // It is a presentation channel, not a grant store or an execution authority.
@@ -106,6 +107,9 @@ export async function requestLocalApprovalEditor(port,key) {
 const profiles = ['safe', 'full', 'unrestricted'];
 const LIMIT = 32;
 const BODY_LIMIT = 32768;
+// A policy document may itself be 65536 bytes; once wrapped and escaped in the
+// save request's JSON this stays far below the bound for any legitimate payload.
+const POLICY_BODY_LIMIT = 262144;
 const HOOK_ID = /^h[0-9a-f]{16}$/;
 const hooksCliPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'codexpro.mjs');
 const samePath = (a,b) => path.relative(a,b) === '';
@@ -235,6 +239,52 @@ async function hooksCliJson(args) {
   }
   return {ok:true,data:parsed};
 }
+// Workspace policy bridge. The editor reads and writes .codexpro-policy.json
+// with the same identity-checked discipline as saved profiles, and every save
+// is validated by the packaged CLI before it is allowed to stand: a document
+// the schema rejects can never remain on disk.
+function policyIdentityOf(stat) {
+  return [stat.dev,stat.ino,stat.birthtimeNs].map(String).join(':');
+}
+function policyRevision(identity,bytes) {
+  return createHash('sha256').update(identity??'absent').update(':').update(bytes).digest('hex');
+}
+function readPolicySnapshot(root) {
+  const file=path.join(root,WORKSPACE_POLICY_FILE);
+  let stat;
+  try{stat=fs.lstatSync(file,{bigint:true});}
+  catch(error){
+    if(error.code==='ENOENT')return {exists:false,raw:null,bytes:Buffer.alloc(0),identity:null,revision:policyRevision(null,Buffer.alloc(0))};
+    fail('The policy file could not be inspected.');
+  }
+  if(stat.isSymbolicLink())fail('The policy file must not be a symlink.');
+  if(!stat.isFile())fail('The policy file must be a regular file.');
+  if(stat.size>BigInt(MAX_WORKSPACE_POLICY_BYTES))fail('The policy file is too large; limit is '+MAX_WORKSPACE_POLICY_BYTES+' bytes.',413);
+  let bytes;
+  try{bytes=fs.readFileSync(file);}catch{fail('The policy file could not be read.');}
+  let raw;
+  try{raw=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{fail('The policy file is not valid UTF-8.');}
+  const identity=policyIdentityOf(stat);
+  return {exists:true,raw,bytes,identity,revision:policyRevision(identity,bytes)};
+}
+// Runs the packaged `codexpro policy validate` command and reports its single
+// JSON verdict line. Spawn failures surface as a bounded generic message; the
+// verdict's own error text is already redacted and bounded by dist/policyOps.
+function policyValidate(root) {
+  return new Promise(resolve=>{
+    execFile(process.execPath,[hooksCliPath,'policy','validate','--root',root],{timeout:20000,windowsHide:true,maxBuffer:1048576,encoding:'utf8'},(error,stdout,stderr)=>{
+      let verdict=null;
+      const line=String(stdout||'').split(/\r?\n/).map(item=>item.trim()).find(item=>item.startsWith('{'));
+      try{verdict=JSON.parse(line??'');}catch{}
+      if(verdict&&verdict.valid===true)resolve({ok:true,version:typeof verdict.version==='number'?verdict.version:null});
+      else if(verdict&&verdict.valid===false)resolve({ok:false,error:String(verdict.error||'validation failed.').replace(/\s+/g,' ').trim().slice(0,480)});
+      else{
+        const first=String(stderr||'').split(/\r?\n/).map(item=>item.trim()).filter(Boolean)[0];
+        resolve({ok:false,error:(first||'Policy validation could not run.').slice(0,300)});
+      }
+    });
+  });
+}
 function hooksCommands(root) {
   const quoted=terminalQuoted(root);
   return {
@@ -252,11 +302,11 @@ function hooksCommands(root) {
     ]
   };
 }
-function readBody(req) {
+function readBody(req,limit=BODY_LIMIT) {
   return new Promise((resolve,reject)=>{
     let size=0; const chunks=[];
-    req.on('data',chunk=>{ size+=chunk.length; if(size<=BODY_LIMIT)chunks.push(chunk); });
-    req.on('end',()=>{ try { if(size>BODY_LIMIT)fail('Request is too large.',413); let text;try{text=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))}catch{fail('Invalid UTF-8 request body.')};resolve(JSON.parse(text)); } catch(error){reject(error);} });
+    req.on('data',chunk=>{ size+=chunk.length; if(size<=limit)chunks.push(chunk); });
+    req.on('end',()=>{ try { if(size>limit)fail('Request is too large.',413); let text;try{text=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))}catch{fail('Invalid UTF-8 request body.')};resolve(JSON.parse(text)); } catch(error){reject(error);} });
     req.on('error',reject);
   });
 }
@@ -267,6 +317,7 @@ const page = String.raw`<!doctype html><html lang="en"><head><meta charset="utf-
 /* Hooks management view. Theme tokens only; dark values below adapt to an explicit dark preference while the light default stays authoritative. */
 @media(prefers-color-scheme:dark){:root{--bg:#11161e;--card:#1c2531;--ink:#eef3fa;--muted:#acbacb;--line:#374353;--accent:#83adff;--button:#111b2d;--hover:#263850}}
 .hook-note{color:var(--muted);font-size:13px;margin:6px 0}.hook-trustline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}.chip{font-size:11px;border:1px solid var(--line);border-radius:12px;padding:2px 8px;color:var(--muted);white-space:nowrap}.chip-trusted,.chip-on{border-color:var(--accent);color:var(--accent)}.chip-warn{border-color:#c34f36;color:#c34f36}.chip-off{border-style:dashed}.hook-event{margin:12px 0 2px;min-width:0}.hook-event h3{font-size:12px;letter-spacing:.4px;text-transform:uppercase;color:var(--muted);margin:0 0 2px}.hook-rows{list-style:none;padding:0;margin:0}.hook-row{display:flex;gap:12px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding:9px 0;min-width:0;flex-wrap:wrap}.hook-row.hook-off .hook-info{opacity:.62}.hook-info{min-width:0;flex:1 1 240px;display:grid;gap:4px}.hook-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.switch{position:relative;display:inline-flex;align-items:center;gap:8px;cursor:pointer;flex-shrink:0;font-weight:400;margin:0}.switch input{appearance:none;-webkit-appearance:none;width:40px;height:22px;min-height:22px;min-width:40px;padding:0;margin:0;border-radius:20px;border:1px solid var(--line);background:var(--hover);position:relative;cursor:pointer;transition:background .15s,border-color .15s;flex-shrink:0}.switch input::before{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform .15s,background .15s}.switch input:checked{background:var(--accent);border-color:var(--accent)}.switch input:checked::before{transform:translateX(18px);background:var(--button)}.switch input:disabled{opacity:.5;cursor:not-allowed}.hook-commands{display:grid;gap:10px;margin-top:10px}.hook-command-item{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}.hook-command-item>div{min-width:0;flex:1 1 240px}.hook-command-item strong{font-size:13px}.hook-command-item p{margin:2px 0;color:var(--muted);font-size:12px}.hook-command-item code{font-size:12px}.copy-mini{min-height:34px;padding:5px 10px;flex-shrink:0}
+#policy-section textarea{display:block;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;border:1px solid var(--line);border-radius:7px;padding:8px 10px;background:var(--card);color:var(--ink);width:100%;min-width:0;min-height:64px;resize:vertical}#policy-section textarea:focus-visible,#policy-section input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}#policy-section h3{font-size:12px;letter-spacing:.4px;text-transform:uppercase;color:var(--muted);margin:14px 0 4px}#policy-section .policy-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;margin:8px 0}#policy-section .policy-grid label{font-weight:400;font-size:12px;display:grid;gap:4px;margin:0}#policy-section .policy-grid input,#policy-section .policy-grid select{min-height:34px;padding:6px 10px}#policy-section .policy-note{color:var(--muted);font-size:12px;margin:4px 0}#policy-section label{font-weight:600;font-size:13px}
 </style></head><body><main><header><div><h1>Workspace settings</h1><p>Choose what this launcher can access on its next start.</p></div><span class="tag">Local operator</span></header>
 <section id="approvals-section" hidden><h2>Pending approvals</h2><p>Select a request to review its exact command and targets. Selecting a request does not approve it or execute the command.</p><ul class="paths" id="approval-requests"></ul><button id="approvals-refresh" type="button">Refresh approvals</button><p id="approvals-message" role="status" aria-live="polite"></p></section>
 <section><h2>Primary workspace</h2><code id="root">Loading…</code><p id="current"></p></section>
@@ -279,7 +330,8 @@ const page = String.raw`<!doctype html><html lang="en"><head><meta charset="utf-
 <p role="status" aria-live="polite" id="message"></p><button id="reload" hidden>Reload saved settings</button>
 <section id="global-editor" hidden><h2>Global preferences</h2><p>These defaults apply to this OS user across workspaces. Existing workspace overrides and capability gates still apply.</p><label class="check"><input type="checkbox" id="auto-update"> Check for stable updates at startup</label><label class="check"><input type="checkbox" id="default-probe"> Enable the default local service probe for eligible workspaces</label><label class="check"><input type="checkbox" id="script-approval"> Require approval when a shell runs a script file (powershell -File, bash script.sh)</label><div class="actions"><button id="global-discard">Discard</button><button id="global-save" class="primary">Save global preferences</button></div><p id="global-message" role="status" aria-live="polite"></p></section>
 <section id="hooks-project" hidden><h2>Project hooks</h2><p>Switches persist individual enable or disable overrides for hooks in this workspace configuration. Every row states whether it is configured, whether the configuration fingerprint is trusted, and whether the hook is enabled. This page displays trust and never grants execution trust.</p><div id="hooks-project-state"></div><div id="hook-groups"></div><div class="actions"><button id="hooks-refresh" type="button">Refresh hooks</button></div><details id="hooks-commands"><summary>Local terminal commands</summary><p class="hook-note">Run these in your local terminal for this workspace. The page never executes them.</p><div id="hooks-project-commands" class="hook-commands"></div></details><p id="hooks-project-message" role="status" aria-live="polite"></p></section>
-<section id="hooks-global" hidden><h2>Staged-commit safety (user-global)</h2><p>The built-in gate runs the packaged staged-commit check before every <code>git_commit</code> for this OS user, across workspaces. It is off by default, independent of project-hook trust, and never enables any project hook.</p><div id="hooks-global-state"></div><details id="hooks-global-commands-block"><summary>Local terminal commands</summary><div id="hooks-global-commands" class="hook-commands"></div></details><p id="hooks-global-message" role="status" aria-live="polite"></p></section></main>
+<section id="hooks-global" hidden><h2>Staged-commit safety (user-global)</h2><p>The built-in gate runs the packaged staged-commit check before every <code>git_commit</code> for this OS user, across workspaces. It is off by default, independent of project-hook trust, and never enables any project hook.</p><div id="hooks-global-state"></div><details id="hooks-global-commands-block"><summary>Local terminal commands</summary><div id="hooks-global-commands" class="hook-commands"></div></details><p id="hooks-global-message" role="status" aria-live="polite"></p></section>
+<section id="policy-section" hidden><h2>Workspace policy</h2><p>Per-workspace tuning saved as <code>.codexpro-policy.json</code> in the primary workspace. Recorded values can only tighten the launcher&#39;s own settings; they never grant more access. Every save runs the packaged policy validator and restores the previous file when it rejects the document.</p><p id="policy-status" class="hook-note"></p><details id="policy-details"><summary>Edit policy document</summary><label for="policy-version">Policy version</label><select id="policy-version"><option value="1">Version 1 — limits, lists, modes and capability switches</option><option value="2">Version 2 — adds tool rules</option></select><h3>File lists (one item per line)</h3><label for="policy-list-blockedGlobs">Blocked globs — matched paths are never accessed</label><textarea id="policy-list-blockedGlobs" rows="3" spellcheck="false"></textarea><label for="policy-list-importantFiles">Important files — workspace-relative paths kept in context</label><textarea id="policy-list-importantFiles" rows="3" spellcheck="false"></textarea><label for="policy-list-recommendedVerification">Recommended verification commands</label><textarea id="policy-list-recommendedVerification" rows="3" spellcheck="false"></textarea><h3>Mode ceilings (tighten-only)</h3><p class="policy-note">A recorded mode can only restrict the launcher&#39;s own setting; it never enables more. An empty choice records nothing.</p><div id="policy-modes" class="policy-grid"></div><h3>Capability switches</h3><p class="policy-note">false disables the capability; &quot;not recorded&quot; leaves the launcher default untouched.</p><div id="policy-capabilities" class="policy-grid"></div><h3>Numeric limits</h3><p class="policy-note">Empty fields are omitted entirely and keep the built-in default shown as the placeholder.</p><div id="policy-limits" class="policy-grid"></div><h3>Analysis limits</h3><div id="policy-analysis" class="policy-grid"></div><div id="policy-toolrules-block" hidden><h3>Tool rules (version 2)</h3><p class="policy-note">A JSON array of {&quot;action&quot;, &quot;resource&quot;, &quot;effect&quot;} objects; effect is allow or deny. Exact shape is validated on save.</p><textarea id="policy-toolrules" rows="6" spellcheck="false"></textarea></div></details><div class="actions"><button id="policy-discard" type="button">Discard</button><button id="policy-remove" type="button">Remove policy file</button><button id="policy-save" type="button" class="primary">Save workspace policy</button></div><p id="policy-message" role="status" aria-live="polite"></p></section></main>
 <dialog id="folder" aria-labelledby="folder-title"><h2 id="folder-title">Select directory</h2><div id="folder-locations" class="locations" aria-label="Drives and locations"></div><label for="folder-path">Location</label><div class="row"><input id="folder-path"><button id="folder-go">Go</button><button id="folder-up">Up</button></div><p id="folder-error" role="status"></p><div class="browse-list" id="folder-list"></div><div class="actions"><button id="folder-cancel">Cancel</button><button id="folder-select" class="primary">Select this folder</button></div></dialog>
 <dialog id="confirm" aria-labelledby="review-title"><h2 id="review-title">Review exact changes</h2><p>These canonical directories will be saved for the next manual start. The running connector will not change.</p><pre id="review-text"></pre><div class="actions"><button id="cancel">Cancel</button><button id="save" class="primary">Save reviewed settings</button></div></dialog>
 <script nonce="NONCE">
@@ -462,14 +514,172 @@ async function copyText(text,button){
 }
 document.addEventListener('click',event=>{const button=event.target instanceof Element?event.target.closest('[data-copy]'):null;if(button)copyText(button.dataset.copy,button)});
 $('hooks-refresh').onclick=()=>{if(!hooksLoadBusy)loadHooks()};
-$('reload').onclick=load;window.addEventListener('beforeunload',e=>{if((saved&&draft&&JSON.stringify(draft)!==JSON.stringify(saved.selection))||globalDirty()){e.preventDefault();e.returnValue=''}});
+// Workspace policy editor. The form is the single source of the draft: every
+// keystroke re-serializes the document, unset fields are omitted entirely
+// (the strict schema rejects nulls), and saving round-trips through the
+// packaged validator, which refuses and restores on any schema violation.
+let policySaved=null,policyBusy=false,policyReadOnly=false,policyBaseline='',policyMessage='';
+const POLICY_LISTS=['blockedGlobs','importantFiles','recommendedVerification'];
+const POLICY_MODE_TITLES={bashMode:'Bash mode (off/safe/full)',writeMode:'Write mode (off/handoff/workspace)',toolMode:'Tool surface (minimal/standard/full)',codexSessions:'Codex sessions (off/metadata/read)'};
+const POLICY_MODE_CHOICES={bashMode:['off','safe','full'],writeMode:['off','handoff','workspace'],toolMode:['minimal','standard','full'],codexSessions:['off','metadata','read']};
+const POLICY_CAPABILITIES={analysisEnabled:'Analysis',allowGitPush:'Git push',codeGraphEnabled:'CodeGraph index',lspEnabled:'LSP server',artifactExportEnabled:'Artifact export',localServiceProbeEnabled:'Local service probe',goalsEnabled:'Goals'};
+const POLICY_LIMIT_FIELDS=[['maxReadBytes',180000],['maxWriteBytes',1000000],['maxOutputBytes',120000],['maxBashObservedOutputBytes',16000000],['maxBashTimeoutMs',600000],['maxWorkspaceProcesses',8],['maxProcessOutputBytes',2000000],['maxProcessReadBytes',120000],['maxCheckOutputBytes',120000],['maxImportBytes',5000000],['maxSearchResults',200],['maxOperationBytes',20000000],['maxOperationFiles',128],['maxOperationDurationMs',600000],['maxOperationReceipts',256],['maxArchiveCompressedBytes',50000000],['maxArchiveEntries',1024],['maxArchiveExpandedBytes',100000000],['maxArchiveCompressionRatio',100],['maxDocumentBytes',20000000],['maxDocumentOutputBytes',180000],['maxExportBytes',5000000],['maxGoals',128],['maxGoalTasks',64],['maxGoalWorkers',4]];
+const POLICY_ANALYSIS_FIELDS=[['maxInventoryFiles',20000],['maxAnalyzedFiles',5000],['maxScannedBytes',67108864],['maxSymbols',100000],['maxRelationships',250000]];
+const POLICY_KNOWN_LIMITS=new Set(POLICY_LIMIT_FIELDS.map(([key])=>key));
+const POLICY_KNOWN_ANALYSIS=new Set(POLICY_ANALYSIS_FIELDS.map(([key])=>key));
+function policyVersion(){return $('policy-version').value==='2'?2:1}
+function buildPolicyForm(){
+  const modes=$('policy-modes');
+  for(const [key,title] of Object.entries(POLICY_MODE_TITLES)){
+    const label=document.createElement('label');label.textContent=title;label.htmlFor='policy-mode-'+key;
+    const select=document.createElement('select');select.id='policy-mode-'+key;
+    select.append(new Option('Not recorded',''));
+    for(const value of POLICY_MODE_CHOICES[key])select.append(new Option(value,value));
+    select.onchange=()=>{$('policy-toolrules-block').hidden=policyVersion()!==2;renderPolicy()};
+    modes.append(label,select);
+  }
+  const caps=$('policy-capabilities');
+  for(const [key,title] of Object.entries(POLICY_CAPABILITIES)){
+    const label=document.createElement('label');label.textContent=title;label.htmlFor='policy-cap-'+key;
+    const select=document.createElement('select');select.id='policy-cap-'+key;
+    select.append(new Option('Not recorded',''),new Option('true — enabled','true'),new Option('false — disabled','false'));
+    select.onchange=renderPolicy;caps.append(label,select);
+  }
+  const limits=$('policy-limits');
+  for(const [key,placeholder] of POLICY_LIMIT_FIELDS){
+    const label=document.createElement('label');label.textContent=key;label.htmlFor='policy-limit-'+key;
+    const input=document.createElement('input');input.type='number';input.id='policy-limit-'+key;input.min='1';input.step='1';input.placeholder=String(placeholder);
+    input.oninput=renderPolicy;limits.append(label,input);
+  }
+  const analysis=$('policy-analysis');
+  for(const [key,placeholder] of POLICY_ANALYSIS_FIELDS){
+    const label=document.createElement('label');label.textContent=key;label.htmlFor='policy-analysis-'+key;
+    const input=document.createElement('input');input.type='number';input.id='policy-analysis-'+key;input.min='1';input.step='1';input.placeholder=String(placeholder);
+    input.oninput=renderPolicy;analysis.append(label,input);
+  }
+}
+function policyRenderable(doc){
+  if(!doc||typeof doc!=='object'||Array.isArray(doc))return false;
+  if(doc.version!==1&&doc.version!==2)return false;
+  const known=new Set(['version',...POLICY_LISTS,...Object.keys(POLICY_MODE_TITLES),...Object.keys(POLICY_CAPABILITIES),'limits','analysisLimits']);
+  if(doc.version===2)known.add('toolRules');
+  for(const key of Object.keys(doc))if(!known.has(key))return false;
+  const plain=value=>Boolean(value)&&typeof value==='object'&&!Array.isArray(value);
+  for(const key of POLICY_LISTS)if(doc[key]!==undefined&&(!Array.isArray(doc[key])||doc[key].some(item=>typeof item!=='string')))return false;
+  for(const key of Object.keys(POLICY_MODE_CHOICES))if(doc[key]!==undefined&&!POLICY_MODE_CHOICES[key].includes(doc[key]))return false;
+  for(const key of Object.keys(POLICY_CAPABILITIES))if(doc[key]!==undefined&&typeof doc[key]!=='boolean')return false;
+  if(doc.limits!==undefined){if(!plain(doc.limits))return false;for(const [key,value] of Object.entries(doc.limits))if(!POLICY_KNOWN_LIMITS.has(key)||typeof value!=='number'||!Number.isFinite(value))return false;}
+  if(doc.analysisLimits!==undefined){if(!plain(doc.analysisLimits))return false;for(const [key,value] of Object.entries(doc.analysisLimits))if(!POLICY_KNOWN_ANALYSIS.has(key)||typeof value!=='number'||!Number.isFinite(value))return false;}
+  if(doc.version===2&&doc.toolRules!==undefined&&(!Array.isArray(doc.toolRules)||doc.toolRules.some(rule=>!rule||typeof rule!=='object'||Array.isArray(rule))))return false;
+  return true;
+}
+function fillPolicyForm(doc){
+  $('policy-version').value=doc?String(doc.version):'1';
+  for(const key of POLICY_LISTS)$('policy-list-'+key).value=doc&&Array.isArray(doc[key])?doc[key].join('\n'):'';
+  for(const key of Object.keys(POLICY_MODE_CHOICES))$('policy-mode-'+key).value=doc&&doc[key]!==undefined?doc[key]:'';
+  for(const key of Object.keys(POLICY_CAPABILITIES))$('policy-cap-'+key).value=doc&&typeof doc[key]==='boolean'?String(doc[key]):'';
+  for(const [key] of POLICY_LIMIT_FIELDS)$('policy-limit-'+key).value=doc&&doc.limits&&doc.limits[key]!==undefined?String(doc.limits[key]):'';
+  for(const [key] of POLICY_ANALYSIS_FIELDS)$('policy-analysis-'+key).value=doc&&doc.analysisLimits&&doc.analysisLimits[key]!==undefined?String(doc.analysisLimits[key]):'';
+  $('policy-toolrules').value=doc&&doc.version===2&&Array.isArray(doc.toolRules)?JSON.stringify(doc.toolRules,null,2):'';
+  $('policy-toolrules-block').hidden=policyVersion()!==2;
+}
+function policyDraftDoc(){
+  const doc={version:policyVersion()};
+  for(const key of POLICY_LISTS){const items=$('policy-list-'+key).value.split(/\r?\n/).map(item=>item.trim()).filter(Boolean);if(items.length)doc[key]=items;}
+  for(const key of Object.keys(POLICY_MODE_CHOICES)){const value=$('policy-mode-'+key).value;if(value)doc[key]=value;}
+  for(const key of Object.keys(POLICY_CAPABILITIES)){const value=$('policy-cap-'+key).value;if(value!=='')doc[key]=value==='true';}
+  const limits={},analysis={};
+  for(const [key] of POLICY_LIMIT_FIELDS){const raw=$('policy-limit-'+key).value.trim();if(raw!=='')limits[key]=Number(raw);}
+  if(Object.keys(limits).length)doc.limits=limits;
+  for(const [key] of POLICY_ANALYSIS_FIELDS){const raw=$('policy-analysis-'+key).value.trim();if(raw!=='')analysis[key]=Number(raw);}
+  if(Object.keys(analysis).length)doc.analysisLimits=analysis;
+  if(doc.version===2){const raw=$('policy-toolrules').value.trim();if(raw){const rules=JSON.parse(raw);if(!Array.isArray(rules))throw Error('Tool rules must be a JSON array.');doc.toolRules=rules;}}
+  return doc;
+}
+function policyDirtyState(){
+  if(!policySaved||policyReadOnly)return {dirty:false,note:''};
+  try{const text=JSON.stringify(policyDraftDoc(),null,2)+'\n';return {dirty:text!==policyBaseline,note:''};}
+  catch(error){return {dirty:true,note:error.message}}
+}
+function policyDirty(){return policyDirtyState().dirty}
+function renderPolicy(){
+  if(!policySaved)return;
+  const {dirty,note}=policyDirtyState();
+  $('policy-status').textContent=policySaved.exists
+    ?'Policy file present · '+policySaved.bytes+' bytes.'+(policyReadOnly?' This file cannot be rendered as a policy form; edit it in a terminal or remove it.':policySaved.valid===false?' The packaged validator rejects this file: '+policySaved.invalidReason:'')
+    :'No policy file yet. Saving creates .codexpro-policy.json in the primary workspace.';
+  $('policy-message').textContent=note?note+' Save stays unavailable until tool rules are a valid JSON array.':policyMessage;
+  const locked=policyBusy||policyReadOnly;
+  $('policy-version').disabled=locked;
+  for(const key of POLICY_LISTS)$('policy-list-'+key).disabled=locked;
+  for(const key of Object.keys(POLICY_MODE_CHOICES))$('policy-mode-'+key).disabled=locked;
+  for(const key of Object.keys(POLICY_CAPABILITIES))$('policy-cap-'+key).disabled=locked;
+  for(const [key] of POLICY_LIMIT_FIELDS)$('policy-limit-'+key).disabled=locked;
+  for(const [key] of POLICY_ANALYSIS_FIELDS)$('policy-analysis-'+key).disabled=locked;
+  $('policy-toolrules').disabled=locked;
+  $('policy-save').disabled=locked||!dirty||Boolean(note);
+  $('policy-discard').disabled=locked||!dirty;
+  $('policy-remove').disabled=policyBusy||!policySaved.exists;
+}
+function policyBaselineFrom(){policyBaseline=policyReadOnly?policySaved.raw:JSON.stringify(policyDraftDoc(),null,2)+'\n'}
+async function loadPolicy(){
+  policyReadOnly=false;policyMessage='';
+  $('policy-section').hidden=false;
+  $('policy-status').textContent='Loading workspace policy…';
+  try{
+    policySaved=await api('policy');
+    let parsed=null;
+    if(policySaved.exists){try{parsed=JSON.parse(policySaved.raw);}catch{parsed=null;}}
+    policyReadOnly=policySaved.exists&&!policyRenderable(parsed);
+    fillPolicyForm(policyReadOnly?null:parsed);
+    policyBaselineFrom(parsed);
+  }catch(error){
+    policySaved=null;
+    $('policy-status').textContent='Workspace policy is unavailable: '+error.message;
+    $('policy-message').textContent='';
+    for(const id of ['policy-save','policy-discard','policy-remove'])$(id).disabled=true;
+    return;
+  }
+  renderPolicy();
+}
+$('policy-version').onchange=()=>{$('policy-toolrules-block').hidden=policyVersion()!==2;renderPolicy()};
+for(const id of ['policy-list-blockedGlobs','policy-list-importantFiles','policy-list-recommendedVerification','policy-toolrules'])$(id).oninput=renderPolicy;
+$('policy-save').onclick=async()=>{
+  if(policyBusy||!policySaved)return;
+  policyBusy=true;policyMessage='';renderPolicy();
+  try{
+    const text=JSON.stringify(policyDraftDoc(),null,2)+'\n';
+    await api('policy',{revision:policySaved.revision,expectExists:policySaved.exists,text});
+    await loadPolicy();
+    policyMessage='Workspace policy saved and validated.';
+  }catch(error){policyMessage=error.message;}
+  finally{policyBusy=false;renderPolicy();}
+};
+$('policy-discard').onclick=()=>{
+  if(policyBusy||!policySaved)return;
+  let parsed=null;
+  if(policySaved.exists){try{parsed=JSON.parse(policySaved.raw);}catch{parsed=null;}}
+  policyReadOnly=policySaved.exists&&!policyRenderable(parsed);
+  fillPolicyForm(policyReadOnly?null:parsed);
+  policyBaselineFrom(parsed);
+  policyMessage='Policy edits discarded.';renderPolicy();
+};
+$('policy-remove').onclick=async()=>{
+  if(policyBusy||!policySaved||!policySaved.exists)return;
+  if(!window.confirm('Remove .codexpro-policy.json from this workspace? The launcher falls back to its built-in defaults.'))return;
+  policyBusy=true;policyMessage='';renderPolicy();
+  try{await api('policy/remove',{revision:policySaved.revision});await loadPolicy();policyMessage='Workspace policy removed.';}
+  catch(error){policyMessage=error.message;}
+  finally{policyBusy=false;renderPolicy();}
+};
+$('reload').onclick=load;window.addEventListener('beforeunload',e=>{if((saved&&draft&&JSON.stringify(draft)!==JSON.stringify(saved.selection))||globalDirty()||policyDirty()){e.preventDefault();e.returnValue=''}});
 const approvalOnly=APPROVALS_ONLY;
 if(approvalOnly){
   document.querySelector('header h1').textContent='Pending approvals';
   document.querySelector('header p').textContent='Review each exact request independently.';
   for(const section of document.querySelectorAll('main > section:not(#approvals-section),main > #editor,main > #message,main > #reload'))section.hidden=true;
   loadApprovals();
-}else{loadApprovals();load();loadGlobals();loadHooks();}
+}else{loadApprovals();load();loadGlobals();loadHooks();buildPolicyForm();loadPolicy();}
 </script></body></html>`;
 
 export async function startLocalProjectSettings(rootInput, runningAccess, listApprovals = () => [], {approvalOnly=false} = {}) {
@@ -546,8 +756,17 @@ export async function startLocalProjectSettings(rootInput, runningAccess, listAp
         ]);
         send(res,200,{project,global,...commands});return;
       }
+      if(req.method==='GET'&&url.pathname==='/api/policy'){
+        assertPrimaryIdentity();
+        const snapshot=readPolicySnapshot(root);
+        // Surface the same verdict a save would receive: a file the form can
+        // render can still be rejected by the packaged validator (apply-time
+        // ceilings), so the operator sees the true state before editing.
+        const verdict=snapshot.exists?await policyValidate(root):null;
+        send(res,200,{revision:snapshot.revision,exists:snapshot.exists,raw:snapshot.raw,bytes:snapshot.bytes.length,...(verdict?{valid:verdict.ok===true}:{}),...(verdict&&!verdict.ok?{invalidReason:verdict.error}:{})});return;
+      }
       if(req.method!=='POST'||req.headers.origin!==base||!/^application\/json(?:;|$)/i.test(req.headers['content-type']??''))fail('Invalid local request.',403);
-      const body=await readBody(req);
+      const body=await readBody(req,url.pathname==='/api/policy'?POLICY_BODY_LIMIT:BODY_LIMIT);
       if(!body||typeof body!=='object'||Array.isArray(body))fail('Invalid request.');
       if(url.pathname==='/api/global'){
         const current=globalPreferences();
@@ -591,6 +810,64 @@ export async function startLocalProjectSettings(rootInput, runningAccess, listAp
         if(!set.ok)fail('Staged-commit safety switch failed: '+set.error,502);
         const list=await hooksCliJson(['hooks','global','list','--json']);
         send(res,200,{saved:true,global:list});return;
+      }
+      if(url.pathname==='/api/policy'){
+        assertPrimaryIdentity();
+        if(typeof body.revision!=='string'||typeof body.expectExists!=='boolean'||typeof body.text!=='string')fail('Invalid policy save request.');
+        const file=path.join(root,WORKSPACE_POLICY_FILE);
+        const current=readPolicySnapshot(root);
+        if(current.exists){
+          if(!body.expectExists||current.revision!==body.revision)fail('The policy file changed elsewhere. Reload and try again.',409);
+        }else if(body.expectExists||body.revision!==current.revision)fail('The policy file changed elsewhere. Reload and try again.',409);
+        const payload=Buffer.from(body.text,'utf8');
+        if(payload.length>MAX_WORKSPACE_POLICY_BYTES)fail('The policy document is too large; limit is '+MAX_WORKSPACE_POLICY_BYTES+' bytes.',413);
+        try{JSON.parse(body.text);}catch(error){fail('The policy document is not valid JSON: '+String(error instanceof Error?error.message:error).replace(/\s+/g,' ').trim().slice(0,300));}
+        // Re-verify the on-disk identity immediately before writing so an
+        // independent edit between snapshot and write is refused, not clobbered.
+        const fresh=readPolicySnapshot(root);
+        if(fresh.revision!==current.revision)fail('The policy file changed elsewhere. Reload and try again.',409);
+        let postWriteIdentity='';
+        try{
+          fs.writeFileSync(file,payload);
+          const written=fs.lstatSync(file,{bigint:true});
+          if(written.isSymbolicLink()||!written.isFile())fail('The policy file was replaced while saving.',409);
+          postWriteIdentity=policyIdentityOf(written);
+        }catch(error){if(error&&error.status)throw error;fail('The policy document could not be written.');}
+        const verdict=await policyValidate(root);
+        if(!verdict.ok){
+          let unrestored='';
+          // The restore rewrites the snapshot bytes while the written identity
+          // still matches, so a same-file in-place edit racing inside the
+          // validation window is superseded; replacement-type changes fail the
+          // identity check and are left untouched for the operator to review.
+          try{
+            const stat=fs.lstatSync(file,{bigint:true});
+            if(stat.isFile()&&!stat.isSymbolicLink()&&policyIdentityOf(stat)===postWriteIdentity){
+              if(current.exists)fs.writeFileSync(file,current.bytes);
+              else fs.unlinkSync(file);
+            }else unrestored=' The previous policy file could not be restored; review it in a terminal.';
+          }catch{unrestored=' The previous policy file could not be restored; review it in a terminal.';}
+          fail('Policy validation failed: '+verdict.error+unrestored,400);
+        }
+        send(res,200,{saved:true,version:verdict.version});return;
+      }
+      if(url.pathname==='/api/policy/remove'){
+        assertPrimaryIdentity();
+        if(typeof body.revision!=='string')fail('Invalid policy removal request.');
+        const file=path.join(root,WORKSPACE_POLICY_FILE);
+        const current=readPolicySnapshot(root);
+        if(!current.exists)fail('The policy file is already absent.',409);
+        if(current.revision!==body.revision)fail('The policy file changed elsewhere. Reload and try again.',409);
+        // Re-read immediately before the unlink so a concurrent replacement
+        // or in-place edit cannot be removed under a stale snapshot (the same
+        // immediate re-verify the save path performs before writing).
+        const freshForRemove=readPolicySnapshot(root);
+        if(!freshForRemove.exists||freshForRemove.revision!==current.revision)fail('The policy file changed elsewhere. Reload and try again.',409);
+        try{fs.unlinkSync(file);}catch{fail('The policy file could not be removed.');}
+        let gone=false;
+        try{fs.lstatSync(file,{bigint:true});}catch(error){gone=error.code==='ENOENT';}
+        if(!gone)fail('The policy file could not be removed.');
+        send(res,200,{removed:true});return;
       }
       fail('Not found.',404);
     }catch(error){send(res,error instanceof SettingsConflictError?409:error.status??400,{error:error instanceof Error?error.message:'Invalid request'});}

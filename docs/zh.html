@@ -84,6 +84,8 @@
           <div><strong>Minimal / Standard / Full</strong><p>选择可用 MCP 工具。默认使用 Standard。</p></div>
           <div><strong>Workspace / Handoff / Off</strong><p>允许直接编辑、交接计划或禁用写入。</p></div>
           <div><strong>Safe / Full / Off</strong><p>选择 Shell 权限。Full Bash 不是沙箱。</p></div>
+          <div><strong>访问模式：Safe / Full / Unrestricted</strong><p>Safe 仅提供已配置根目录的受限访问，为默认模式；Full 提供更广的已配置根目录访问；Unrestricted 仅在明确同意并主动选择时开放操作系统可访问路径。</p></div>
+          <div><strong>操作员审批</strong><p>后果性操作会创建一条待审批请求，10 分钟后过期，且只有操作员启动器可以批准；拒绝时始终说明原因。</p></div>
         </div>
       </section>
       <section class="section" id="reference">
@@ -92,6 +94,7 @@
           <div><strong>检查与编辑</strong><p>搜索、项目上下文、受控变更、Git 审查与可选代码智能。</p></div>
           <div><strong>验证与恢复</strong><p>Bash 输出、测试、持久任务、检查点与 Goals。</p></div>
           <div id="testing-labs"><strong>测试实验室</strong><p>反事实测试与离线契约场景。 <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/testing-labs.md">指南</a></p></div>
+          <div><strong>本地设置编辑器</strong><p>访问模式、项目、全局偏好（自动更新、服务探测、可选的脚本审批门控）、工作区策略（限制、屏蔽路径、重要文件），另附带实时值与启动配方的高级环境参考。</p></div>
         </div>
         <p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/FEATURES.md">功能参考</a> · <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/usage-workflows.md">进阶工作流</a></p>
       </section>
@@ -106,7 +109,7 @@
       </section>
       <section class="section safety">
         <div><p class="eyebrow">信任边界</p><h2>本地访问，明确授权。</h2></div>
-        <div><p>仅使用可信项目与限定目录，保持身份验证开启。CodexPro Full 不解锁模型、不绕过额度限制，也不提供操作系统级隔离。</p><p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/SECURITY.md">安全政策</a></p></div>
+        <div><p>仅使用可信项目与限定目录，保持身份验证开启。后果性操作需要操作员审批，脚本文件执行也可通过可选门控（默认关闭）要求审批——审批只是对决策把关，并非沙箱。CodexPro Full 不解锁模型、不绕过额度限制，也不提供操作系统级隔离。</p><p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/SECURITY.md">安全政策</a></p></div>
       </section>
     </main>
     <footer class="site-footer">

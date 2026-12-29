@@ -101,7 +101,13 @@ These flags apply to this launch. Use `codexpro settings` to save your preferenc
 | `codexpro status` | Check the running instance |
 | `codexpro doctor` | Diagnose prerequisites and connection |
 | `codexpro settings` | Review or change next-launch settings |
+| Press `o` in the launcher | Open the local status page and its Settings editor (saved profile, global preferences, hooks, workspace policy) |
+| `codexpro approvals` | Decide pending command approvals in a separate terminal (press `a` in the interactive launcher); unanswered requests expire after ten minutes |
 | `codexpro stop` | Stop the intended workspace's instance |
+
+### Settings and approvals
+
+Press `o` in the running launcher to open the local status page; its **Settings** editor saves the next-launch profile (access profile, project roots, Bash and Git executables), per-user **Global preferences** (startup auto-update is on by default; the default local-service probe and the script-execution approval gate are off), hooks switches and the workspace policy for the project. The server `/setup` page hosts the Settings form and the advanced environment reference of `CODEXPRO_*` knobs. Approval decisions are operator actions: pending command approvals surface in the launcher (press `a`) or through `codexpro approvals` in a separate local terminal, and unanswered requests expire after ten minutes. See [configuration surfaces](FEATURES.md#settings-and-configuration-surfaces) and [task workflows](docs/usage-workflows.md) for depth.
 
 ### Runtime and profile lifecycle
 

@@ -11,7 +11,7 @@
     <meta name="robots" content="index, follow" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="CodexPro Full" />
-    <meta property="og:description" content="Local MCP bridge: connect ChatGPT (Secure MCP Tunnel), Claude Desktop or ZCode (local stdio) and work on repos you explicitly allow." />
+    <meta property="og:description" content="Local MCP bridge: connect ChatGPT (Secure MCP Tunnel), Claude Desktop or ZCode (local stdio) and work on repos you explicitly allow, with ngrok/Cloudflare/Tailscale HTTP fallbacks." />
     <meta property="og:url" content="https://practicalswan.github.io/CodexPro-Full/" />
     <meta property="og:image" content="https://raw.githubusercontent.com/PracticalSwan/CodexPro-Full/main/docs/og.svg" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -84,6 +84,8 @@
           <div><strong>Minimal / Standard / Full</strong><p>Select the available MCP tools. Standard is the default.</p></div>
           <div><strong>Workspace / Handoff / Off</strong><p>Allow direct edits, planning handoffs or no writes.</p></div>
           <div><strong>Safe / Full / Off</strong><p>Choose shell access. Full Bash is not a sandbox.</p></div>
+          <div><strong>Access profiles: Safe / Full / Unrestricted</strong><p>Safe grants restricted configured-root access and is the default. Full grants expanded configured-root access. Unrestricted opens OS-accessible paths only through deliberate opt-in with explicit consent.</p></div>
+          <div><strong>Operator approval</strong><p>Consequential operations open a pending approval that expires after 10 minutes; only the operator launcher can approve it, and refusals always name their reason.</p></div>
         </div>
       </section>
       <section class="section" id="reference">
@@ -92,6 +94,7 @@
           <div><strong>Inspect and edit</strong><p>Search, project context, guarded changes, Git review and optional code intelligence.</p></div>
           <div><strong>Verify and recover</strong><p>Bash transcripts, tests, durable jobs, checkpoints and Goals.</p></div>
           <div id="testing-labs"><strong>Testing Labs</strong><p>Counterfactual tests and offline contract scenarios. <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/testing-labs.md">Guide</a></p></div>
+          <div><strong>Local settings editor</strong><p>Access profiles, projects, global preferences (auto-update, service probe, optional script-approval gate), workspace policy (limits, blocked paths, important files) — plus an advanced environment reference with live values and launch recipes.</p></div>
         </div>
         <p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/FEATURES.md">Feature reference</a> · <a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/docs/usage-workflows.md">Advanced workflows</a></p>
       </section>
@@ -106,7 +109,7 @@
       </section>
       <section class="section safety">
         <div><p class="eyebrow">Trust boundary</p><h2>Local access, explicit authority.</h2></div>
-        <div><p>Use trusted projects and scoped roots. Keep authentication enabled. CodexPro Full does not unlock models, bypass quotas or provide OS-level isolation.</p><p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/SECURITY.md">Security policy</a></p></div>
+        <div><p>Use trusted projects and scoped roots. Keep authentication enabled. Consequential operations require operator approval, and script-file execution can require approval behind an opt-in gate (default off) — approvals gate decisions, they are not sandboxing. CodexPro Full does not unlock models, bypass quotas or provide OS-level isolation.</p><p><a href="https://github.com/PracticalSwan/CodexPro-Full/blob/main/SECURITY.md">Security policy</a></p></div>
       </section>
     </main>
     <footer class="site-footer">
