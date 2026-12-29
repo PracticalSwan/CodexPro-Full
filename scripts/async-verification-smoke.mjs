@@ -52,7 +52,7 @@ if (label) {
   }, 25);
 } else complete();
 `);
-await fs.writeFile(path.join(root, 'build.cjs'), "const fs=require('fs');fs.writeFileSync('build-started.txt',String(process.pid));console.log('build start');const deadline=Date.now()+24000;const timer=setInterval(()=>{if(fs.existsSync('build-released.txt')){clearInterval(timer);}else if(Date.now()>=deadline){clearInterval(timer);process.exitCode=1;}},25);\n");
+await fs.writeFile(path.join(root, 'build.cjs'), "const fs=require('fs');fs.writeFileSync('build-started.txt',String(process.pid));console.log('build start');const deadline=Date.now()+60000;const timer=setInterval(()=>{if(fs.existsSync('build-released.txt')){clearInterval(timer);}else if(Date.now()>=deadline){clearInterval(timer);process.exitCode=1;}},25);\n");
 await fs.writeFile(path.join(root, 'src.ts'), 'export const x = 1;\n');
 const config = loadConfig([]);
 const manager = new WorkspaceManager(config);
@@ -442,10 +442,12 @@ try {
     // diagnosis).
     else if (record.state === 'queued') {
       let settled = null;
+      let settleError = null;
       try { settled = await settle(record.id); }
-      catch { /* settle's thrown evidence names the record and its states */ }
+      catch (error) { settleError = error; }
       assert.ok(settled && ['completed', 'failed', 'canceled'].includes(settled.state),
-        `queued worker fixture did not settle within the load window (state ${settled?.state ?? record.state})`);
+        `queued worker fixture did not settle within the load window (state ${settled?.state ?? record.state})` +
+        (settleError ? `; ${settleError.message}` : ''));
     }
   }
   await Promise.all([...observedWorkers].map(pid => waitPidGone(pid, 'observed fixture process')));

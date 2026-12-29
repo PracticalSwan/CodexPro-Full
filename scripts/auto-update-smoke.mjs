@@ -50,7 +50,12 @@ try {
   writeRecord('keyless-live.json',{pid:process.pid,pidStartKey:(processStartIdentity(process.pid)||{identity:''}).identity+'',runtimePid:process.pid,runtimePidStartKey:''});
   assert.equal(recordsBusy(recordsHome),true,'a live self runtime defers');
   fs.unlinkSync(path.join(runtimeDir,'keyless-live.json'));
-  writeRecord('legacy-dead.json',{pid:reusedPid});
+  // The keyless-dead fixture uses a PID beyond every supported platform's
+  // live PID space (the process-identity suite's convention): provably dead
+  // and unreusable mid-test. The previously derived arithmetic PID collided
+  // with a live process under extreme process churn and falsely deferred
+  // (2026-12-29 chain-load diagnosis).
+  writeRecord('legacy-dead.json',{pid:2_000_000_000});
   assert.equal(recordsBusy(recordsHome),false,'a keyless record naming a dead PID must not defer');
   assert.equal(selectRelease(release,'0.35.0').version,'0.36.0');
   assert.equal(selectNewestRelease([{...release,tag_name:'v0.99.0',prerelease:true},release],'0.35.3').version,'0.36.0');
