@@ -92,6 +92,7 @@ export interface CodexProConfig {
   maxDocumentOutputBytes: number;
   artifactExportEnabled: boolean;
   localServiceProbeEnabled: boolean;
+  scriptExecutionApprovalEnabled: boolean;
   maxExportBytes: number;
   goalsEnabled: boolean;
   goalDir: string;
@@ -536,6 +537,7 @@ export function loadConfig(argv = process.argv.slice(2)): CodexProConfig {
         ? args["tool-cards"]
         : undefined;
   const localServiceProbeArg = args["local-service-probe"] === true ? "true" : typeof args["local-service-probe"] === "string" ? args["local-service-probe"] : undefined;
+  const scriptApprovalArg = args["script-approval"] === true ? "true" : typeof args["script-approval"] === "string" ? args["script-approval"] : undefined;
   const extraBlockedGlobs = splitList(process.env.CODEXPRO_BLOCKED_GLOBS, ",");
   const host = hostArg ?? process.env.CODEXPRO_HOST ?? process.env.HOST ?? "127.0.0.1";
   const authToken = process.env.CODEXPRO_HTTP_TOKEN ?? process.env.CODEBASE_BRIDGE_HTTP_TOKEN;
@@ -653,6 +655,10 @@ export function loadConfig(argv = process.argv.slice(2)): CodexProConfig {
     maxDocumentOutputBytes: numberFrom(process.env.CODEXPRO_MAX_DOCUMENT_OUTPUT_BYTES, maxReadBytes, 1_000, 2_000_000),
     artifactExportEnabled: boolFrom(process.env.CODEXPRO_ARTIFACT_EXPORT, false),
     localServiceProbeEnabled: boolFrom(localServiceProbeArg ?? process.env.CODEXPRO_LOCAL_SERVICE_PROBE, false),
+    // Opt-in script-file execution gate (2026-12-28): classifier consults this
+    // so shell heads that run a script file ask instead of advising. Default
+    // off preserves the decided capability parity with node/python/npm-exec.
+    scriptExecutionApprovalEnabled: boolFrom(scriptApprovalArg ?? process.env.CODEXPRO_SCRIPT_EXECUTION_APPROVAL, false),
     maxExportBytes: numberFrom(process.env.CODEXPRO_MAX_EXPORT_BYTES, 5_000_000, 1_000, 50_000_000),
     goalsEnabled: boolFrom(process.env.CODEXPRO_GOALS, false),
     goalDir: expandHome(process.env.CODEXPRO_GOAL_DIR || path.join(os.homedir(), ".codexpro", "goals")),

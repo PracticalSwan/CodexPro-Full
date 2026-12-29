@@ -623,6 +623,10 @@ function buildProfilePayload(config: CodexProConfig, existing: WorkspaceProfile,
     ...(existing.accessProfile ? { accessProfile: existing.accessProfile } : {}),
     ...(existing.hostScopeRoots !== undefined ? { hostScopeRoots: existing.hostScopeRoots } : {}),
     ...(existing.unrestrictedHostAccess !== undefined ? { unrestrictedHostAccess: existing.unrestrictedHostAccess } : {}),
+    // Capability flags the Settings form does not render are carried forward
+    // so a server-side save can never silently clear a workspace-level opt-in
+    // (the gate flag is materialized into the profile by the launcher CLI).
+    ...(existing.scriptExecutionApprovalEnabled !== undefined ? { scriptExecutionApprovalEnabled: existing.scriptExecutionApprovalEnabled } : {}),
     ...(next.noInstallCloudflared ? { noInstallCloudflared: true } : {})
   };
 }

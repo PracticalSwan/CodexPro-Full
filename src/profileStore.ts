@@ -50,6 +50,7 @@ export interface WorkspaceProfile {
   analysisEnabled?: boolean;
   artifactExportEnabled?: boolean;
   localServiceProbeEnabled?: boolean;
+  scriptExecutionApprovalEnabled?: boolean;
   goalsEnabled?: boolean;
   codeGraphEnabled?: boolean;
   codeGraphExecutable?: string;
@@ -93,6 +94,7 @@ export interface RuntimeConnection {
   analysisEnabled?: boolean;
   artifactExportEnabled?: boolean;
   localServiceProbeEnabled?: boolean;
+  scriptExecutionApprovalEnabled?: boolean;
   goalsEnabled?: boolean;
   codeGraphEnabled?: boolean;
   lspEnabled?: boolean;
@@ -114,8 +116,20 @@ function userProbePreference(): boolean {
   }
 }
 
+function userScriptApprovalPreference(): boolean {
+  try {
+    const raw = readSettingsJson(path.join(codexProHome(), "user-preferences.json"));
+    return Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && (raw as { scriptExecutionApprovalEnabled?: unknown }).scriptExecutionApprovalEnabled === true);
+  } catch {
+    return false; // Missing/invalid preferences never turn on the default-off gate.
+  }
+}
+
 function userDefaultProfile(): WorkspaceProfile {
-  return userProbePreference() ? { localServiceProbeEnabled: true } : {};
+  return {
+    ...(userProbePreference() ? { localServiceProbeEnabled: true } : {}),
+    ...(userScriptApprovalPreference() ? { scriptExecutionApprovalEnabled: true } : {})
+  };
 }
 
 export function profileDir(): string {
@@ -178,6 +192,10 @@ export function readWorkspaceProfile(root: string): WorkspaceProfile {
 }
 
 export function saveWorkspaceProfile(root: string, profile: WorkspaceProfile, expected?: WorkspaceProfile): string {
+  // Capability flags (analysisEnabled … scriptExecutionApprovalEnabled) are
+  // preserved by the CALLER's payload (capabilityProfileEntries in the
+  // launcher CLI, the HTTP save's carry-forward in src/http.ts): a future
+  // writer that omits them silently clears the workspace-level opt-ins.
   const canonicalRoot = canonicalRootForIdentity(root);
   const filePath = profilePathForRoot(canonicalRoot);
   const { profilePath: _profilePath, syncCallDeadlineMode: _oldMode, syncCallDeadlineMs: _oldMs, ...rest } = profile as WorkspaceProfile & { syncCallDeadlineMode?: unknown; syncCallDeadlineMs?: unknown };

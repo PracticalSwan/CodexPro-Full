@@ -14,7 +14,7 @@ const nextRoot = path.join(base, 'two');
 const thirdRoot = path.join(base, 'three');
 for (const dir of [home, otherHome, root, nextRoot, thirdRoot]) mkdirSync(dir);
 function run(args, selectedHome = home) {
-  const env = { ...process.env, CODEXPRO_HOME: selectedHome, CODEXPRO_LOCAL_SERVICE_PROBE: '' };
+  const env = { ...process.env, CODEXPRO_HOME: selectedHome, CODEXPRO_LOCAL_SERVICE_PROBE: '', CODEXPRO_SCRIPT_EXECUTION_APPROVAL: '' };
   const result = spawnSync(process.execPath, ['scripts/codexpro.mjs', ...args], { cwd: repo, env, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr + result.stdout);
   return result.stdout;
@@ -49,6 +49,21 @@ try {
   mkdirSync(later);
   run(['settings', 'set', '--root', later, '--tunnel', 'none']);
   assert.notEqual(savedProfile(later).localServiceProbeEnabled, true);
+  // The script-execution approval preference follows the same lifecycle
+  // (2026-12-28 operator decision, default off).
+  run(['settings', 'user-default', '--script-approval', 'on']);
+  assert.equal(JSON.parse(readFileSync(path.join(home, 'user-preferences.json'), 'utf8')).scriptExecutionApprovalEnabled, true);
+  run(['settings', 'set', '--root', root, '--tunnel', 'none']);
+  assert.equal(savedProfile(root).scriptExecutionApprovalEnabled, true);
+  run(['settings', 'set', '--root', nextRoot, '--tunnel', 'none', '--script-approval', 'off']);
+  assert.equal(savedProfile(nextRoot).scriptExecutionApprovalEnabled, false);
+  run(['settings', 'user-default', '--script-approval', 'off']);
+  const gated = path.join(base, 'gated');
+  mkdirSync(gated);
+  run(['settings', 'set', '--root', gated, '--tunnel', 'none']);
+  assert.notEqual(savedProfile(gated).scriptExecutionApprovalEnabled, true);
+  const report = JSON.parse(run(['settings', 'user-default']));
+  assert.deepEqual(report, { localServiceProbeEnabled: false, scriptExecutionApprovalEnabled: false, autoUpdateEnabled: true });
   console.log('per-user local service probe preference smoke passed');
 } finally {
   delete process.env.CODEXPRO_HOME;

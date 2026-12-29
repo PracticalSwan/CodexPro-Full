@@ -3,8 +3,10 @@ import { hasExpandedNativeAccess, type CodexProConfig } from "./config.js";
 import { restricted, unsafeWindowsPathComponent } from "./guard.js";
 import {
   MAX_BASH_COMMAND_UTF16,
-  RSYNC_VALUE_LONG,
+  RSYNC_FLAG_LONG,
   RSYNC_VALUE_SHORT,
+  isRsyncValueLong,
+  shInvokingOptionConsumesFollower,
   inspectFullAccessSafetyForClassification,
   type SafetyAdvisory,
   type SafetyCommandInvocation,
@@ -183,6 +185,11 @@ const approvalRiskContexts: Record<string, ApprovalRiskContext> = {
     risk: "Discards local package caches or build outputs.",
     reversibility: "Cache contents are re-downloadable; builds may re-fetch and rebuild.",
     verify: ["Confirm offline work does not depend on the cache right now.", "Accept the re-fetch cost on the next build."]
+  },
+  script_execution: {
+    risk: "Runs a script file whose contents are not visible to static command inspection; the script can do anything its interpreter can.",
+    reversibility: "Effects depend on the script contents; read the file and keep a copy before running it so it can be reviewed afterwards.",
+    verify: ["Read the script file before approving it.", "Confirm the interpreter and any arguments are the intended ones.", "Prefer submitting the script's literal commands when ordinary inspection is enough."]
   }
 };
 
@@ -468,15 +475,26 @@ function analyzeSync(context: { exe: string; argv: readonly SafetyWord[] }, work
   const { exe, argv } = context;
   const optionLike = (text: string) => exe === "robocopy" ? /^\/[A-Za-z]/.test(text) : text.startsWith("-");
   // rsync's getopt binds value-taking options (the shared RSYNC_VALUE_SHORT
-  // set and unattached value-taking long options) to the rest of their cluster
-  // or the next token; a bound value is never a transfer operand. The same
-  // binding model drives the inspector's dry-run scan, so the preview decision
-  // and the operand count can never disagree.
+  // set and the exact unattached long-option table) to the rest of their
+  // cluster or the next token; a bound value is never a transfer operand.
+  // A long option outside both exact sets binds its follower exactly like
+  // the inspector's dry-run scan does, so the two walks implement one
+  // binding model and cannot disagree (an unknown spelling errors out at
+  // rsync anyway; on a prefix-matching build the binding is the true parse).
   const operands: SafetyWord[] = [];
+  let endOfOptions = false;
   for (let i = 0; i < argv.length; i++) {
     const text = argv[i].text;
-    if (exe !== "robocopy" && !text.includes("=") && RSYNC_VALUE_LONG.test(text) && i + 1 < argv.length) { i++; continue; }
-    if (exe !== "robocopy" && /^-[a-z]+$/i.test(text)) {
+    if (endOfOptions) { operands.push(argv[i]); continue; }
+    // A bare `--` reached as its own token is the end-of-options terminator:
+    // popt never treats it as an unknown long, and every following token is a
+    // transfer operand (a value option still consumes it as a VALUE via the
+    // bound-consumption branches above, matching the dry-run scan's slice).
+    if (exe !== "robocopy" && text === "--") { endOfOptions = true; continue; }
+    if (exe !== "robocopy" && isRsyncValueLong(text) && i + 1 < argv.length) { i++; continue; }
+    if (exe !== "robocopy" && text.startsWith("--") && !text.includes("=") &&
+        !RSYNC_FLAG_LONG.has(text.slice(2)) && i + 1 < argv.length) { i++; continue; }
+    if (exe !== "robocopy" && /^-[a-z@]+$/i.test(text)) {
       const body = text.slice(1);
       const valueIndex = [...body].findIndex(ch => RSYNC_VALUE_SHORT.has(ch));
       if (valueIndex !== -1) {
@@ -584,6 +602,63 @@ function psParameterTargets(args: readonly string[], named: readonly string[]): 
   return targets;
 }
 
+// Parameter classes for the PowerShell service cmdlets (WinPS 5.1 and
+// PowerShell 7 agree on these surfaces). Prefix abbreviations resolve only
+// when every possible expansion shares one class; an ambiguous or unknown
+// stem subtracts nothing, so the affected preview can never drop a name it
+// cannot prove is a parameter value (audit round 5 Low).
+const SERVICE_CMDLET_PARAMS = [
+  "name", "displayname", "servicename",
+  "force", "nowait", "passthru", "whatif", "confirm", "verbose", "debug",
+  "inputobject", "include", "exclude", "description", "startuptype",
+  "securitydescriptorsddl", "erroraction", "warningaction", "informationaction",
+  "errorvariable", "warningvariable", "informationvariable", "outvariable",
+  "outbuffer", "pipelinevariable"
+];
+function serviceCmdletParamClass(stem: string): "target" | "switch" | "value" | null {
+  const bare = stem.replace(/^-{1,2}/, "").toLowerCase();
+  const isTarget = (name: string) => /^(?:name|displayname|servicename)$/.test(name);
+  const isSwitch = (name: string) => /^(?:force|nowait|passthru|whatif|confirm|verbose|debug)$/.test(name);
+  if (isTarget(bare)) return "target";
+  if (isSwitch(bare)) return "switch";
+  if (/^(?:inputobject|include|exclude|description|startuptype|securitydescriptorsddl|erroraction|warningaction|informationaction|errorvariable|warningvariable|informationvariable|outvariable|outbuffer|pipelinevariable)$/.test(bare)) return "value";
+  const expansions = SERVICE_CMDLET_PARAMS.filter(name => name.startsWith(bare));
+  if (expansions.length > 0 && expansions.every(isTarget)) return "target";
+  if (expansions.length > 0 && expansions.every(isSwitch)) return "switch";
+  if (expansions.length > 0 && expansions.every(name => /^(?:inputobject|include|exclude|description|startuptype|securitydescriptorsddl|erroraction|warningaction|informationaction|errorvariable|warningvariable|informationvariable|outvariable|outbuffer|pipelinevariable)$/.test(name))) return "value";
+  return null;
+}
+// Values of non-target named parameters (e.g. -StartupType Disabled): removed
+// from the affected preview but never from tier matching, and a security- or
+// update-delivery-matched name is always kept.
+function psServiceParameterValues(args: readonly string[]): Set<string> {
+  const values = new Set<string>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg.startsWith("-") || arg === "-") continue;
+    const colon = arg.indexOf(":");
+    if (colon > 1) {
+      if (serviceCmdletParamClass(arg.slice(0, colon)) === "value") values.add(arg.slice(colon + 1));
+      continue;
+    }
+    if (serviceCmdletParamClass(arg) === "value" && args[i + 1] !== undefined && !args[i + 1].startsWith("-")) values.add(args[++i]);
+  }
+  return values;
+}
+// The requested startup type (-StartupType <value> or -StartupType:<value>)
+// names the requested change in the approval reason instead of a generic
+// "startup configuration" sentence (audit round 5 Low).
+function psServiceStartupType(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const attached = /^-(?:st|sta|star|start|startu|startup|startupt|startupty|startuptyp|startuptype)(?::(.+))?$/i.exec(args[i]);
+    if (attached) {
+      if (attached[1] !== undefined) return attached[1];
+      if (args[i + 1] !== undefined && !args[i + 1].startsWith("-")) return args[++i];
+    }
+  }
+  return undefined;
+}
+
 // schtasks names its task with `/tn <name>` or the attached `/tn:<name>` form;
 // the same `/x value` and `/x:value` shapes carry the verb's other operands.
 function schtasksTaskName(args: readonly string[]): string | undefined {
@@ -611,7 +686,7 @@ function serviceVerbLabel(exe: string): string {
 // Detection of approval- and denial-class commands that today pass with at most
 // an advisory. Applied to every parsed invocation, nested payloads included, so
 // a hidden approval-class command cannot ride inside a shell wrapper.
-function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: string): Outcome | null {
+function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: string, scriptApproval = false): Outcome | null {
   const { exe, argv, dialect } = invocation;
   const args = wordList(argv);
   const dynamicArg = argv.some(word => word.dynamic);
@@ -648,6 +723,139 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
   // a nonblocking double-check warning instead of a silent allow.
   if (["pip", "pip3", "conda", "gem", "cargo"].includes(exe) && ["uninstall", "remove"].includes(args[0] ?? "")) {
     return warn("system_administration", `uninstalls a ${exe} package from its active environment; reinstall the package to restore it`, displayWords(...args.slice(1).filter(arg => !arg.startsWith("-"))));
+  }
+  // Opt-in script-file execution gate (2026-12-28 operator decision, default
+  // off via scriptExecutionApprovalEnabled): a shell head that runs a script
+  // FILE asks instead of riding the custom_script advisory. Payload forms
+  // (-Command, -c) keep their own inspection, interpreter heads without a
+  // script operand (interactive sessions) stay advisory, and the rule is
+  // dialect-invariant like every classification rule.
+  if (scriptApproval && (exe === "powershell" || exe === "pwsh" || ["bash", "sh", "dash", "zsh", "ksh"].includes(exe))) {
+    const ask = (script: string) => requireApproval("script_execution",
+      `runs the script file ${script} through ${exe}; the script's effects are not visible to static command inspection, so read the script before approving`,
+      displayWords(script));
+    // A bare PowerShell positional may also be a command ("powershell
+    // Get-Process"), so the ask names the operand instead of asserting a
+    // script file — still an ask (safe over-tier).
+    const positionalAsk = (operand: string) => requireApproval("script_execution",
+      `has ${exe} execute the operand ${operand} directly — PowerShell treats it as a script file or command; its effects are not visible to static command inspection, so review it before approving`,
+      displayWords(operand));
+    if (exe === "powershell" || exe === "pwsh") {
+      // Documented CLI parameter classes; a prefix resolves only when every
+      // expansion shares one class. Unknown or ambiguous spellings consume
+      // nothing, so an unrecognized `-x` never hides the script operand —
+      // asking is the safe direction for this opt-in gate.
+      const psParamClass = (stem: string): "value" | "switch" | null => {
+        const classes: Record<string, "value" | "switch"> = {
+          executionpolicy: "value", ep: "value", psconsolefile: "value", inputformat: "value", outputformat: "value", windowstyle: "value",
+          version: "value", workingdirectory: "value", configurationname: "value", settingsfile: "value",
+          file: "value", command: "value", encodedcommand: "value",
+          noprofile: "switch", nologo: "switch", noninteractive: "switch", sta: "switch",
+          mta: "switch", noexit: "switch", login: "switch", help: "switch"
+        };
+        const bare = stem.replace(/^-{1,2}/, "").toLowerCase();
+        if (classes[bare] !== undefined) return classes[bare];
+        const expansions = Object.keys(classes).filter(name => name.startsWith(bare));
+        if (expansions.length === 0) return null;
+        const expanded = new Set(expansions.map(name => classes[name]));
+        return expanded.size === 1 ? [...expanded][0] : null;
+      };
+      let script: string | undefined;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        // PowerShell treats the first positional as the command to run and the
+        // rest as its arguments, so the walk stops there (the ask names the
+        // executing operand, not one of its arguments).
+        if (!arg.startsWith("-") || arg === "-") { if (arg !== "-") script = arg; break; }
+        // A payload spelling reached BEFORE any script entry (-File token or
+        // positional operand) owns the rest of the command line — the host
+        // consumes it as -Command/-EncodedCommand text — so the gate stays
+        // out and the payload inspection rules apply. After a script entry
+        // the same spelling is only a script argument (the host runs the
+        // script), and the walk has already returned its ask by then
+        // (round-3 review: the positional entry counts like `-File`).
+        if (/^-(?:c|co|com|comm|comma|comman|command|commandwithargs|cwa|e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)$/i.test(arg)) return null;
+        const colon = arg.indexOf(":");
+        const stem = colon > 1 ? arg.slice(0, colon) : arg;
+        if (/^-(?:f|fi|fil|file)$/i.test(stem)) {
+          const stdinAsk = () => requireApproval("unresolved_target", "the host reads the script from standard input, so the payload never appears in argv and cannot be inspected; submit the literal script contents instead");
+          if (colon > 1) {
+            const value = arg.slice(colon + 1);
+            // `-File -` reads the script from standard input: the payload never
+            // appears in argv, so it asks like the other opaque payloads.
+            if (value === "-") return stdinAsk();
+            if (value) return ask(value);
+          } else if (args[i + 1] !== undefined) {
+            // The host binds the next token as the -File value unconditionally
+            // (probe: `Processing -File '-NonInteractive' failed because the
+            // file does not have a '.ps1' extension`), dash prefix or not;
+            // only the exact `-` value reads standard input.
+            const value = args[++i];
+            if (value === "-") return stdinAsk();
+            return ask(value);
+          }
+          continue;
+        }
+        if (colon === -1 && psParamClass(stem) === "value" && args[i + 1] !== undefined && !args[i + 1].startsWith("-")) i++;
+      }
+      if (script !== undefined) return positionalAsk(script);
+      return null;
+    }
+    // POSIX shells: only the exact `-o`/`--rcfile`/`--init-file` spellings
+    // consume a follower (--rcfile shapes interactive shells and is left
+    // unbound otherwise — an unbound spelling can only over-ask, never hide
+    // the operand). An unknown spelling never consumes anything, so it
+    // cannot hide the script operand from the ask. A payload spelling before
+    // the script operand (or `--`) owns the shell; after it, the spelling is
+    // a script argument (round-3 review — mirrors the PowerShell rule).
+    const consumed = new Set<number>();
+    let firstScriptEntry = -1;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      // bash documents `-` as equivalent to `--`: both end the options and
+      // the following token is the script file (host-confirmed: `bash -
+      // deploy.sh` runs the script).
+      if (arg === "--" || arg === "-") { firstScriptEntry = i + 1 < args.length ? i + 1 : -1; break; }
+      if (!arg.startsWith("-") && !arg.startsWith("+")) { firstScriptEntry = i; break; }
+      if (shInvokingOptionConsumesFollower(arg) && (arg === "--rcfile" || arg === "--init-file" || (args[i + 1] !== undefined && !args[i + 1].startsWith("-")))) { consumed.add(i + 1); i++; }
+    }
+    // A consumed position (an invoking option's value, e.g. the `-c` inside
+    // `bash --rcfile -c deploy.sh`) is never a payload carrier — the host
+    // binds it as the option's value and runs the script entry (round-10
+    // review).
+    const payloadIndex = args.findIndex((arg, idx) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg) && !consumed.has(idx));
+    if (payloadIndex !== -1 && (firstScriptEntry === -1 || payloadIndex < firstScriptEntry)) return null;
+    let script: string | undefined;
+    let rcfileCandidate: string | undefined;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      // `-` and `--` end the options: the next token is the script name even
+      // when it is dash-leading (the dash-leading filename is trivially
+      // creatable).
+      if (arg === "-" || arg === "--") {
+        const next = args[i + 1];
+        if (next !== undefined && next !== "-") script = next;
+        break;
+      }
+      if (!arg.startsWith("-") && !arg.startsWith("+")) { script = arg; break; }
+      // An rcfile value is the file an INTERACTIVE shell sources — the ask
+      // falls back to it only when no always-executed script operand follows
+      // (`bash -i --rcfile x.sh` asks x.sh; `bash --rcfile x.sh deploy.sh`
+      // asks deploy.sh, the script the host actually runs).
+      const rcfile = /^--(?:rcfile|init-file)=(.+)$/.exec(arg);
+      if (rcfile) rcfileCandidate ??= rcfile[1];
+      if (shInvokingOptionConsumesFollower(arg)) {
+        const unconditional = arg === "--rcfile" || arg === "--init-file";
+        if (args[i + 1] !== undefined && (unconditional || !args[i + 1].startsWith("-"))) {
+          if (unconditional) rcfileCandidate ??= args[++i];
+          else i++;
+        }
+        continue;
+      }
+    }
+    if (script !== undefined) return ask(script);
+    if (rcfileCandidate !== undefined) return ask(rcfileCandidate);
+    return null;
   }
   // Windows registry and persisted configuration.
   if (exe === "reg") {
@@ -764,13 +972,26 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       // so a parameter token in the service position means the service name is
       // missing — it can never contain `=`.
       if (dynamicArg || !service || /^[a-z]+=/i.test(service) || argv[1]?.dynamic) return requireApproval("unresolved_target", "service configuration with an unresolved service name; submit the exact literal service name");
+      // Name the requested persistence change in the reason: the documented
+      // `start= disabled` spelling (key= and value as separate tokens) or the
+      // attached `start=disabled` form (audit round 5 Low).
+      let startValue: string | undefined;
+      for (let i = 2; i < args.length; i++) {
+        const pair = /^start=(.*)$/i.exec(args[i]);
+        if (!pair) continue;
+        if (pair[1] !== "" && !pair[1].startsWith("=")) startValue = pair[1];
+        // A key-shaped follower is another option's name (or a degenerate
+        // spelling that errors out at sc), never start's value — the reason
+        // then stays generic instead of quoting garbage.
+        else if (args[i + 1] !== undefined && !args[i + 1].startsWith("-") && !/^[a-z]+=/i.test(args[i + 1])) startValue = args[++i];
+      }
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `reconfigures a security service (${service}); disabling protection persists until reverted, so verify the service name before approving`, displayWords(service));
       }
       if (UPDATE_DELIVERY_SERVICES.test(service)) {
-        return requireApproval("system_administration", `changes the startup configuration of the update-delivery service ${service}; a disabled service stops receiving OS patches and Defender signature updates until re-enabled, so record the previous value first so it can be restored`, displayWords(service));
+        return requireApproval("system_administration", `sets the start= configuration of the update-delivery service ${service}${startValue ? ` to ${startValue}` : ""}; a disabled service stops receiving OS patches and Defender signature updates until re-enabled, so record the previous value first so it can be restored`, displayWords(service));
       }
-      return warn("system_administration", `changes the configuration of service ${service}; re-run sc config with the previous value to revert`, displayWords(service));
+      return warn("system_administration", `changes the configuration of service ${service}${startValue ? ` (start= to ${startValue})` : ""}; re-run sc config with the previous value to revert`, displayWords(service));
     }
     if (verb === "stop") {
       const service = args[1] ?? "";
@@ -941,16 +1162,30 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     const displayNameTargets = psParameterTargets(args, ["-displayname"]);
     const securityHit = candidates.some(service => WINDOWS_SECURITY_SERVICES.test(service)) ||
       displayNameTargets.some(name => /defender|security\s*(?:health|center)/i.test(name));
+    // Tier matching stays over-inclusive, but the affected preview subtracts
+    // values of non-target parameters (e.g. the -StartupType value) so the
+    // bound target set names services only; a matched security or
+    // update-delivery name is always kept (audit round 5 Low).
+    const parameterValues = psServiceParameterValues(args);
+    const previewTargets = candidates.filter(candidate =>
+      !parameterValues.has(candidate) || WINDOWS_SECURITY_SERVICES.test(candidate) || UPDATE_DELIVERY_SERVICES.test(candidate));
+    const preview = previewTargets.length > 0 ? previewTargets : candidates;
+    const startupType = psServiceStartupType(args);
+    // The reason parenthetical quotes the same filtered service list as the
+    // affected preview, never a parameter value (round-4 review polish).
     if (securityHit) {
-      return requireApproval("security_state", `${serviceVerbLabel(exe)} a security service (${candidates.join(", ")}); the change persists until reverted, so verify the service name before approving`, displayWords(...candidates));
+      return requireApproval("security_state", `${serviceVerbLabel(exe)} a security service (${preview.join(", ")}); the change persists until reverted, so verify the service name before approving`, displayWords(...preview));
     }
     // Set-Service exists to persist configuration: a startup-type change on an
-    // update-delivery service asks (operator decision 1), while stop-family
-    // verbs and metadata-only changes stay at the warn tier.
-    if (exe === "set-service" && candidates.some(service => UPDATE_DELIVERY_SERVICES.test(service)) && args.some(arg => /^-startuptype/i.test(arg))) {
-      return requireApproval("system_administration", `changes the startup configuration of the update-delivery service (${candidates.join(", ")}); a disabled service stops receiving OS patches and Defender signature updates until re-enabled, so record the previous value first so it can be restored`, displayWords(...candidates));
+    // update-delivery service asks (operator decision 1) — the full
+    // `-StartupType` spelling or any unambiguous abbreviation of it (the same
+    // spellings the reason helper resolves, e.g. `-Sta:Disabled`), while
+    // stop-family verbs and metadata-only changes stay at the warn tier.
+    if (exe === "set-service" && candidates.some(service => UPDATE_DELIVERY_SERVICES.test(service)) &&
+        (args.some(arg => /^-startuptype/i.test(arg)) || startupType !== undefined)) {
+      return requireApproval("system_administration", `sets the startup type of the update-delivery service (${preview.join(", ")})${startupType ? ` to ${startupType}` : ""}; a disabled service stops receiving OS patches and Defender signature updates until re-enabled, so record the previous value first so it can be restored`, displayWords(...preview));
     }
-    return warn("system_administration", `${serviceVerbLabel(exe)} service ${candidates.join(", ")}; ${exe === "set-service" ? "re-run Set-Service with the previous value to revert" : "start it again to restore"}`, displayWords(...candidates));
+    return warn("system_administration", `${serviceVerbLabel(exe)} service ${preview.join(", ")}${exe === "set-service" && startupType ? ` (startup type to ${startupType})` : ""}; ${exe === "set-service" ? "re-run Set-Service with the previous value to revert" : "start it again to restore"}`, displayWords(...preview));
   }
   if (exe === "stop-process") {
     const targets = psParameterTargets(args, ["-name", "-id"]).map(target => target.replace(/\.exe$/i, ""));
@@ -991,7 +1226,9 @@ function outcomeAdvisory(outcome: Outcome): SafetyAdvisory {
  * string means no cwd was available (literal words are then not canonicalized).
  */
 export function classifyCommand(command: string, dialect: SafetyDialect, workspacePath: string, config: CodexProConfig): CommandClassification {
-  void config; // Reserved for the pinned interface; mode gating happens in the callers.
+  // The opt-in script-file gate is the first config input to classification
+  // (2026-12-28 operator decision); mode gating still happens in the callers.
+  const scriptApproval = config.scriptExecutionApprovalEnabled === true;
   // Plain output discard is not a reserved-variable mutation. Recognize only
   // the ordinary, standalone directory-creation form; the original command
   // is executed unchanged and its RHS still passes the complete inspector.
@@ -1031,7 +1268,7 @@ export function classifyCommand(command: string, dialect: SafetyDialect, workspa
     outcomes.push(analyzeDenial(denial, workspacePath));
   }
   for (const invocation of inspection.invocations) {
-    const detected = detectInvocation(invocation, workspacePath);
+    const detected = detectInvocation(invocation, workspacePath, scriptApproval);
     if (!detected) continue;
     // xargs appends unenumerable stdin items to the command operands, so any
     // detected outcome under xargs asks instead of executing or warning.

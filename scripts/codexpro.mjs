@@ -76,6 +76,7 @@ Usage:
   codexpro start --tunnel openai --openai-tunnel-id tunnel_...
   codexpro settings
   codexpro settings user-default --local-service-probe on|off
+  codexpro settings user-default --script-approval on|off
   codexpro settings user-default --auto-update on|off
   codexpro profiles list|show
   codexpro status [--root /path/to/repo] [--json]
@@ -155,6 +156,8 @@ Options:
   --artifact-export <on|off> Enable export_file. Default: off unless saved.
   --local-service-probe <on|off>
                              Enable the default-off Full-mode loopback GET/HEAD probe.
+  --script-approval <on|off> Require approval for shell heads that run a script file
+                             (powershell/pwsh -File, bash/sh script.sh). Default: user preference (off).
   --goals <on|off>           Enable Durable Goal tools. Default: off unless saved.
   --codegraph <on|off>       Enable optional CodeGraph integration. Default: off unless saved.
   --lsp <on|off>             Enable configured LSP integration. Default: off.
@@ -259,6 +262,7 @@ Workspace settings:
   codexpro settings set --tunnel ngrok --hostname your-domain.ngrok-free.dev
   codexpro settings set --project /path/to/another/repo
   codexpro settings user-default --local-service-probe on|off
+  codexpro settings user-default --script-approval on|off
   codexpro settings user-default --auto-update on|off
   codexpro settings set --clear-projects
   codexpro settings use
@@ -457,7 +461,7 @@ function parseArgs(argv) {
       if (['root','allow-root','project'].includes(key) && !value.trim()) throw new Error(`--${key} requires an explicit directory.`);
       if (key === 'allow-root' || key === 'project') out.allowRoots.push(value);
       else {
-        const aliases = { analysis: 'analysisEnabled', 'artifact-export': 'artifactExportEnabled', 'local-service-probe': 'localServiceProbeEnabled', goals: 'goalsEnabled', codegraph: 'codeGraphEnabled', lsp: 'lspEnabled', 'allow-git-push': 'allowGitPush', 'inherit-env': 'inheritEnv' };
+        const aliases = { analysis: 'analysisEnabled', 'artifact-export': 'artifactExportEnabled', 'local-service-probe': 'localServiceProbeEnabled', 'script-approval': 'scriptExecutionApprovalEnabled', goals: 'goalsEnabled', codegraph: 'codeGraphEnabled', lsp: 'lspEnabled', 'allow-git-push': 'allowGitPush', 'inherit-env': 'inheritEnv' };
         const field = aliases[key] ?? key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
         if (['savedAccessProfile','savedHostScopeRoots','unrestrictedHostAccess','savedUnrestrictedHostAccess'].includes(field)) throw new Error('Internal access preference fields are not CLI options.');
         out[field] = value;
@@ -893,8 +897,19 @@ function userProbePreference() {
   }
 }
 
+function userScriptApprovalPreference() {
+  try {
+    return readSettingsJson(path.join(codexProHome(), 'user-preferences.json'))?.scriptExecutionApprovalEnabled === true;
+  } catch {
+    return false; // An invalid preference file must never enable an opt-in capability.
+  }
+}
+
 function userDefaultProfile() {
-  return userProbePreference() ? { localServiceProbeEnabled: true } : {};
+  return {
+    ...(userProbePreference() ? { localServiceProbeEnabled: true } : {}),
+    ...(userScriptApprovalPreference() ? { scriptExecutionApprovalEnabled: true } : {})
+  };
 }
 
 function saveUserPreference(field, enabled) {
@@ -1004,6 +1019,10 @@ function deleteWorkspaceProfile(root, expected = loadWorkspaceProfile(root)) {
 }
 
 function saveWorkspaceProfile(root, profile, expected = loadWorkspaceProfile(root)) {
+  // Capability flags (analysisEnabled … scriptExecutionApprovalEnabled) are
+  // preserved by the CALLER's payload (capabilityProfileEntries / the HTTP
+  // save's carry-forward): a future writer that omits them silently clears
+  // the workspace-level opt-ins.
   const filePath = profilePathForRoot(root);
   updateSettingsJson(filePath, () => {
     const existing = loadWorkspaceProfile(root);
@@ -1126,6 +1145,7 @@ function saveRuntimeConnection(root, details, options = {}) {
     analysisEnabled: Boolean(options.analysisEnabled),
     artifactExportEnabled: Boolean(options.artifactExportEnabled),
     localServiceProbeEnabled: Boolean(options.localServiceProbeEnabled),
+    scriptExecutionApprovalEnabled: Boolean(options.scriptExecutionApprovalEnabled),
     goalsEnabled: Boolean(options.goalsEnabled),
     codeGraphEnabled: Boolean(options.codeGraphEnabled),
     lspEnabled: Boolean(options.lspEnabled),
@@ -1510,6 +1530,7 @@ function capabilityProfileEntries(args, profile = {}) {
     ['analysisEnabled', ['CODEXPRO_ANALYSIS'], true],
     ['artifactExportEnabled', ['CODEXPRO_ARTIFACT_EXPORT'], false],
     ['localServiceProbeEnabled', ['CODEXPRO_LOCAL_SERVICE_PROBE'], false],
+    ['scriptExecutionApprovalEnabled', ['CODEXPRO_SCRIPT_EXECUTION_APPROVAL'], false],
     ['goalsEnabled', ['CODEXPRO_GOALS'], false],
     ['codeGraphEnabled', ['CODEXPRO_CODEGRAPH'], false],
     ['lspEnabled', ['CODEXPRO_LSP'], false],
@@ -4645,6 +4666,7 @@ function printProfile(root, profile) {
     labelValue('Analysis', safe.analysisEnabled === undefined ? 'on' : safe.analysisEnabled ? 'on' : 'off'),
     labelValue('Artifact export', safe.artifactExportEnabled ? 'on' : 'off'),
     labelValue('Local service probe', safe.localServiceProbeEnabled ? 'on (Full mode)' : 'off'),
+    labelValue('Script execution approval', safe.scriptExecutionApprovalEnabled ? 'on' : 'off'),
     labelValue('Durable Goals', safe.goalsEnabled ? 'on' : 'off'),
     labelValue('CodeGraph', safe.codeGraphEnabled ? 'on' : 'off'),
     labelValue('LSP', safe.lspEnabled ? 'on' : 'off'),
@@ -5104,12 +5126,16 @@ async function runSettings(argv) {
       saveUserPreference('localServiceProbeEnabled', boolFromValue(args.localServiceProbeEnabled, false));
       statusLine('ok', `Local service probe user preference: ${userProbePreference() ? 'on' : 'off'}`);
     }
+    if (args.scriptExecutionApprovalEnabled !== undefined) {
+      saveUserPreference('scriptExecutionApprovalEnabled', boolFromValue(args.scriptExecutionApprovalEnabled, false));
+      statusLine('ok', `Script execution approval user preference: ${userScriptApprovalPreference() ? 'on' : 'off'}`);
+    }
     if (args.autoUpdate !== undefined) {
       saveUserPreference('autoUpdateEnabled', args.autoUpdate === 'on');
       statusLine('ok', `Auto-update user preference: ${autoUpdateEnabled(codexProHome()) ? 'on' : 'off'}`);
     }
-    if (args.localServiceProbeEnabled === undefined && args.autoUpdate === undefined) {
-      console.log(JSON.stringify({ localServiceProbeEnabled: userProbePreference(), autoUpdateEnabled: autoUpdateEnabled(codexProHome()) }));
+    if (args.localServiceProbeEnabled === undefined && args.scriptExecutionApprovalEnabled === undefined && args.autoUpdate === undefined) {
+      console.log(JSON.stringify({ localServiceProbeEnabled: userProbePreference(), scriptExecutionApprovalEnabled: userScriptApprovalPreference(), autoUpdateEnabled: autoUpdateEnabled(codexProHome()) }));
     }
     return;
   }
@@ -5665,6 +5691,7 @@ async function main() {
   const analysisEnabled = optionBool(args, profile, 'analysisEnabled', ['CODEXPRO_ANALYSIS'], true);
   const artifactExportEnabled = optionBool(args, profile, 'artifactExportEnabled', ['CODEXPRO_ARTIFACT_EXPORT'], false);
   const localServiceProbeEnabled = optionBool(args, profile, 'localServiceProbeEnabled', ['CODEXPRO_LOCAL_SERVICE_PROBE'], false);
+  const scriptExecutionApprovalEnabled = optionBool(args, profile, 'scriptExecutionApprovalEnabled', ['CODEXPRO_SCRIPT_EXECUTION_APPROVAL'], false);
   const goalsEnabled = optionBool(args, profile, 'goalsEnabled', ['CODEXPRO_GOALS'], false);
   const codeGraphEnabled = optionBool(args, profile, 'codeGraphEnabled', ['CODEXPRO_CODEGRAPH'], false);
   const codeGraphExecutable = String(optionValue(args, profile, 'codeGraphExecutable', ['CODEXPRO_CODEGRAPH_EXECUTABLE'], '') ?? '').trim();
@@ -5712,6 +5739,7 @@ async function main() {
     CODEXPRO_ANALYSIS: analysisEnabled ? '1' : '0',
     CODEXPRO_ARTIFACT_EXPORT: artifactExportEnabled ? '1' : '0',
     CODEXPRO_LOCAL_SERVICE_PROBE: localServiceProbeEnabled ? '1' : '0',
+    CODEXPRO_SCRIPT_EXECUTION_APPROVAL: scriptExecutionApprovalEnabled ? '1' : '0',
     CODEXPRO_GOALS: goalsEnabled ? '1' : '0',
     CODEXPRO_CODEGRAPH: codeGraphEnabled ? '1' : '0',
     CODEXPRO_CODEGRAPH_ARGS: codeGraphArgs,
@@ -5882,6 +5910,7 @@ async function main() {
     analysisEnabled,
     artifactExportEnabled,
     localServiceProbeEnabled,
+    scriptExecutionApprovalEnabled,
     goalsEnabled,
     codeGraphEnabled,
     lspEnabled,

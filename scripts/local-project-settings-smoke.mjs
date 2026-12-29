@@ -305,9 +305,10 @@ try {
   assert.equal((await post('review',{revision:initial.revision,profile:'full',projects:[project]},fixtureCredential)).status,401);
   assert.equal((await post('review',{revision:initial.revision,profile:'full',projects:[project]},operatorKey,'https://untrusted.example')).status,403);
   const globals=await (await get('global')).json();
-  assert.deepEqual(globals.selection,{autoUpdateEnabled:false,localServiceProbeEnabled:false});
+  assert.deepEqual(globals.selection,{autoUpdateEnabled:false,localServiceProbeEnabled:false,scriptExecutionApprovalEnabled:false});
   assert.equal((await post('global',{revision:globals.revision,...globals.selection},fixtureCredential)).status,401);
   assert.equal((await post('global',{revision:globals.revision,autoUpdateEnabled:'false',localServiceProbeEnabled:false})).status,400);
+  assert.equal((await post('global',{revision:globals.revision,autoUpdateEnabled:false,localServiceProbeEnabled:false,scriptExecutionApprovalEnabled:'yes'})).status,400);
   assert.equal((await post('review',{revision:initial.revision,...initial.selection,runtime:{bashRuntime:'auto',bashExecutable:'relative'}})).status,400);
   assert.equal((await post('review',{revision:initial.revision,...initial.selection,runtime:{gitExecutable:root}})).status,400);
   const moved=path.join(scratch.root,'moved-project');
@@ -534,19 +535,23 @@ try {
     assert.equal(readWorkspaceProfile(root).bashExecutable,await fs.realpath(native.executable));
     await page.locator('#global-editor').waitFor();
     await page.locator('#default-probe').check();
+    await page.locator('#script-approval').check();
     await page.locator('#global-discard').click();
     assert.equal(await page.locator('#default-probe').isChecked(),false);
+    assert.equal(await page.locator('#script-approval').isChecked(),false);
     await page.locator('#default-probe').check();
     await page.locator('#global-save').click();
     await page.waitForFunction(()=>document.querySelector('#global-message').textContent.startsWith('Global defaults saved.'));
     const savedGlobals=JSON.parse(await fs.readFile(path.join(home,'user-preferences.json'),'utf8'));
-    assert.deepEqual(savedGlobals,{autoUpdateEnabled:false,examplePreservedPreference:42,localServiceProbeEnabled:true});
+    assert.deepEqual(savedGlobals,{autoUpdateEnabled:false,examplePreservedPreference:42,localServiceProbeEnabled:true,scriptExecutionApprovalEnabled:false});
+    await page.locator('#script-approval').check();
     await page.locator('#default-probe').uncheck();
     const globalSave=page.waitForResponse(r=>r.url().endsWith('/api/global')&&r.request().method()==='POST');
     await page.locator('#global-save').click();
     assert.equal((await globalSave).status(),200);
     await page.waitForFunction(()=>document.querySelector('#global-save').disabled);
     assert.equal((await (await get('global')).json()).selection.localServiceProbeEnabled,false);
+    assert.equal((await (await get('global')).json()).selection.scriptExecutionApprovalEnabled,true);
     // Settings > Hooks management view. The fixture configuration lives only
     // for this block and is removed afterwards so later launcher starts never
     // resolve hook trust (their environment strips CODEXPRO_TRUST_DIR).

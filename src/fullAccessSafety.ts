@@ -92,25 +92,106 @@ function inspectVariableMutation(argv: Word[]): void {
 // 3-4). Exported for the command classifier's operand walk
 // (src/commandClassification.ts), so the preview scan and the operand count
 // share one getopt binding model.
-export const RSYNC_VALUE_SHORT = new Set(["B", "e", "f", "T", "M"]);
-export const RSYNC_VALUE_LONG = /^--(?:filter|exclude|include|exclude-from|include-from|files-from|rsh|rsync-path|backup-dir|suffix|compare-dest|copy-dest|link-dest|partial-dir|block-size|bwlimit|timeout|contimeout|modify-window|max-size|min-size|max-alloc|port|password-file|out-format|log-file|log-file-format|protocol|iconv|usermap|groupmap|write-batch|only-write-batch|read-batch|remote-option|temp-dir)(?:=|$)/;
+//
+// The long-option sets are transcribed from the rsync 3.4.1 option table
+// (byte-identical name set in 3.2.7): bundled popt matches long names
+// exactly, has no optional-value or `--no-`-toggle entries, and binds a
+// non-optional value from the next token even when it starts with '-'.
+// Attached `=value` forms bind inline and no-value options reject `=`
+// (parse error, tier moot). A long option outside both sets is a spelling
+// this table cannot resolve (prefix build's abbreviation, future option):
+// both the dry-run scan and the classifier's operand walk bind its follower
+// conservatively — the scan can only under-detect a real preview (keeping
+// the destructive warn tier), never manufacture a false one, and on rsync
+// versions that reject the spelling outright nothing executes at all
+// (2026-12-28 audit follow-up, verified against the bundled popt source).
+export const RSYNC_VALUE_SHORT = new Set(["B", "e", "f", "T", "M", "@"]);
+export const RSYNC_VALUE_LONG = new Set([
+  "address", "backup-dir", "block-size", "bwlimit", "cc", "checksum-choice",
+  "checksum-seed", "chmod", "chown", "compare-dest", "compress-choice", "compress-level",
+  "config", "contimeout", "copy-as", "copy-dest", "debug", "dparam",
+  "early-input", "exclude", "exclude-from", "files-from", "filter", "groupmap",
+  "iconv", "include", "include-from", "info", "link-dest", "log-file",
+  "log-file-format", "log-format", "max-alloc", "max-delete", "max-size", "min-size",
+  "modify-window", "only-write-batch", "out-format", "outbuf", "partial-dir", "password-file",
+  "port", "protocol", "read-batch", "remote-option", "rsh", "rsync-path",
+  "skip-compress", "sockopts", "stderr", "stop-after", "stop-at", "suffix",
+  "temp-dir", "time-limit", "timeout", "usermap", "write-batch", "zc",
+  "zl"
+]);
+export const RSYNC_FLAG_LONG = new Set([
+  "8-bit-output", "acls", "append", "append-verify", "archive", "atimes",
+  "backup", "blocking-io", "checksum", "compress", "copy-devices", "copy-dirlinks",
+  "copy-links", "copy-unsafe-links", "crtimes", "cvs-exclude", "daemon", "del",
+  "delay-updates", "delete", "delete-after", "delete-before", "delete-delay", "delete-during",
+  "delete-excluded", "delete-missing-args", "detach", "devices", "dirs", "dry-run",
+  "executability", "existing", "fake-super", "force", "from0", "fsync",
+  "fuzzy", "group", "hard-links", "help", "human-readable", "i-d",
+  "i-r", "ignore-errors", "ignore-existing", "ignore-missing-args", "ignore-non-existing", "ignore-times",
+  "implied-dirs", "inc-recursive", "inplace", "ipv4", "ipv6", "itemize-changes",
+  "keep-dirlinks", "links", "list-only", "mkpath", "motd", "msgs2stderr",
+  "munge-links", "new-compress", "no-8", "no-8-bit-output", "no-A", "no-D",
+  "no-H", "no-J", "no-N", "no-O", "no-R", "no-S",
+  "no-U", "no-W", "no-X", "no-acls", "no-append", "no-atimes",
+  "no-backup", "no-blocking-io", "no-bwlimit", "no-c", "no-checksum", "no-compress",
+  "no-contimeout", "no-crtimes", "no-d", "no-delay-updates", "no-detach", "no-devices",
+  "no-dirs", "no-force", "no-from0", "no-fuzzy", "no-g", "no-group",
+  "no-h", "no-hard-links", "no-human-readable", "no-i", "no-i-d", "no-i-r",
+  "no-iconv", "no-ignore-errors", "no-implied-dirs", "no-inc-recursive", "no-inplace", "no-itemize-changes",
+  "no-l", "no-links", "no-m", "no-mkpath", "no-motd", "no-msgs2stderr",
+  "no-munge-links", "no-numeric-ids", "no-o", "no-old-args", "no-omit-dir-times", "no-omit-link-times",
+  "no-one-file-system", "no-open-noatime", "no-owner", "no-p", "no-partial", "no-perms",
+  "no-progress", "no-protect-args", "no-prune-empty-dirs", "no-r", "no-recursive", "no-relative",
+  "no-s", "no-secluded-args", "no-sparse", "no-specials", "no-super", "no-t",
+  "no-timeout", "no-times", "no-v", "no-verbose", "no-whole-file", "no-write-devices",
+  "no-x", "no-xattrs", "no-y", "no-z", "numeric-ids", "old-args",
+  "old-compress", "old-d", "old-dirs", "omit-dir-times", "omit-link-times", "one-file-system",
+  "open-noatime", "owner", "partial", "perms", "preallocate", "progress",
+  "protect-args", "prune-empty-dirs", "qsort", "quiet", "recursive", "relative",
+  "remove-sent-files", "remove-source-files", "safe-links", "secluded-args", "sender", "server",
+  "size-only", "sparse", "specials", "stats", "super", "times",
+  "trust-sender", "update", "verbose", "version", "whole-file", "write-devices",
+  "xattrs"
+]);
+export function isRsyncValueLong(token: string): boolean {
+  return token.startsWith("--") && !token.includes("=") && RSYNC_VALUE_LONG.has(token.slice(2));
+}
 const RSYNC_FLAG_LONG_DRY_RUN = /^--dry-run(?:=|$)/;
+
+// The sh invoking options that consume the next argv element: bundled short
+// options ending at o/O (`bash -vo posix` — host-confirmed to run the
+// payload), the +o off-form (zsh/bash: turns options off by name), and the
+// interactive rcfile forms — which bind their follower UNCONDITIONALLY,
+// dash-leading or not (`bash --rcfile -c deploy.sh` sets rcfile="-c" and
+// runs deploy.sh; host-confirmed). A bundle containing c is a -c payload
+// carrier, never an option. Exported for the classifier's script gate
+// (src/commandClassification.ts), which must bind identically.
+export function shInvokingOptionConsumesFollower(token: string): boolean {
+  return /^-[a-z]*[oO]$/i.test(token) && !token.toLowerCase().includes("c")
+    || token === "+o" || token === "+O" || token === "-O"
+    || token === "--rcfile" || token === "--init-file";
+}
 
 function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<AdvisoryCategory>): void {
   const args = argv.map(word => word.text);
   const options = args.slice(0, args.indexOf("--") === -1 ? args.length : args.indexOf("--"));
   // The dry-run scan mirrors getopt value binding:
   // value-taking short and long options consume their value tokens, so `n` in
-  // a consumed position is never the dry-run flag. Unknown long options are
-  // treated as flags — rsync errors on truly unknown options, so a
-  // misclassification there cannot execute anything.
+  // a consumed position is never the dry-run flag. A long option outside both
+  // exact sets (a prefix build's abbreviation, a future option) binds its
+  // follower conservatively: the scan can only under-detect a real preview
+  // (the command keeps its destructive warn tier), never manufacture a false
+  // one — and on rsync versions that reject the spelling outright nothing
+  // executes at all.
   let rsyncDryRun = false;
   for (let i = 0; i < options.length; i++) {
     const token = options[i];
     if (!token.startsWith("-") || token === "-") continue;
     if (token.startsWith("--")) {
       if (RSYNC_FLAG_LONG_DRY_RUN.test(token)) { rsyncDryRun = true; break; }
-      if (!token.includes("=") && RSYNC_VALUE_LONG.test(token)) i++;
+      if (token.includes("=")) continue;
+      if (RSYNC_VALUE_LONG.has(token.slice(2))) i++;
+      else if (!RSYNC_FLAG_LONG.has(token.slice(2))) i++;
       continue;
     }
     const body = token.slice(1);
@@ -125,7 +206,14 @@ function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<Advi
   if (exe === "rsync" && rsyncDryRun) {
     // A recognized dry-run performs no synchronization: advisory, not denial.
     findings.add("preview_dry_run");
-  } else if (exe === "rsync" && options.some(arg => /^--(?:delete(?:-|=|$)|remove-source-files(?:=|$))/.test(arg))) {
+  } else if (exe === "rsync" && args.some(arg => /^--(?:del(?:=|$)|delete(?:-|=|$)|remove-source-files(?:=|$)|remove-sent-files(?:=|$))/.test(arg))) {
+    // The deletion aliases (`--del` = --delete-during, `--remove-sent-files` =
+    // the deprecated remove-source-files spelling) ride the same destructive
+    // tier. popt binds an option value from the next token without checking
+    // for `--`, so a value option can consume the terminator
+    // (`--exclude -- --delete`) and the real command still deletes — the
+    // alias match therefore runs over the full argv, not the sliced options
+    // (a post-terminator operand spelling over-warns, the safe direction).
     denyOrRecord("destructive synchronization", { kind: "sync", exe, argv });
   }
   if (exe === "robocopy" && args.some(arg => /^\/{1,2}l$/i.test(arg))) {
@@ -378,11 +466,103 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     // accepts -cwa (CommandWithArgs, pwsh 7.2+); both spellings carry an
     // executable payload and are verified against the installed host. A
     // colon-attached value (-Command:x) is refused by the host itself, so it
-    // needs no payload handling here.
-    const payload = args.findIndex(a => ps ? /^-(?:c|co|com|comm|comma|comman|command|commandwithargs|cwa)$/i.test(a) : cmd ? /^\/\/?[ck]$/i.test(a) : /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
+    // needs no payload handling here. `-File` must be the LAST parameter: the
+    // host reads everything after it as the script path plus script arguments,
+    // so a payload spelling following a `-File` token is a script argument —
+    // not a payload — and the head runs the script (round-2 review).
+    // Value-consuming options are resolved BEFORE the payload search so a
+    // consumed position can never be mistaken for a payload carrier
+    // (`bash --rcfile -c deploy.sh`: the host binds "-c" as the rcfile value
+    // and runs deploy.sh — round-10 review).
+    const psValueParam = (stem: string): boolean => {
+      const classes: Record<string, "value" | "switch"> = {
+        executionpolicy: "value", ep: "value", psconsolefile: "value", inputformat: "value", outputformat: "value", windowstyle: "value",
+        version: "value", workingdirectory: "value", configurationname: "value", settingsfile: "value",
+        file: "value", command: "value", encodedcommand: "value",
+        noprofile: "switch", nologo: "switch", noninteractive: "switch", sta: "switch",
+        mta: "switch", noexit: "switch", login: "switch", help: "switch"
+      };
+      const bare = stem.replace(/^-{1,2}/, "").toLowerCase();
+      if (classes[bare] !== undefined) return classes[bare] === "value";
+      const expansions = Object.keys(classes).filter(name => name.startsWith(bare));
+      // An unresolved stem may still bind its follower at the host (the
+      // documented `-ep` abbreviation of -ExecutionPolicy resolves even
+      // though "ep" is not a prefix of the long name): consuming here only
+      // over-inspects, never stands the payload down (round-5 review).
+      if (expansions.length === 0) return true;
+      return expansions.every(name => classes[name] === "value");
+    };
+    const consumesNext: boolean[] = args.map((a, idx) => {
+      // args is head-exclusive: the first argv token is a real parameter.
+      // A bare token never consumes a follower. The sh family: only the
+      // invoking options that take a value consume one (round-7/8/9
+      // reviews). cmd switches are slash-form and never dash-consuming.
+      if (!a.startsWith("-") && !a.startsWith("+")) return false;
+      if (!ps) return !cmd && shInvokingOptionConsumesFollower(a);
+      if (a.includes("=") || (a.indexOf(":") > 1)) return false;
+      return psValueParam(a);
+    });
+    const consumedPosition = (idx: number): boolean => idx > 0 && consumesNext[idx - 1];
+    let payload = args.findIndex((a, idx) => ps ? /^-(?:c|co|com|comm|comma|comman|command|commandwithargs|cwa)$/i.test(a) && !consumedPosition(idx)
+      : cmd ? /^\/\/?(?:[a-z0-9]+\/)*[ck](?:\S.*)?$/i.test(a) && args.slice(0, idx).every(t => t.startsWith("/"))
+      : /^-[a-zA-Z]*c/.test(a) && !consumedPosition(idx));
+    // A payload spelling that follows a script entry — a bare positional
+    // operand, or `-File` for the PowerShell heads — is a script argument
+    // (the host runs the script), so the payload rules stand down and the
+    // entry itself is nested as an invocation so the same per-word rules
+    // apply (round-3 review; round-10 review closed the advisory-only
+    // downgrade for destructive entries). The dialects disagree on what
+    // counts as a script entry: cmd slash switches (`/d`) are options, and a
+    // PowerShell value-class parameter's follower (`-ExecutionPolicy
+    // Bypass`) is a parameter value — neither is an entry, and in both cases
+    // the host still honors the payload (round-4 review; both shapes
+    // reproduced live as false allows before the fix).
+    let scriptEntry = -1;
+    let fileEntry = false;
+    if (payload > 0) {
+      for (let idx = 0; idx < payload; idx++) {
+        const a = args[idx];
+        if (ps && /^-(?:f|fi|fil|file)(?::|$)/i.test(a.split(":")[0])) { fileEntry = true; break; }
+        if (!cmd && !a.startsWith("-") && !a.startsWith("+") && !consumedPosition(idx)) { scriptEntry = idx; break; }
+      }
+      if (scriptEntry !== -1 || fileEntry) {
+        payload = -1;
+        if (scriptEntry !== -1) {
+          // The entry executes as a command with the remaining words as its
+          // arguments: nest the real command line so the same per-word rules
+          // apply (round-10 review — the naive payload model denied `rm`
+          // here only by coincidence, and the corrected model must not
+          // downgrade destructive entries to the advisory tier).
+          nestedInspection++;
+          try { inspect(findings, args.slice(scriptEntry).join(" "), depth + 1, dialect); } finally { nestedInspection--; }
+        }
+      }
+    }
     if (payload >= 0) {
-      if (payload + 1 >= args.length) deny("missing shell command payload");
-      const selected = ps || cmd ? argv.slice(payload + 1) : argv.slice(payload + 1, payload + 2);
+      // cmd's `/c` and `/k` take the remainder of the line: an ATTACHED
+      // spelling (`cmd /cdel /q fixture` — host-confirmed) or a MERGED
+      // leading-switch form (`cmd /d/cecho hi` — host-confirmed: cmd keeps
+      // switch-scanning across slashes within a token) carries the first
+      // payload word inside the switch token, so the nested payload
+      // reconstructs it in front of the following arguments (round-5/7
+      // reviews). The sh family merges quoting the same way:
+      // `bash -c'rm -rf x'` folds the whole payload into one token, so the
+      // remainder after the c is the command and the following words are its
+      // arguments $0, $1, ... — only the remainder is the command
+      // (round-10 review). Attached carriers carry their own payload, so the
+      // missing-payload deny exempts them.
+      const cmdAttached = cmd ? /^\/\/?(?:[a-z0-9]+\/)*[ck](\S.*)$/i.exec(args[payload]) : null;
+      const shAttached = !ps && !cmd ? /^-[a-zA-Z]*?c(\S.*)$/.exec(args[payload]) : null;
+      if (payload + 1 >= args.length && !cmdAttached && !shAttached) deny("missing shell command payload");
+      const selected = ps
+        ? argv.slice(payload + 1)
+        : cmdAttached
+          ? [{ text: cmdAttached[1], dynamic: false, quoted: false } as Word, ...argv.slice(payload + 1)]
+          : shAttached
+            ? [{ text: shAttached[1], dynamic: false, quoted: false } as Word]
+            : cmd
+              ? argv.slice(payload + 1)
+              : argv.slice(payload + 1, payload + 2);
       if (selected.some(w => w.dynamic)) deny("dynamic shell payload");
       if (ps && selected.length === 1 && selected[0].text === "-") {
         // The host reads the command from standard input when the -Command
@@ -393,10 +573,17 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
       nestedInspection++;
       try { inspect(findings, selected.map(w => w.text).join(" "), depth + 1, ps ? "ps" : cmd ? "cmd" : "sh"); } finally { nestedInspection--; }
     } else {
-      // A shell head without a -c/-Command payload runs a script file or an
-      // interactive session (powershell -File x.ps1, bash script.sh): the
-      // execution can have unrepresented effects, so record the same
-      // custom_script advisory for every shell family.
+      // A shell head without a payload runs a script file or an interactive
+      // session (powershell -File x.ps1, bash script.sh): the execution can
+      // have unrepresented effects, so record the same custom_script advisory
+      // for every shell family. A `-File` token whose value is exactly `-`
+      // reads the commands from standard input — that payload never appears
+      // in argv, so it asks exactly like the `-Command -` form (round-3
+      // review closes the advisory-only gap).
+      if (ps && args.some((a, idx) => /^-(?:f|fi|fil|file):-$/i.test(a) ||
+          (/^-(?:f|fi|fil|file)$/i.test(a) && args[idx + 1] === "-"))) {
+        denyOrRecord("opaque stdin shell command", { kind: "stdin_command" });
+      }
       findings.add("custom_script");
       if (!ps && !cmd) for (const h of heredocs) h.shell = true;
     }

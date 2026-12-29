@@ -12,7 +12,28 @@ for (const command of [
   'git clean -fdx', 'git push --force-with-lease origin main',
   'git -C repo branch -D main', 'git push origin +main:main',
   'powershell.exe -NoProfile -Command "Remove-Item -Recurse -Force C:/fixture"',
-  'pwsh -Command \'$HOME = "fixture"\'', 'cmd.exe /c rd /s /q fixture'
+  'pwsh -Command \'$HOME = "fixture"\'', 'cmd.exe /c rd /s /q fixture',
+  // Round-4: the payload suppression must not stand down for cmd slash
+  // switches (`/d`) or a PowerShell value parameter's follower (`Bypass`) —
+  // both reproduced live as false allows before the dialect-aware guard.
+  'cmd.exe /d /c rd /s /q fixture', 'cmd //d //c "del /q fixture"',
+  'powershell.exe -ExecutionPolicy Bypass -Command "Remove-Item -Recurse -Force C:/fixture"',
+  'powershell.exe -WindowStyle Hidden -Command "Remove-Item -Recurse -Force C:/fixture"',
+  // Round-5: cmd's attached /c and /k spellings carry the first payload word
+  // inside the switch token (host-confirmed), and `-ep` resolves at the host
+  // even though it is not a prefix of the long name.
+  'cmd /cdel /q fixture', 'cmd //cdel /q fixture', 'cmd /kdel x',
+  'powershell.exe -ep Bypass -Command "Remove-Item -Recurse -Force C:/fixture"',
+  // Round-7/8/9: merged leading-switch carriers (/d/c in one token) run the
+  // remainder (host-confirmed), the sh value options (-o, -O, +O, +o,
+  // bundled -vo, --rcfile with its unconditional dash-leading binding) never
+  // let their follower stand a real payload down, and `-` ends the options
+  // like `--` (host-confirmed: `bash - deploy.sh` runs the script).
+  'cmd /d/cdel x', 'cmd /d/crd /s /q fixture',
+  "bash -o vi -c 'rm x'", "bash --rcfile anything -c 'rm -rf ./build'",
+  "bash -O extglob -c 'rm x'", "bash +O extglob -c 'rm x'",
+  "zsh +o nullglob -c 'rm -rf ./build'",
+  "bash +o posix -c 'rm -rf ./build'", "bash -vo posix -c 'rm -rf ./build'"
 ]) assert.throws(() => assertBashCommandAllowed(config, command), /Full Access safety/i, command);
 
 for (const command of [

@@ -466,6 +466,57 @@ expectApproval(psFull, 'Set-Service -StartupType Disabled wuauserv', 'system_adm
 expectWarn(psFull, 'Set-Service -Name wuauserv -DisplayName "Windows Update"', 'system_administration');
 expectApproval(psFull, 'Set-Service -Name WinDefend -StartupType Disabled', 'security_state');
 expectApproval(full, 'powershell -Command "sc config wuauserv start= disabled"', 'system_administration');
+// Audit round 5 follow-ups: the affected preview binds service names only —
+// values of non-target parameters (e.g. -StartupType Disabled) are no longer
+// bound targets — and the startup-config reasons name the requested value.
+{
+  const approval = expectApproval(psFull, 'Set-Service -Name wuauserv -StartupType Disabled', 'system_administration');
+  assert.deepEqual(approval.classification.affected.map(entry => entry.word), ['wuauserv']);
+  assert.match(approval.classification.reason, /startup type .* to Disabled/);
+}
+{
+  const positional = expectApproval(psFull, 'Set-Service -StartupType Disabled wuauserv', 'system_administration');
+  assert.deepEqual(positional.classification.affected.map(entry => entry.word), ['wuauserv']);
+}
+{
+  const security = expectApproval(psFull, 'Set-Service -StartupType Automatic -Name WinDefend', 'security_state');
+  assert.deepEqual(security.classification.affected.map(entry => entry.word), ['WinDefend']);
+}
+{
+  const scAsk = expectApproval(full, 'sc config wuauserv start= disabled', 'system_administration');
+  assert.match(scAsk.classification.reason, /start= configuration .* to disabled/);
+}
+{
+  const scWarn = expectWarn(full, 'sc config spooler start= auto', 'system_administration');
+  assert.deepEqual(scWarn.affected.map(entry => entry.word), ['spooler']);
+  assert.match(scWarn.reason, /\(start= to auto\)/);
+  // Degenerate sc spellings (a key-shaped follower, an attached `=` value)
+  // error out at sc anyway, so the reason stays generic instead of quoting
+  // garbage; the tier is unchanged.
+  const degenerate = expectWarn(full, 'sc config spooler start= obj= LocalSystem', 'system_administration');
+  assert.doesNotMatch(degenerate.reason, /start= to/);
+  const doubleEquals = expectWarn(full, 'sc config spooler start==disabled', 'system_administration');
+  assert.doesNotMatch(doubleEquals.reason, /start= to/);
+}
+// Unambiguous -StartupType abbreviations elevate to the same update-delivery
+// ask as the full spelling (the reason helper already resolved them); a
+// non-update service keeps its warn tier under the same abbreviation.
+{
+  const abbreviated = expectApproval(psFull, 'Set-Service -Sta Disabled wuauserv', 'system_administration');
+  assert.match(abbreviated.classification.reason, /startup type .* to Disabled/);
+  expectApproval(psFull, 'Set-Service -StartupTy Disabled wuauserv', 'system_administration');
+  expectWarn(psFull, 'Set-Service -Sta Disabled spooler', 'system_administration');
+}
+{
+  // Switches never consume a positional; common-parameter values are
+  // subtracted from the preview but stay in the tier matching.
+  const forced = expectWarn(psFull, 'Stop-Service -Force spooler', 'system_administration');
+  assert.deepEqual(forced.affected.map(entry => entry.word), ['spooler']);
+  const common = expectWarn(psFull, 'Stop-Service -ErrorAction SilentlyContinue spooler', 'system_administration');
+  assert.deepEqual(common.affected.map(entry => entry.word), ['spooler']);
+  const abbreviated = expectWarn(psFull, 'Stop-Service -N spooler', 'system_administration');
+  assert.deepEqual(abbreviated.affected.map(entry => entry.word), ['spooler']);
+}
 
 // Operator decision 2 (2026-12-27): script-file execution through a shell head
 // stays allow + custom_script by design — capability parity with
@@ -473,6 +524,179 @@ expectApproval(full, 'powershell -Command "sc config wuauserv start= disabled"',
 // protection; the honest statement is the advisory.
 expectAllowAdvisory(full, 'powershell -File build.ps1', 'custom_script');
 expectAllowAdvisory(psFull, 'pwsh -File build.ps1', 'custom_script');
+
+// Opt-in script-file execution gate (2026-12-28 operator decision, default
+// off): with scriptExecutionApprovalEnabled the same spellings ask as
+// script_execution. Payload forms keep their own inspection, interactive
+// heads (no script operand) stay advisory, and value options bind their next
+// token so a preceding option never hides the script operand.
+const scriptGate = { ...full, scriptExecutionApprovalEnabled: true };
+const scriptGatePs = { ...scriptGate, bashRuntime: 'powershell' };
+expectAllowAdvisory(full, 'bash deploy.sh', 'custom_script');
+expectAllowAdvisory(full, 'sh setup.sh', 'custom_script');
+expectApproval(scriptGate, 'bash deploy.sh', 'script_execution');
+expectApproval(scriptGate, 'sh setup.sh', 'script_execution');
+expectApproval(scriptGatePs, 'bash deploy.sh', 'script_execution');
+expectApproval(scriptGate, 'powershell -File build.ps1', 'script_execution');
+expectApproval(scriptGatePs, 'pwsh -File build.ps1', 'script_execution');
+expectApproval(scriptGate, 'pwsh -f build.ps1', 'script_execution');
+expectApproval(scriptGate, 'powershell -NoProfile build.ps1', 'script_execution');
+expectApproval(scriptGate, 'powershell -ExecutionPolicy Bypass build.ps1', 'script_execution');
+// Round-4: a payload spelling after a value parameter's follower stays a
+// payload (the follower is not a script entry) — plain allow with the payload
+// inspected, never the suppressed custom_script advisory.
+expectAllow(scriptGate, 'cmd /d /c "echo hi"');
+expectAllow(scriptGate, 'powershell -ExecutionPolicy Bypass -Command "Get-Date"');
+expectAllow(scriptGate, 'powershell -WindowStyle Hidden -Command "Get-Date"');
+// Round-5: the attached /c carrier and unresolved `-ep` stems keep the
+// payload inspected (allow = payload branch ran; the advisory would mean the
+// suppression fired).
+expectAllow(scriptGate, 'cmd /cecho hi');
+expectAllow(scriptGate, 'powershell -ep Bypass -Command "Get-Date"');
+expectAllowAdvisory(full, 'pwsh -File x.ps1 -Command y', 'custom_script');
+// Round-7/8: a sh value option's follower (-o, -O, +O) is not a script entry
+// (the payload stays inspected — allow carries no custom_script advisory),
+// and merged leading-switch carriers keep the payload inspected (echo
+// nested, no advisory).
+expectAllow(scriptGate, "bash -o vi -c 'echo hi'");
+expectAllow(scriptGate, "bash -O extglob -c 'echo hi'");
+expectAllow(scriptGate, 'cmd /d/cecho hi');
+expectAllowAdvisory(full, 'bash script.sh -c x', 'custom_script');
+// Round-10: a positional entry that precedes a payload is nested as its real
+// command line — `bash --rcfile -c rm -rf ./build` runs the cwd file `rm`
+// (host: bash positional scripts resolve no PATH; an attacker can plant it)
+// with `-rf ./build` as its arguments. Gate off, that planted-file execution
+// records the custom_script advisory (the designed tier); the gate asks
+// naming the executed entry.
+expectAllowAdvisory(full, 'bash --rcfile -c rm -rf ./build', 'custom_script');
+expectApproval(scriptGate, 'bash --rcfile -c rm -rf ./build', 'script_execution');
+// Round-11: the sh attached-carrier binds at the FIRST c (host getopt — the
+// rest of the token after `-c` is the command string, remaining words are
+// its arguments), so folded quoting cannot smuggle a nested payload past
+// the carrier into a fabricated command head.
+expectHardDeny(full, "bash -c'cmd /c del fixture.txt'", 'unresolved_target');
+expectHardDeny(full, "bash -c'rm -rf x'", 'unresolved_target');
+expectAllow(scriptGate, "bash -c'echo hi'");
+expectAllow(full, "bash -c'echo hi'");
+// Round-12: the lazy first-c binding contract in both directions — benign
+// payloads and non-carrier two-c tokens stay allow (the host runs the same
+// benign remainder), destructive attached payloads deny, and the bare -c
+// spelling keeps the missing-payload deny.
+expectAllow(full, "bash -cc'rm x'");
+expectAllow(full, 'bash -cx');
+expectHardDeny(full, "bash -crm x", 'unresolved_target');
+expectHardDeny(full, "bash -vc'rm x'", 'unresolved_target');
+expectHardDeny(full, 'bash -c');
+expectAllowAdvisory(full, "bash -O extglob deploy.sh -c y", 'custom_script');
+{
+  const shopt = expectApproval(scriptGate, 'bash -O extglob deploy.sh', 'script_execution');
+  assert.deepEqual(shopt.classification.affected.map(entry => entry.word), ['deploy.sh']);
+}
+// Round-9: `-` ends the options like `--` (the host runs the script), +o and
+// bundled *o forms consume their option name, the rcfile forms bind their
+// follower unconditionally (dash-leading included), and the ask names the
+// always-executed script operand, falling back to the interactive-only
+// rcfile when no script follows.
+{
+  const dash = expectApproval(scriptGate, 'bash - deploy.sh', 'script_execution');
+  assert.deepEqual(dash.classification.affected.map(entry => entry.word), ['deploy.sh']);
+  const plusO = expectApproval(scriptGate, 'zsh +o nullglob deploy.sh', 'script_execution');
+  assert.deepEqual(plusO.classification.affected.map(entry => entry.word), ['deploy.sh']);
+  const bundled = expectApproval(scriptGate, 'bash -vo posix deploy.sh', 'script_execution');
+  assert.deepEqual(bundled.classification.affected.map(entry => entry.word), ['deploy.sh']);
+  const rcfile = expectApproval(scriptGate, 'bash --rcfile x.sh deploy.sh', 'script_execution');
+  assert.deepEqual(rcfile.classification.affected.map(entry => entry.word), ['deploy.sh']);
+  const rcfileOnly = expectApproval(scriptGate, 'bash -i --rcfile x.sh', 'script_execution');
+  assert.deepEqual(rcfileOnly.classification.affected.map(entry => entry.word), ['x.sh']);
+  expectAllowAdvisory(full, 'bash - deploy.sh', 'custom_script');
+}
+// Round-6: a `/cX` token in the DATA position (after a non-switch argument)
+// is not a cmd switch — the host ignores the whole argument list without a
+// leading /c or /k, so the advisory records it and no carrier hijacks the
+// payload branch.
+expectAllowAdvisory(full, 'cmd robocopy a b /MIR /copyall', 'custom_script');
+expectAllowAdvisory(full, 'cmd foo /c bar', 'custom_script');
+// Round-5 table entries: the -ep follower is a parameter value (gate asks
+// for the real script operand; payload shapes keep their inspection).
+expectApproval(scriptGate, 'powershell -ep Bypass build.ps1', 'script_execution');
+expectAllow(full, 'pwsh -SettingsFile x.json -Command z');
+expectAllowAdvisory(full, 'powershell -Version 2 build.ps1 -c y', 'custom_script');
+expectApproval(scriptGate, 'pwsh -WindowStyle Hidden build.ps1', 'script_execution');
+expectApproval(scriptGate, 'bash -o pipefail deploy.sh', 'script_execution');
+expectApproval(scriptGate, 'bash --rcfile rc.sh deploy.sh', 'script_execution');
+expectApproval(scriptGate, 'env bash deploy.sh', 'script_execution');
+// Review-lane fixes: the first positional is the executing operand (later
+// words are its arguments, never the script), `-File` binds the next token
+// unconditionally like the host parser (dash-leading filenames included),
+// `--` ends the POSIX options, an attached rcfile value is the sourced file
+// itself, and a bare PowerShell positional (possibly a command, not a file)
+// still asks with neutral operand wording.
+{
+  const positional = expectApproval(scriptGate, 'powershell script.ps1 foo', 'script_execution');
+  assert.deepEqual(positional.classification.affected.map(entry => entry.word), ['script.ps1']);
+  const dashFile = expectApproval(scriptGate, 'powershell -NoProfile -File -p.ps1', 'script_execution');
+  assert.deepEqual(dashFile.classification.affected.map(entry => entry.word), ['-p.ps1']);
+  const ddash = expectApproval(scriptGate, 'bash -- -x.sh', 'script_execution');
+  assert.deepEqual(ddash.classification.affected.map(entry => entry.word), ['-x.sh']);
+  expectApproval(scriptGate, 'bash -i --rcfile=x.sh', 'script_execution');
+  expectApproval(scriptGate, 'powershell Get-Process', 'script_execution');
+}
+// Interactive heads without a script operand keep the advisory tier.
+expectAllowAdvisory(scriptGate, 'bash', 'custom_script');
+expectAllowAdvisory(scriptGate, 'powershell -NoLogo', 'custom_script');
+// Payload spellings keep their own inspection instead of the script ask.
+expectAllow(scriptGate, 'bash -c "echo hi"');
+expectAllow(scriptGate, 'powershell -Command "Get-Content build.ps1"');
+expectApproval(scriptGate, 'powershell -EncodedCommand QQBBAA==', 'unresolved_target');
+// `-File -` reads the script from standard input: opaque payload, not a file.
+expectApproval(scriptGate, 'pwsh -File -', 'unresolved_target');
+// Round-3 fix: a payload spelling AFTER the script entry — positional or
+// -File — is a script argument on every shell family; the gate asks and the
+// advisory records the execution. A payload spelling BEFORE the script entry
+// keeps its own inspection. `-File -` (stdin script) asks in every
+// configuration now, matching the `-Command -` precedent.
+{
+  const positional = expectApproval(scriptGate, 'powershell -NoProfile y.ps1 -c x', 'script_execution');
+  assert.deepEqual(positional.classification.affected.map(entry => entry.word), ['y.ps1']);
+  expectApproval(scriptGate, 'pwsh y.ps1 -cwa "x"', 'script_execution');
+  expectApproval(scriptGate, 'bash y.sh -c x', 'script_execution');
+  expectAllowAdvisory(full, 'powershell -NoProfile y.ps1 -c x', 'custom_script');
+  expectAllowAdvisory(full, 'bash y.sh -c x', 'custom_script');
+  expectAllow(scriptGate, 'powershell -Command Get-Date -File x.ps1');
+  // Encoded spelling after -File: the blob is a script argument (never
+  // decoded); the position-independent encoded check still over-asks as
+  // unresolved_target — the documented conservative direction.
+  expectApproval(scriptGate, 'powershell -File x.ps1 -EncodedCommand QQBBAA==', 'unresolved_target');
+  expectApproval(full, 'powershell -File -', 'unresolved_target');
+}
+// Round-2 fix: `-File` must be LAST — the host treats tokens after it as the
+// script path plus script arguments, so a following -Command/-c spelling is a
+// script argument, not a payload; the gate asks and (gate off) the inspector
+// records the custom_script advisory. A payload PRECEDING -File keeps its own
+// inspection and the host never reaches the -File text.
+{
+  const combo = expectApproval(scriptGate, 'powershell -NoProfile -File payload.ps1 -Command Get-Date', 'script_execution');
+  assert.deepEqual(combo.classification.affected.map(entry => entry.word), ['payload.ps1']);
+  expectApproval(scriptGate, 'pwsh -f install.ps1 -c "Write-Output done"', 'script_execution');
+  expectAllowAdvisory(full, 'powershell -NoProfile -File payload.ps1 -Command Get-Date', 'custom_script');
+  expectAllow(scriptGate, 'powershell -Command Get-Date -File x.ps1');
+}
+// A bare `--` reached as its own token is the end-of-options terminator: every
+// following token is a transfer operand, so the mirror warns with both.
+expectWarn(full, 'rsync --delete -- src dst', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete src -- dst', 'destructive_synchronization');
+// The gate reaches the classifier through the documented launch surfaces.
+expectApproval(loadConfig(['--root', workspace, '--access-profile', 'full', '--bash', 'full', '--write', 'workspace', '--script-approval', 'on']), 'bash deploy.sh', 'script_execution');
+{
+  const previous = process.env.CODEXPRO_SCRIPT_EXECUTION_APPROVAL;
+  process.env.CODEXPRO_SCRIPT_EXECUTION_APPROVAL = '1';
+  try {
+    expectApproval(loadConfig(['--root', workspace, '--access-profile', 'full', '--bash', 'full', '--write', 'workspace']), 'bash deploy.sh', 'script_execution');
+  } finally {
+    if (previous === undefined) delete process.env.CODEXPRO_SCRIPT_EXECUTION_APPROVAL;
+    else process.env.CODEXPRO_SCRIPT_EXECUTION_APPROVAL = previous;
+  }
+}
 
 // --- Release-review round 1 fixes (2026-12-28) --------------------------------
 // rsync `-en` binds `n` as the -e remote-shell value, so dry-run is NOT active
@@ -485,6 +709,16 @@ expectAllowAdvisory(full, 'rsync --delete -ne ssh src/ dst/', 'preview_dry_run')
 expectApproval(full, 'Stop-Service -Name win*', 'unresolved_target');
 expectApproval(full, 'Stop-Process -Name *', 'unresolved_target');
 expectApproval(full, 'taskkill /IM *', 'unresolved_target');
+// Round-4 residual pins: the mixed security+update compound aggregates both
+// categories and binds only real services; rsync wildcard operands ask even
+// under the new binding model.
+{
+  const mixed = expectApproval(psFull, 'Set-Service -StartupType Disabled wuauserv; Stop-Service WinDefend', 'system_administration');
+  assert.deepEqual(mixed.classification.affected.map(entry => entry.word), ['wuauserv', 'WinDefend']);
+  assert.deepEqual([...new Set(mixed.classification.categories)], ['system_administration', 'security_state']);
+}
+expectApproval(full, 'rsync --exclud ./e --delete *.log dst/', 'unresolved_target');
+expectApproval(full, 'rsync --delete * src', 'unresolved_target');
 // Display-name spellings of security services reach the security tier.
 expectApproval(full, 'Stop-Service -DisplayName "Windows Defender Antivirus Service"', 'security_state');
 expectWarn(full, 'Stop-Service -DisplayName "Windows Update"', 'system_administration');
@@ -514,8 +748,49 @@ expectWarn(full, 'rsync --delete -M -ne src dst', 'destructive_synchronization')
 expectWarn(full, 'rsync --delete -fn src dst', 'destructive_synchronization');
 expectWarn(full, 'rsync --delete --exclude -an src dst', 'destructive_synchronization');
 expectWarn(full, 'rsync --delete --rsh -n src dst', 'destructive_synchronization');
+// The deletion aliases ride the same destructive tier (--del = --delete-during;
+// --remove-sent-files = the deprecated remove-source-files spelling), and a
+// value option consuming a literal `--` never hides a following `--delete`
+// (popt binds values without checking for the terminator).
+expectWarn(full, 'rsync --del rs1 rs2', 'destructive_synchronization');
+expectWarn(full, 'rsync -a --del rs1 rs2', 'destructive_synchronization');
+expectWarn(full, 'rsync --remove-sent-files rs1 rs2', 'destructive_synchronization');
+expectWarn(full, 'rsync --exclude -- --delete rs1 rs2', 'destructive_synchronization');
+expectWarn(full, 'rsync -e -- --delete rs1 rs2', 'destructive_synchronization');
+expectWarn(full, 'rsync --delete-before rs1 rs2', 'destructive_synchronization');
+// The full-argv alias match over-catches a post-terminator operand spelling
+// (real rsync errors out; the ask is the safe direction).
+expectApproval(full, 'rsync -- --delete src dst', 'unresolved_target');
+// A trailing value-long with no follower is dropped, never a fake operand.
+expectWarn(full, 'rsync --delete src dst --exclude', 'destructive_synchronization');
+// The operand walk binds the '@' value short and unknown long options exactly
+// like the dry-run scan, so these parse as modify-window/unknown-value plus
+// two operands and warn instead of over-asking.
+expectWarn(full, 'rsync -@ 5 --delete rs1 rs2', 'destructive_synchronization');
+expectWarn(full, 'rsync --exclud ./e --delete rs1 rs2', 'destructive_synchronization');
 // Attached long values are consumed without hiding the following tokens.
 expectAllowAdvisory(full, 'rsync --filter=X -n --delete rs1 rs2', 'preview_dry_run');
+// Audit follow-up: the long-option table is COMPLETE against rsync 3.4.1
+// (61 value / 187 flag names, identical in 3.2.7), so sweep every value
+// option in both directions — a `-n` follower is bound as the value (the
+// deletion runs for real and warns; the old curated list misread this as a
+// preview), while a real value followed by `-n` stays an inert preview.
+{
+  const { RSYNC_VALUE_LONG, RSYNC_FLAG_LONG } = await import('../dist/fullAccessSafety.js');
+  assert.equal(RSYNC_VALUE_LONG.size, 61);
+  assert.equal(RSYNC_FLAG_LONG.size, 187);
+  for (const option of RSYNC_VALUE_LONG) {
+    expectWarn(full, `rsync --${option} -n --delete rs1 rs2`, 'destructive_synchronization');
+    expectAllowAdvisory(full, `rsync --${option} value --delete -n rs1 rs2`, 'preview_dry_run');
+  }
+  // A long option outside both sets binds its follower conservatively (the
+  // tier may drop from preview to warn, never the other way).
+  expectWarn(full, 'rsync --unlisted-spelling --delete src dst', 'destructive_synchronization');
+  // Flags keep preview recognition, and the '@' short (modify-window) binds
+  // its value like the other value shorts.
+  expectAllowAdvisory(full, 'rsync --recursive --delete -n rs1 rs2', 'preview_dry_run');
+  expectAllowAdvisory(full, 'rsync -@ 5 --delete -n rs1 rs2', 'preview_dry_run');
+}
 // Platform-wide WSL shutdown asks; a dynamic distribution name inside the
 // nested payload hard-denies first (opaque dynamic nesting outranks the ask).
 expectApproval(full, 'wsl --shutdown', 'system_administration');
