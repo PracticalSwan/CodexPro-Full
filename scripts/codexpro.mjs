@@ -18,7 +18,7 @@ import {
 } from './cloudflared-release.mjs';
 import { resolveOpenAiRuntimeKey, runOpenAiKeyCommand } from './openai-key-store.mjs';
 import { createLineBufferedRedactor, redactForLog } from './launcher-redact.mjs';
-import { autoUpdateEnabled, runAutoUpdate } from './auto-update.mjs';
+import { autoUpdateEnabled, runAutoUpdate, deferredUpdateMessage } from './auto-update.mjs';
 import { readSettingsJson, updateSettingsJson, SettingsConflictError } from './settings-storage.mjs';
 import { processStartIdentity, recordedProcessState, waitForRecordedProcessExit } from './process-identity.mjs';
 
@@ -5664,8 +5664,8 @@ async function main() {
     statusLine('ok', `CodexPro Full updated to ${update.version}. Run codexpro start again to use the new release.`);
     return;
   }
-  if (update.state === 'unavailable') statusLine('warn', 'Auto-update unavailable; continuing with the current installation.');
-  if (update.state === 'deferred') statusLine('warn', 'Auto-update deferred; a runtime is active or update safety could not be established.');
+  if (update.state === 'unavailable') statusLine('warn', `Auto-update unavailable; continuing with the current installation.${update.reason?` (${update.reason})`:''}`);
+  if (update.state === 'deferred') statusLine('warn', deferredUpdateMessage(update));
   const effectiveArgs = { ...profile, ...args };
   if (profile.profilePath && !args.noProfile) {
     statusLine('ok', `Using saved profile: ${profile.profilePath}`);

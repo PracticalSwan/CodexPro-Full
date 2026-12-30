@@ -121,7 +121,7 @@ A runtime can allow several specific project roots. Separate simultaneous runtim
 
 ## Updates and uninstallation
 
-The automatic updater checks newer stable releases at manual startup, verifies the archive checksum and enforces engine requirements. It defers when runtime ownership is active or uncertain. After a successful update, manually run `codexpro start` again.
+The automatic updater checks newer stable releases at manual startup, verifies the archive checksum and enforces engine requirements. A startup whose installation is already the newest release stays quiet, even while runtimes and connectors are active. When a newer release exists but processes are active or process safety is uncertain, the update defers and the warning names the blocking processes — pids, connector kinds and runtime records. An unreachable release feed warns that the update check was unavailable and continues with the current installation. After a successful update, manually run `codexpro start` again.
 
 To turn automatic updates off or back on for your user account:
 

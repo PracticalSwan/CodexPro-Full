@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { selectRelease, selectNewestRelease, verifyReleaseBytes, autoUpdateEnabled, runAutoUpdate, inventoryBusyFromCapture, recordsBusy } from './auto-update.mjs';
+import { selectRelease, selectNewestRelease, verifyReleaseBytes, autoUpdateEnabled, runAutoUpdate, deferredUpdateMessage, inventoryBusyFromCapture, inventoryBusyDetailFromCapture, recordsBusy, recordsBusyDetail } from './auto-update.mjs';
 import { processStartIdentity } from './process-identity.mjs';
 import { assertNoPackageUpdate } from '../dist/updateGuard.js';
 import { fixtureDir } from './smoke-fixtures.mjs';
@@ -35,6 +35,12 @@ try {
   assert.equal(inventoryBusyFromCapture('100 node node script.mjs\n'+other,'linux',currentPid),true);
   assert.throws(()=>inventoryBusyFromCapture(other,'linux',currentPid),/Incomplete process inventory/);
   assert.equal(inventoryBusyFromCapture(JSON.stringify([{ProcessId:100,CommandLine:'node codexpro'},{ProcessId:101,CommandLine:null}]),'win32',currentPid),true);
+  assert.deepEqual(inventoryBusyDetailFromCapture(own+'\n'+other,'linux',currentPid),{busy:true,blockers:['HTTP bridge process (pid 101)']});
+  assert.deepEqual(inventoryBusyDetailFromCapture(own+'\n'+renamed,'linux',currentPid),{busy:true,blockers:['stdio connector (pid 102)']});
+  assert.deepEqual(inventoryBusyDetailFromCapture(JSON.stringify([{ProcessId:100,CommandLine:'node codexpro'},{ProcessId:101,CommandLine:null}]),'win32',currentPid),{busy:true,blockers:['node process with unavailable command line (pid 101)']});
+  assert.deepEqual(inventoryBusyDetailFromCapture(own+'\n105 node codexpro-mcp --stdio','linux',currentPid),{busy:true,blockers:['CodexPro process (pid 105)']});
+  const crowd=own+'\n'+Array.from({length:9},(_,n)=>`${200+n} node node /opt/node_modules/codexpro-full/dist/stdio.js`).join('\n');
+  assert.equal(inventoryBusyDetailFromCapture(crowd,'linux',currentPid).blockers.length,8);
   assert.equal(autoUpdateEnabled(userHome),true);
   // Identity-verified runtime-record census (2026-12-26 audit): bare PID
   // liveness let a reused PID defer updates forever once a stale record
@@ -47,8 +53,11 @@ try {
   const reusedPid=(process.pid*7919)%400000+8;
   writeRecord('reused.json',{pid:reusedPid,pidStartKey:'win32:definitely-mismatched',runtimePid:reusedPid,runtimePidStartKey:'win32:definitely-mismatched'});
   assert.equal(recordsBusy(recordsHome),false,'a reused PID with a mismatched start key must not read as an active runtime');
+  assert.deepEqual(recordsBusyDetail(recordsHome),{busy:false,blockers:[]});
   writeRecord('keyless-live.json',{pid:process.pid,pidStartKey:processStartIdentity(process.pid)||'',runtimePid:process.pid,runtimePidStartKey:''});
   assert.equal(recordsBusy(recordsHome),true,'a live self runtime defers');
+  assert.equal(recordsBusyDetail(recordsHome).busy,true);
+  assert.match(recordsBusyDetail(recordsHome).blockers[0],/^active runtime \(record keyless-live, pid \d+\)$/);
   fs.unlinkSync(path.join(runtimeDir,'keyless-live.json'));
   // The keyless-dead fixture uses a PID beyond every supported platform's
   // live PID space (the process-identity suite's convention): provably dead
@@ -57,6 +66,27 @@ try {
   // (2026-12-29 chain-load diagnosis).
   writeRecord('legacy-dead.json',{pid:2_000_000_000});
   assert.equal(recordsBusy(recordsHome),false,'a keyless record naming a dead PID must not defer');
+  // Blocker-label production: root renders as a basename only (never a full
+  // path), a keyless live pid reads as identity-unverifiable, corrupt JSON
+  // and non-file entries are named instead of thrown, and labels cap at 8.
+  writeRecord('rooted.json',{pid:process.pid,pidStartKey:processStartIdentity(process.pid)||'',runtimePid:process.pid,runtimePidStartKey:'',root:path.join(base,'my-workspace')});
+  assert.equal(recordsBusyDetail(recordsHome).busy,true);
+  assert.equal(recordsBusyDetail(recordsHome).blockers.some(label=>label===`active runtime (record rooted, pid ${process.pid}, root my-workspace)`),true);
+  fs.unlinkSync(path.join(runtimeDir,'rooted.json'));
+  writeRecord('keyless-live.json',{pid:process.pid});
+  assert.equal(recordsBusyDetail(recordsHome).blockers.some(label=>label===`active runtime (record keyless-live, pid ${process.pid}, identity unverifiable)`),true);
+  fs.unlinkSync(path.join(runtimeDir,'keyless-live.json'));
+  fs.writeFileSync(path.join(runtimeDir,'corrupt.json'),'{broken');
+  assert.equal(recordsBusyDetail(recordsHome).busy,true);
+  assert.equal(recordsBusyDetail(recordsHome).blockers.includes('unverifiable runtime record corrupt'),true);
+  fs.unlinkSync(path.join(runtimeDir,'corrupt.json'));
+  fs.mkdirSync(path.join(runtimeDir,'nested.json'));
+  assert.equal(recordsBusyDetail(recordsHome).blockers.includes('unreadable runtime entry nested'),true);
+  fs.rmdirSync(path.join(runtimeDir,'nested.json'));
+  for (let n=0;n<9;n++) writeRecord(`cap${n}.json`,{pid:process.pid});
+  const capped=recordsBusyDetail(recordsHome);
+  assert.equal(capped.busy,true);
+  assert.equal(capped.blockers.length,8);
   assert.equal(selectRelease(release,'0.35.0').version,'0.36.0');
   assert.equal(selectNewestRelease([{...release,tag_name:'v0.99.0',prerelease:true},release],'0.35.3').version,'0.36.0');
   assert.throws(()=>selectNewestRelease(release,'0.35.3'));
@@ -73,7 +103,31 @@ try {
   const opts={packageRoot,userHome,enabled:true,deps};
   assert.equal((await runAutoUpdate({...opts,enabled:false})).state,'disabled');assert.equal(fetches,0);
   assert.equal((await runAutoUpdate({...opts,packageRoot:path.join(base,'source')})).state,'not_global');assert.equal(fetches,0);
-  active=true;assert.equal((await runAutoUpdate(opts)).state,'deferred');assert.equal(installs,0);assert.equal(fetches,0);active=false;
+  // Availability precedes the busy defer (2026-12-30 cycle): an installation
+  // that is already latest stays quiet while processes are active, and a
+  // deferred update carries the pending version plus the blocking processes.
+  active=true;
+  const busyListed=await runAutoUpdate(opts);
+  assert.deepEqual(busyListed,{state:'deferred',pendingVersion:'0.36.0'});
+  assert.equal(fetches,1);assert.equal(installs,0);
+  assert.equal(deferredUpdateMessage(busyListed),'Auto-update deferred; update v0.36.0 not applied; a runtime is active or update safety could not be established.');
+  const noUpdate={...deps,read:async()=>Buffer.from(JSON.stringify([{...release,tag_name:'v0.34.1'}]))};
+  // Reaching 'current' while busy proves the release feed was consulted
+  // before the busy defer (a pre-fetch defer would have returned 'deferred').
+  assert.equal((await runAutoUpdate({...opts,deps:noUpdate})).state,'current');assert.equal(installs,0);
+  const blockedDetail=['active runtime (record 694c125d, pid 12280, root codexpro)','stdio connector (pid 55016)','stdio connector (pid 89376)','stdio connector (pid 84460)','stdio connector (pid 55555)','stdio connector (pid 66666)'];
+  const blocked=await runAutoUpdate({...opts,deps:{...deps,busyDetail:()=>({busy:true,blockers:blockedDetail})}});
+  assert.deepEqual(blocked,{state:'deferred',pendingVersion:'0.36.0',blockers:blockedDetail});
+  assert.equal(deferredUpdateMessage(blocked),'Auto-update deferred; update v0.36.0 not applied - active runtime (record 694c125d, pid 12280, root codexpro); stdio connector (pid 55016); stdio connector (pid 89376); stdio connector (pid 84460); stdio connector (pid 55555); +1 more. The update installs on a later start when these processes are stopped.');
+  // Blockers without a busy verdict never defer (the boolean alone decides);
+  // reaching the download here proves the census proceeded past the probe.
+  const ghost={...deps,busyDetail:()=>({busy:false,blockers:['ghost (pid 1)']}),read:async(u)=>u.endsWith('.tgz')?Buffer.from('wrong'):deps.read(u)};
+  assert.equal((await runAutoUpdate({...opts,deps:ghost})).state,'unavailable');
+  assert.equal(deferredUpdateMessage({state:'deferred',pendingVersion:'0.36.0',blockers:['a (pid 1)','b (pid 2)','c (pid 3)','d (pid 4)','e (pid 5)']}),'Auto-update deferred; update v0.36.0 not applied - a (pid 1); b (pid 2); c (pid 3); d (pid 4); e (pid 5). The update installs on a later start when these processes are stopped.');
+  const badIdentity={...deps,identity:()=>{throw Error('Unverified installed build identity.');}};
+  assert.equal((await runAutoUpdate({...opts,deps:badIdentity})).state,'unavailable');
+  assert.equal(deferredUpdateMessage({state:'deferred'}),'Auto-update deferred; a runtime is active or update safety could not be established.');
+  active=false;
   const lock=path.join(path.dirname(packageRoot),'.codexpro-full-update.lock');
   fs.writeFileSync(lock,'another owner',{flag:'wx'});
   assert.equal((await runAutoUpdate(opts)).state,'locked');assert.equal(fs.readFileSync(lock,'utf8'),'another owner');
@@ -82,8 +136,6 @@ try {
   fs.unlinkSync(lock);assert.doesNotThrow(()=>assertNoPackageUpdate(packageRoot));
   const invalid={...deps,read:async(u)=>u.endsWith('.tgz')?Buffer.from('wrong'):deps.read(u)};
   assert.equal((await runAutoUpdate({...opts,deps:invalid})).state,'unavailable');assert.equal(installs,0);
-  const noUpdate={...deps,read:async()=>Buffer.from(JSON.stringify([{...release,tag_name:'v0.34.1'}]))};
-  assert.equal((await runAutoUpdate({...opts,deps:noUpdate})).state,'current');
   let busyChecks=0;const lateBusy={...deps,busy:()=>++busyChecks===3};
   assert.equal((await runAutoUpdate({...opts,deps:lateBusy})).state,'deferred');assert.equal(installs,0);
   // Same source revision can have a changed package version or build channel.
@@ -95,10 +147,24 @@ try {
         const current=deps.identity();
         return ++identityChecks>=changedAt?{...current,...change}:current;
       }};
-      assert.equal((await runAutoUpdate({...opts,deps:changed})).state,'deferred');
-      assert.equal(installs,0);
+      const raceOutcome=await runAutoUpdate({...opts,deps:changed});
+      assert.equal(raceOutcome.state,'deferred');assert.equal(installs,0);
+      assert.equal(raceOutcome.reason,'the installed build identity changed during the update');
+      assert.equal(raceOutcome.pendingVersion,'0.36.0');
+      assert.equal(deferredUpdateMessage(raceOutcome),'Auto-update deferred; update v0.36.0 not applied - the installed build identity changed during the update.');
     }
   }
+  fs.writeFileSync(path.join(userHome,'user-preferences.json'),JSON.stringify({autoUpdateEnabled:false}));
+  const prefOutcome=await runAutoUpdate(opts);
+  assert.equal(prefOutcome.state,'deferred');
+  assert.equal(prefOutcome.reason,'the auto-update preference was disabled during the update');
+  fs.rmSync(path.join(userHome,'user-preferences.json'));
+  let globalRootCalls=0;
+  const movedDeps={...deps,globalRoot:()=>++globalRootCalls===1?path.dirname(packageRoot):base};
+  const movedOutcome=await runAutoUpdate({...opts,deps:movedDeps});
+  assert.equal(movedOutcome.state,'deferred');
+  assert.equal(movedOutcome.reason,'the global installation location changed during the update');
+  assert.equal(installs,0);
   const failing={...deps,install:()=>{throw Error('npm failed');}};
   assert.equal((await runAutoUpdate({...opts,deps:failing})).state,'failed');
   assert.equal((await runAutoUpdate(opts)).state,'locked');

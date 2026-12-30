@@ -110,49 +110,76 @@ function samePath(a,b) {
 // aggressively, records survive crash/kill/reboot ("never delete on read"), so
 // a dead runtime's reused PID would defer the auto-update forever. Verify the
 // recorded start identity like the launcher's own runtime checks; an
-// unverifiable instance still defers fail-closed.
-function recordProcessBusy(record) {
+// unverifiable instance still defers fail-closed. Busy probes return the
+// blocking processes so a deferred update can name them.
+function recordBusyEntry(record) {
   for (const [pid,key] of [[record.pid,record.pidStartKey],[record.runtimePid,record.runtimePidStartKey]]) {
     if (!Number.isSafeInteger(pid) || pid<=0) continue;
     const state=recordedProcessState(pid,key);
-    if (state==='live' || state==='unknown') return true;
+    if (state==='live' || state==='unknown') return {pid,state};
   }
-  return false;
+  return null;
 }
 
-export function recordsBusy(home) {
+const BLOCKER_CAP=8;
+const recordStem=name=>name.replace(/\.json$/i,'').slice(0,24);
+
+export function recordsBusyDetail(home) {
   const dir=path.join(home,'runtime');
   let entries;
-  try {entries=fs.readdirSync(dir,{withFileTypes:true});} catch(error) {if(error?.code==='ENOENT')return false;throw error;}
+  try {entries=fs.readdirSync(dir,{withFileTypes:true});} catch(error) {if(error?.code==='ENOENT')return {busy:false,blockers:[]};throw error;}
+  const blockers=[];
+  let busy=false;
   for (const entry of entries) {
     if (!entry.name.endsWith('.json')) continue;
-    if (!entry.isFile()) return true;
-    const record=JSON.parse(fs.readFileSync(path.join(dir,entry.name),'utf8'));
-    if (!record || typeof record!=='object' || !Number.isSafeInteger(record.pid) || record.pid<=0) return true;
-    if (recordProcessBusy(record)) return true;
+    if (!entry.isFile()) {busy=true;if(blockers.length<BLOCKER_CAP)blockers.push(`unreadable runtime entry ${recordStem(entry.name)}`);continue;}
+    let record;
+    try {record=JSON.parse(fs.readFileSync(path.join(dir,entry.name),'utf8'));}
+    catch {busy=true;if(blockers.length<BLOCKER_CAP)blockers.push(`unverifiable runtime record ${recordStem(entry.name)}`);continue;}
+    if (!record || typeof record!=='object' || !Number.isSafeInteger(record.pid) || record.pid<=0) {busy=true;if(blockers.length<BLOCKER_CAP)blockers.push(`unverifiable runtime record ${recordStem(entry.name)}`);continue;}
+    const active=recordBusyEntry(record);
+    if (active) {
+      busy=true;
+      if (blockers.length<BLOCKER_CAP) {
+        const folder=typeof record.root==='string'?path.basename(record.root):'';
+        const root=folder?`, root ${folder.slice(0,40)}`:'';
+        blockers.push(`active runtime (record ${recordStem(entry.name)}, pid ${active.pid}${active.state==='unknown'?', identity unverifiable':''}${root})`);
+      }
+    }
   }
-  return false;
+  return {busy,blockers};
 }
 
-export function runtimeBusy(userHome) {
-  // Both the standard home and an explicit alternate home are inspected.
-  for (const home of new Set([userHome,path.join(os.homedir(),'.codexpro')])) if(recordsBusy(home))return true;
-  return processInventoryBusy();
+export function recordsBusy(home) {return recordsBusyDetail(home).busy;}
+
+export function runtimeBusyDetail(userHome) {
+  // Both the standard home and an explicit alternate home are inspected. A
+  // busy record still short-circuits before the process inventory, keeping
+  // the plain census's skip and fail-closed behavior intact.
+  for (const home of new Set([userHome,path.join(os.homedir(),'.codexpro')])) {
+    const records=recordsBusyDetail(home);
+    if (records.busy) return {busy:true,blockers:records.blockers};
+  }
+  return processInventoryBusyDetail();
 }
 
-export function processInventoryBusy() {
+export function runtimeBusy(userHome) {return runtimeBusyDetail(userHome).busy;}
+
+export function processInventoryBusyDetail() {
   // Cover alternate-home, startup-in-progress and direct stdio/HTTP processes.
   // Unknown process inventory or inaccessible Node command lines defer updating.
   const win=process.platform==='win32';
   const command="[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -ErrorAction Stop -Filter \"Name = 'node.exe' OR Name = 'nodejs.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress";
   const result=spawnSync(win?'powershell.exe':'ps',win?['-NoProfile','-NonInteractive','-Command',command]:['-eo','pid=,comm=,args='],{encoding:'utf8',timeout:5000,maxBuffer:8*1024*1024,windowsHide:true});
   if(result.error || result.status!==0)throw Error('Process inventory unavailable.');
-  return inventoryBusyFromCapture(result.stdout, process.platform, process.pid);
+  return inventoryBusyDetailFromCapture(result.stdout, process.platform, process.pid);
 }
+
+export function processInventoryBusy() {return processInventoryBusyDetail().busy;}
 
 // The OS capture is kept separate from the decision so each supported
 // platform's process-name and unavailable-command-line cases can be tested.
-export function inventoryBusyFromCapture(text, platform, currentPid) {
+function parseInventoryCapture(text, platform, currentPid) {
   let entries;
   if(platform==='win32') {const parsed=JSON.parse(text.trim()||'[]');entries=Array.isArray(parsed)?parsed:[parsed];}
   else entries=text.split(/\r?\n/)
@@ -166,8 +193,32 @@ export function inventoryBusyFromCapture(text, platform, currentPid) {
       return {ProcessId:Number(m[1]),CommandLine:!commandLine||/^\[[^\]]+\](?:\s+<defunct>)?$/.test(commandLine)?null:commandLine};
     });
   if(!entries.some(entry=>Number(entry.ProcessId)===currentPid))throw Error('Incomplete process inventory.');
-  return entries.some(entry=>Number(entry.ProcessId)!==currentPid && (!entry.CommandLine || /(?:codexpro[-_ ]?full|codexpro)[\\/](?:scripts[\\/]codexpro\.mjs|dist[\\/](?:http|stdio)\.js)|(?:^|[\s\\/])codexpro(?:-mcp(?:-http)?|\.mjs)?(?:[\s"'$]|$)/i.test(entry.CommandLine) || /[\\/]scripts[\\/]codexpro\.mjs(?:[\s"']|$)/i.test(entry.CommandLine)));
+  return entries;
 }
+
+const BUSY_COMMAND_LINE=/(?:codexpro[-_ ]?full|codexpro)[\\/](?:scripts[\\/]codexpro\.mjs|dist[\\/](?:http|stdio)\.js)|(?:^|[\s\\/])codexpro(?:-mcp(?:-http)?|\.mjs)?(?:[\s"'$]|$)/i;
+const BUSY_SCRIPT_COMMAND_LINE=/[\\/]scripts[\\/]codexpro\.mjs(?:[\s"']|$)/i;
+
+function inventoryBlockerLabel(entry) {
+  if (!entry.CommandLine) return 'node process with unavailable command line';
+  if (/dist[\\/]stdio\.js/i.test(entry.CommandLine)) return 'stdio connector';
+  if (/dist[\\/]http\.js/i.test(entry.CommandLine)) return 'HTTP bridge process';
+  return 'CodexPro process';
+}
+
+export function inventoryBusyDetailFromCapture(text, platform, currentPid) {
+  const blockers=[];
+  for (const entry of parseInventoryCapture(text, platform, currentPid)) {
+    if (Number(entry.ProcessId)===currentPid) continue;
+    if (!entry.CommandLine || BUSY_COMMAND_LINE.test(entry.CommandLine) || BUSY_SCRIPT_COMMAND_LINE.test(entry.CommandLine)) {
+      blockers.push(`${inventoryBlockerLabel(entry)} (pid ${entry.ProcessId})`);
+      if (blockers.length>=BLOCKER_CAP) break;
+    }
+  }
+  return {busy:blockers.length>0,blockers};
+}
+
+export function inventoryBusyFromCapture(text, platform, currentPid) {return inventoryBusyDetailFromCapture(text, platform, currentPid).busy;}
 
 function installedIdentity(packageRoot) {
   const manifest=JSON.parse(fs.readFileSync(path.join(packageRoot,'package.json'),'utf8'));
@@ -187,7 +238,12 @@ function removeOwnedFile(file,identity) {
 }
 
 export async function runAutoUpdate({packageRoot,userHome,enabled,deps={}}) {
-  const io={globalRoot:()=>npm(['root','-g'],5000),busy:()=>runtimeBusy(userHome),read:readRemote,preflight:file=>npm(['install','-g','--dry-run','--engine-strict=true','--force=false','--ignore-scripts','--no-audit','--no-fund',file],120000),install:file=>npm(['install','-g','--engine-strict=true','--force=false','--ignore-scripts','--no-audit','--no-fund',file],120000),identity:()=>installedIdentity(packageRoot),...deps};
+  // An injected busy override replaces the whole census and keeps working
+  // without blocker detail; inject busyDetail to exercise the named-blocker
+  // reporting. Without an override both probes use the real census.
+  const ownsBusy=Object.prototype.hasOwnProperty.call(deps,'busy');
+  const io={globalRoot:()=>npm(['root','-g'],5000),busy:()=>runtimeBusy(userHome),busyDetail:ownsBusy?undefined:()=>runtimeBusyDetail(userHome),read:readRemote,preflight:file=>npm(['install','-g','--dry-run','--engine-strict=true','--force=false','--ignore-scripts','--no-audit','--no-fund',file],120000),install:file=>npm(['install','-g','--engine-strict=true','--force=false','--ignore-scripts','--no-audit','--no-fund',file],120000),identity:()=>installedIdentity(packageRoot),...deps};
+  const probeBusy=()=>{if(typeof io.busyDetail==='function'){const detail=io.busyDetail();if(detail&&typeof detail.busy==='boolean')return {busy:detail.busy,blockers:Array.isArray(detail.blockers)?detail.blockers:[]};}return {busy:io.busy(),blockers:[]};};
   // Avoid invoking npm or networking for source trees and ordinary workspace launches.
   if (path.basename(packageRoot)!==PACKAGE || path.basename(path.dirname(packageRoot))!=='node_modules') return {state:'not_global'};
   const lock=path.join(path.dirname(packageRoot),LOCK);
@@ -203,18 +259,29 @@ export async function runAutoUpdate({packageRoot,userHome,enabled,deps={}}) {
       const fd=fs.openSync(lock,'wx',0o600);
       try {lockIdentity=fs.fstatSync(fd);fs.writeFileSync(fd,JSON.stringify({pid:process.pid,createdAt:new Date().toISOString()}));}finally{fs.closeSync(fd);}
     }catch(error){if(error?.code==='EEXIST')return {state:'locked'};throw error;}
-    if(io.busy()) {outcome={state:'deferred'};}
+    // Availability is resolved before the busy defer: an installation that is
+    // already latest stays quiet even while runtimes and connectors are
+    // active. The busy re-checks below still guard the download and the
+    // replacement itself, so nothing is ever installed over a live runtime.
+    const current=io.identity();
+    if(current.packageName!==PACKAGE || !semver(current.version) || !['release','main'].includes(current.channel) || !/^[a-f0-9]{40,64}$/i.test(current.revision||'')) throw Error('Unverified installed build identity.');
+    const releases=JSON.parse((await io.read(RELEASES,2*1024*1024,5000)).toString('utf8'));
+    const release=selectNewestRelease(releases,current.version);
+    const deferredWith=extra=>({state:'deferred',pendingVersion:release.version,...extra});
+    const busyDeferral=probe=>probe.busy?deferredWith(probe.blockers.length?{blockers:probe.blockers}:{}):null;
+    const raceDeferral=(moved,changed,off)=>deferredWith({reason:off?'the auto-update preference was disabled during the update':changed?'the installed build identity changed during the update':'the global installation location changed during the update'});
+    if(!release) outcome={state:'current'};
     else {
-      const current=io.identity();
-      if(current.packageName!==PACKAGE || !semver(current.version) || !['release','main'].includes(current.channel) || !/^[a-f0-9]{40,64}$/i.test(current.revision||'')) throw Error('Unverified installed build identity.');
-      const releases=JSON.parse((await io.read(RELEASES,2*1024*1024,5000)).toString('utf8'));
-      const release=selectNewestRelease(releases,current.version);
-      if(!release) outcome={state:'current'};
+      const busy=busyDeferral(probeBusy());
+      if(busy) outcome=busy;
       else {
         const [bytes,sidecar]=await Promise.all([io.read(release.url,32*1024*1024,20000),io.read(release.checksumUrl,4096,10000)]);
         const verifiedSha=verifyReleaseBytes(release,bytes,sidecar);
         // Recheck after downloading; never replace an installation with an active or uncertain runtime.
-        if(io.busy() || !sameBuildIdentity(io.identity(),current) || !autoUpdateEnabled(userHome)) outcome={state:'deferred'};
+        const mid=busyDeferral(probeBusy());
+        const changed=!sameBuildIdentity(io.identity(),current),off=!autoUpdateEnabled(userHome);
+        if(mid) outcome=mid;
+        else if(changed || off) outcome=raceDeferral(false,changed,off);
         else {
           scratch=fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'codexpro-auto-update-'));
           scratchIdentity=fs.lstatSync(scratch);
@@ -224,9 +291,11 @@ export async function runAutoUpdate({packageRoot,userHome,enabled,deps={}}) {
           // Reject unsupported engines and failed dependency resolution before package replacement.
           io.preflight(archive);
           // Revalidate immediately before invoking npm and refuse changed preference or ownership.
-          if (io.busy() || !samePath(path.dirname(packageRoot),io.globalRoot()) || !sameBuildIdentity(io.identity(),current) || !autoUpdateEnabled(userHome)) {
-            outcome={state:'deferred'};
-          } else {
+          const pre=busyDeferral(probeBusy());
+          const moved=!samePath(path.dirname(packageRoot),io.globalRoot()),preChanged=!sameBuildIdentity(io.identity(),current),preOff=!autoUpdateEnabled(userHome);
+          if(pre) outcome=pre;
+          else if(moved || preChanged || preOff) outcome=raceDeferral(moved,preChanged,preOff);
+          else {
             // Check the file identity and bytes again immediately before package replacement.
             const currentArchive=fs.lstatSync(archive);
             if(!currentArchive.isFile()||currentArchive.isSymbolicLink()||currentArchive.dev!==archiveIdentity.dev||currentArchive.ino!==archiveIdentity.ino||createHash('sha256').update(fs.readFileSync(archive)).digest('hex')!==verifiedSha)throw Error('Verified archive changed.');
@@ -252,4 +321,16 @@ export async function runAutoUpdate({packageRoot,userHome,enabled,deps={}}) {
     } catch {outcome={state:'failed',reason:'Update cleanup could not be verified; retained evidence.'};}
   }
   return outcome;
+}
+
+// Single source of truth for the deferred status line so the named-blocker
+// rendering is pinned by the suite without starting a runtime.
+export function deferredUpdateMessage(outcome) {
+  const prefix=outcome?.pendingVersion?`Auto-update deferred; update v${outcome.pendingVersion} not applied`:'Auto-update deferred';
+  if(Array.isArray(outcome?.blockers) && outcome.blockers.length) {
+    const shown=outcome.blockers.slice(0,5),more=outcome.blockers.length-shown.length;
+    return `${prefix} - ${shown.join('; ')}${more>0?`; +${more} more`:''}. The update installs on a later start when these processes are stopped.`;
+  }
+  if(outcome?.reason) return `${prefix} - ${outcome.reason}.`;
+  return `${prefix}; a runtime is active or update safety could not be established.`;
 }
