@@ -118,15 +118,22 @@ export function connectionDiagnostics(snapshot: TelemetrySnapshot, activeSession
   // counting in every failure counter and detail split; only the verdict
   // weights it as churn. A response-expecting POST or GET with no session id
   // stays suspect and keeps degrading.
-  const degradationFailures = sessionOrTransport.filter(event => !KNOWN_REMOVED_SESSION_REASONS.has(event.reason ?? "") && event.sessionState !== "DELETE:no_session");
+  const isDegradationFailure = (event: { reason?: string; sessionState?: string }) => !KNOWN_REMOVED_SESSION_REASONS.has(event.reason ?? "") && event.sessionState !== "DELETE:no_session";
+  const degradationFailures = sessionOrTransport.filter(isDegradationFailure);
   const recentExpectedSessionChurn = sessionOrTransport.length - degradationFailures.length;
   const capacityReached = sessionCapacity !== undefined && activeSessions >= sessionCapacity;
   const recentDegradation = degradationFailures.length >= 3 || ((occupancy?.session_capacity_blocked ?? capacityReached) && degradationFailures.length > 0);
   let state: ConnectionDiagnostics["state"];
   if (!arrivals) state = "no_requests";
   else if (!dispatches) state = "arrived_not_dispatched";
-  else if (latestResponse && failed(latestResponse.status)) state = "response_failed";
+  else if (latestResponse && failed(latestResponse.status) && isDegradationFailure(latestResponse)) state = "response_failed";
   else if (latestDispatch && failed(latestDispatch.status) && (!latestCompletion || latestCompletion.sequence < latestDispatch.sequence)) state = "dispatch_failed";
+  // The newest failure being pure expected session churn (a stale replay of a
+  // session this runtime itself retired, or the tunnel client's sessionless
+  // DELETE cleanup) weighs the same as the churn it is: recorded events can
+  // trail the client on slow hosts, so a late-recorded churn probe must not
+  // pin response_failed over otherwise healthy tail traffic.
+  else if (latestResponse && failed(latestResponse.status)) state = recentDegradation ? "degraded" : "healthy";
   else if (latestResponse?.status === "ok") state = recentDegradation ? "degraded" : "healthy";
   else if (dispatchFailures || responseFailures) state = "degraded";
   else state = "healthy";

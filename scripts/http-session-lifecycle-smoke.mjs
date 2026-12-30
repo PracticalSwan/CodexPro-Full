@@ -185,16 +185,31 @@ try{
   // finish callback records it. Wait for the bounded telemetry sample, not
   // a fixed delay or a weaker health expectation.
   let recoveredHealth;
-  // Slow hosted runners (macos-15-intel) can lag the server's finish-callback
-  // recording for several seconds; wait for the bounded telemetry sample over
-  // a window wide enough for them while still exiting as soon as it converges.
+  // Slow hosted runners (macos-15-intel) can lag or reorder the server's
+  // finish-callback recording; late-recorded stale-session probes can trail
+  // the healthy tail traffic. Converged means healthy with every recent
+  // failure weighed as expected churn — the same churn-only healthy verdict
+  // the connection diagnostics reports for expected client lifecycle.
   for (let attempt = 0; attempt < 300; attempt++) {
     recoveredHealth = await diagnostics();
-    if (recoveredHealth.state === "healthy" && recoveredHealth.recent_session_or_transport_failures === 0) break;
+    if (recoveredHealth.state === "healthy" && recoveredHealth.recent_session_or_transport_failures === recoveredHealth.recent_expected_session_churn) break;
     await delay(100);
   }
   assert.equal(recoveredHealth.state, "healthy", JSON.stringify(recoveredHealth));
-  assert.equal(recoveredHealth.recent_session_or_transport_failures, 0);
+  assert.equal(recoveredHealth.recent_session_or_transport_failures, recoveredHealth.recent_expected_session_churn);
+  // A newest recorded failure that is only expected churn must not pin the
+  // verdict to response_failed: fire one stale probe against the evicted
+  // session as the deliberate tail event and require healthy again.
+  const staleProbe=await list(id);assert.equal(staleProbe.status,404);await staleProbe.text();
+  let churnTail;
+  for (let attempt = 0; attempt < 300; attempt++) {
+    churnTail = await diagnostics();
+    if (churnTail.state === "healthy" && churnTail.last_http_failure_reason === "session_evicted") break;
+    await delay(100);
+  }
+  assert.equal(churnTail.state, "healthy", JSON.stringify(churnTail));
+  assert.equal(churnTail.last_http_failure_reason, "session_evicted");
+  assert.equal(churnTail.recent_session_or_transport_failures, churnTail.recent_expected_session_churn);
   assert.equal(recoveredHealth.busy_sessions,0);
   assert.equal(recoveredHealth.idle_sessions,1);
   assert.equal(recoveredHealth.session_capacity_blocked,false);
