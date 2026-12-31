@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.38.9 (Unreleased)
+
+- Runtime record names and workspace basenames escape control and bidirectional-format characters before bounded display in the auto-update census's blocker labels, so metadata cannot forge terminal status text.
+
 ## 0.38.8 (2026-12-30)
 
 - Resolve the startup auto-update census ordering so an installation that is already the newest stable release stays quiet: the release feed is consulted before the busy defer, so `codexpro start` with runtimes, connectors or an uncertain process inventory active no longer warns that an update was deferred when there is nothing to install. The busy re-checks still guard the download and the package replacement, so nothing is ever installed over a live runtime; an already-latest start also skips the process-inventory probe entirely, a busy start with a genuinely newer release still defers before downloading, and an unreachable release feed still warns that the update check was unavailable (now naming the failure reason) and continues with the current installation.

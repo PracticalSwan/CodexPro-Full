@@ -73,6 +73,19 @@ try {
   assert.equal(recordsBusyDetail(recordsHome).busy,true);
   assert.equal(recordsBusyDetail(recordsHome).blockers.some(label=>label===`active runtime (record rooted, pid ${process.pid}, root my-workspace)`),true);
   fs.unlinkSync(path.join(runtimeDir,'rooted.json'));
+  // Runtime metadata is local but untrusted text. Never let its labels
+  // emit control or bidi characters into the launcher's terminal status.
+  for (const code of [0,9,10,13,27,127,133,155,1564,8206,8207,8232,8238,8294,8297]) {
+    const control=String.fromCodePoint(code);
+    writeRecord('root-control.json',{pid:process.pid,root:path.join(base,'é'+control+'終')});
+    const label=recordsBusyDetail(recordsHome).blockers.find(text=>text.includes('root-control'));
+    assert.equal(label.includes(control),false,`root label must escape U+${code.toString(16)}`);
+    assert.equal(label.includes('é\\u'+code.toString(16).padStart(4,'0')+'終'),true,'escaped root retains ordinary Unicode');
+  }
+  fs.unlinkSync(path.join(runtimeDir,'root-control.json'));
+  writeRecord('name\u202e.json',{pid:process.pid});
+  assert.equal(recordsBusyDetail(recordsHome).blockers.some(label=>label.includes('name\\u202e')),true,'record stem must escape bidi controls');
+  fs.unlinkSync(path.join(runtimeDir,'name\u202e.json'));
   writeRecord('keyless-live.json',{pid:process.pid});
   assert.equal(recordsBusyDetail(recordsHome).blockers.some(label=>label===`active runtime (record keyless-live, pid ${process.pid}, identity unverifiable)`),true);
   fs.unlinkSync(path.join(runtimeDir,'keyless-live.json'));

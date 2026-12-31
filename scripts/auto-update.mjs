@@ -122,7 +122,17 @@ function recordBusyEntry(record) {
 }
 
 const BLOCKER_CAP=8;
-const recordStem=name=>name.replace(/\.json$/i,'').slice(0,24);
+function labelText(value,limit) {
+  let label='';
+  for (const character of value) {
+    const escaped=/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(character)
+      ? '\\u'+character.codePointAt(0).toString(16).padStart(4,'0') : character;
+    if (label.length+escaped.length>limit) break;
+    label+=escaped;
+  }
+  return label;
+}
+const recordStem=name=>labelText(name.replace(/\.json$/i,''),24);
 
 export function recordsBusyDetail(home) {
   const dir=path.join(home,'runtime');
@@ -142,7 +152,7 @@ export function recordsBusyDetail(home) {
       busy=true;
       if (blockers.length<BLOCKER_CAP) {
         const folder=typeof record.root==='string'?path.basename(record.root):'';
-        const root=folder?`, root ${folder.slice(0,40)}`:'';
+        const root=folder?`, root ${labelText(folder,40)}`:'';
         blockers.push(`active runtime (record ${recordStem(entry.name)}, pid ${active.pid}${active.state==='unknown'?', identity unverifiable':''}${root})`);
       }
     }
