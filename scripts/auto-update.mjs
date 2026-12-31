@@ -221,7 +221,7 @@ export function inventoryBusyDetailFromCapture(text, platform, currentPid) {
   for (const entry of parseInventoryCapture(text, platform, currentPid)) {
     if (Number(entry.ProcessId)===currentPid) continue;
     if (!entry.CommandLine || BUSY_COMMAND_LINE.test(entry.CommandLine) || BUSY_SCRIPT_COMMAND_LINE.test(entry.CommandLine)) {
-      blockers.push(`${inventoryBlockerLabel(entry)} (pid ${entry.ProcessId})`);
+      blockers.push(`${inventoryBlockerLabel(entry)} (pid ${Number(entry.ProcessId)})`);
       if (blockers.length>=BLOCKER_CAP) break;
     }
   }
