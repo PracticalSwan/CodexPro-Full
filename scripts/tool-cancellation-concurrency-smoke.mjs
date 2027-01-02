@@ -380,7 +380,11 @@ const main = async () => {
       }
       const fresh = bashReceiptsSince(operationDir, caseStart);
       duplicateRound.cancelledCount = fresh.filter(isCancelledReceipt).length;
-      duplicateRound.bReceipt = fresh.find((r) => isNormalReceipt(r) && (receiptDuration(r) ?? 9_999) < 1500) ?? null;
+      // B's "short" wall duration includes process-spawn latency, which
+      // sustained gate load can push past a tight bound (observed: a 200ms
+      // sleep exceeding 1500ms under release-gate load). 2500ms still sits
+      // far below A's 11s full-run floor, so the distinction it guards holds.
+      duplicateRound.bReceipt = fresh.find((r) => isNormalReceipt(r) && (receiptDuration(r) ?? 9_999) < 2500) ?? null;
       duplicateRound.settled = Boolean(duplicateRound.aCancelledReceipt || duplicateRound.aNormalReceipt);
     } catch (error) {
       duplicateRound.error = error;
@@ -414,7 +418,7 @@ const main = async () => {
       } else {
         assert.ok((receiptDuration(duplicateRound.aCancelledReceipt) ?? 9_999) < 10_000, "a cancelled A receipt must show a mid-flight kill (a full sleep-12 run is >= 11s)");
       }
-      assert.ok(duplicateRound.bReceipt, "B must leave its own normal short receipt");
+      assert.ok(duplicateRound.bReceipt, "B must leave its own normal short receipt (bound 2500ms; a normal receipt above it means spawn latency exceeded the short-call margin under load — check the receipt durations in the operation dir)");
       const aReceiptFile = duplicateRound.aCancelledReceipt?.file ?? duplicateRound.aNormalReceipt?.file;
       assert.ok(aReceiptFile, "A must leave exactly one settlement receipt");
       assert.notEqual(aReceiptFile, duplicateRound.bReceipt.file, "A's and B's receipts must be distinct files — neither corrupts the other's receipt");
