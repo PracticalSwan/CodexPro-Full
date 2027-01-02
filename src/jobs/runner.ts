@@ -117,6 +117,13 @@ function runtimeForJob(config: CodexProConfig, record: JobRecord): CodexProConfi
   if (!registration) throw new Error("No structured producer is registered for job kind " + original.kind + ".");
   const nonce = randomBytes(32).toString("hex");
   const generation = hashWorkerNonce(nonce);
+  // The own-process capture is answered from the boot-time background warmup's
+  // cache in the normal case. If a job launches before the capture lands (or
+  // the warmup failed), this synchronous fallback occupies the event loop for
+  // up to the ~30s capture bound (3 × 10s probe attempts) — accepted: job
+  // launches are rare, the first one usually arrives well after boot, and the
+  // residual is loud (the warmup logs an unarmed-watchdog diagnostic when it
+  // cannot deliver).
   const ownerStart = processStartIdentity(process.pid);
   if (!ownerStart) throw new Error("Cannot verify structured job launcher identity.");
   const claimedAt = new Date().toISOString();

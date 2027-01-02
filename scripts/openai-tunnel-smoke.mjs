@@ -231,6 +231,8 @@ const fakeTunnelClient = await writeNodeExecutable(path.join(fixtureDir, 'fake-t
   "server.listen(0, '127.0.0.1', () => { const address = server.address(); fs.writeFileSync(healthUrlFile, `http://127.0.0.1:${address.port}`); });",
   "const healthWatch = setInterval(() => { if (!fs.existsSync(healthUrlFile) || (process.env.CODEXPRO_FAKE_TUNNEL_EXIT_TRIGGER && fs.existsSync(process.env.CODEXPRO_FAKE_TUNNEL_EXIT_TRIGGER))) { clearInterval(healthWatch); server.close(() => process.exit(0)); } }, 100);",
   "process.on('SIGTERM', () => { clearInterval(healthWatch); server.close(() => process.exit(0)); });",
+  "const delayedExitMs = Number(process.env.CODEXPRO_FAKE_TUNNEL_DELAYED_EXIT_MS || 0);",
+  "if (delayedExitMs > 0) setTimeout(() => process.exit(7), delayedExitMs);",
   ''
 ]);
 
@@ -499,6 +501,15 @@ try {
       throw new Error(`OpenAI ready output missing ${expected}\n${output}`);
     }
   }
+  // The launcher warms the /mcp admission path (a sessionless initialize)
+  // before spawning the tunnel client, so the client's fixed-deadline probe
+  // never meets a cold server. Verbose mode surfaces the trace; assert both
+  // existence and ordering against the tunnel startup now that the launcher
+  // has fully settled and every line it printed is captured.
+  const warmUpAt = output.indexOf('MCP warm-up initialize accepted');
+  const tunnelStartAt = output.indexOf('Starting OpenAI Secure MCP Tunnel');
+  if (warmUpAt < 0) throw new Error(`launcher MCP warm-up trace missing: ${output.slice(0, 2000)}`);
+  if (tunnelStartAt < 0 || warmUpAt > tunnelStartAt) throw new Error(`launcher MCP warm-up must precede the tunnel-client spawn: ${output.slice(0, 2000)}`);
   if (!output.includes('log-probe-complete') || !output.includes('split-probe [REDACTED_SECRET]') ||
       output.includes('synthetic-split-signature') || output.includes('eyJmaXh0dXJl')) {
     throw new Error('split synthetic credential was not safely redacted in launcher output');
@@ -602,6 +613,93 @@ try {
     const deadline = Date.now() + 5000;
     while (stillAlive(fakePid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
     if (stillAlive(fakePid)) throw new Error('Synthetic tunnel fixture child did not exit');
+  }
+}
+
+// A readiness-class tunnel failure — the fake client reports /readyz 503 with
+// a body for the whole window — must surface the readyz body prefix and the
+// truthful readiness guidance, and must NOT mislabel itself as a one-time
+// Platform configuration problem.
+await fs.writeFile(unhealthyTriggerFile, 'unhealthy');
+{
+  const readinessPort = await getFreePort();
+  const readinessCount = path.join(fixtureDir, 'readiness-launch-count');
+  const probe = spawn(process.execPath, ['scripts/codexpro.mjs', 'start', '--root', root, '--tunnel', 'openai',
+    '--openai-tunnel-id', tunnelId, '--tunnel-client', fakeTunnelClient, '--port', String(readinessPort),
+    '--token', token, '--no-copy-url', '--auto-update', 'off'], {
+    cwd: path.resolve('.'), env: { ...env, CONTROL_PLANE_API_KEY: '', OPENAI_API_KEY: '',
+      CODEXPRO_FAKE_TUNNEL_ARGS: argsFile, CODEXPRO_FAKE_TUNNEL_ENV: envFile,
+      CODEXPRO_FAKE_TUNNEL_LAUNCH_COUNT: readinessCount,
+      CODEXPRO_FAKE_TUNNEL_UNHEALTHY_TRIGGER: unhealthyTriggerFile, NO_COLOR: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
+  });
+  let output = ''; probe.stdout.on('data', d => output += d); probe.stderr.on('data', d => output += d);
+  probe.stdin.on('error', () => {});
+  try {
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`readiness-class launcher did not exit within 90s; output tail: ${output.slice(-1200)}`)), 90000);
+      probe.once('close', c => { clearTimeout(timer); resolve(c); });
+    });
+    await fs.rm(unhealthyTriggerFile, { force: true });
+    await fs.rm(readinessCount, { force: true });
+    if (output.includes('OpenAI tunnel-client ready')) throw new Error(`readiness-class scenario observed a ready tunnel: ${output.slice(-2000)}`);
+    if (code !== 1) throw new Error(`readiness-class start did not fail (exit ${code}): ${output.slice(-2000)}`);
+    if (!output.includes('/readyz returned HTTP 503: not ready')) throw new Error(`readyz body prefix missing from the readiness failure: ${output.slice(-2000)}`);
+    if (!output.includes('dependency probes failed')) throw new Error(`readiness guidance missing: ${output.slice(-2000)}`);
+    if (output.includes('one-time Platform setup')) throw new Error(`readiness failure mislabeled as a configuration problem: ${output.slice(-2000)}`);
+  } finally {
+    // Failure-path settle mirroring the suite's other launcher scenarios: a
+    // graceful quit first, then a hard kill for a launcher wedged past both.
+    // Swallowed so neither can mask the original rejection; on the normal
+    // path the launcher already exited and both steps no-op.
+    try { await settleFixtureLauncher(probe); } catch {}
+    try { if (probe.exitCode === null && probe.signalCode === null) probe.kill('SIGKILL'); } catch {}
+  }
+}
+
+// A client that exits before ready (after its identity is captured, while
+// /readyz still reports 503) is a binary/binding problem, not a readiness
+// probe failure — it keeps the configuration guidance, pinning the branch
+// selection between the two hints. The readiness scenario above removed the
+// unhealthy trigger at its close, so this scenario rewrites it: without it
+// the client would report ready, the post-ready supervisor would keep
+// restarting the perpetually-exiting client forever, and the launcher would
+// never exit.
+{
+  await fs.writeFile(unhealthyTriggerFile, 'unhealthy');
+  const exitedCount = path.join(fixtureDir, 'exited-launch-count');
+  const exitedPort = await getFreePort();
+  const probe = spawn(process.execPath, ['scripts/codexpro.mjs', 'start', '--root', root, '--tunnel', 'openai',
+    '--openai-tunnel-id', tunnelId, '--tunnel-client', fakeTunnelClient, '--port', String(exitedPort),
+    '--token', token, '--no-copy-url', '--auto-update', 'off'], {
+    cwd: path.resolve('.'), env: { ...env, CONTROL_PLANE_API_KEY: '', OPENAI_API_KEY: '',
+      CODEXPRO_FAKE_TUNNEL_ARGS: argsFile, CODEXPRO_FAKE_TUNNEL_ENV: envFile,
+      CODEXPRO_FAKE_TUNNEL_LAUNCH_COUNT: exitedCount,
+      CODEXPRO_FAKE_TUNNEL_UNHEALTHY_TRIGGER: unhealthyTriggerFile,
+      CODEXPRO_FAKE_TUNNEL_DELAYED_EXIT_MS: '4000', NO_COLOR: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
+  });
+  let output = ''; probe.stdout.on('data', d => output += d); probe.stderr.on('data', d => output += d);
+  probe.stdin.on('error', () => {});
+  try {
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`exited-client launcher did not exit within 90s; output tail: ${output.slice(-1200)}`)), 90000);
+      probe.once('close', c => { clearTimeout(timer); resolve(c); });
+    });
+    await fs.rm(unhealthyTriggerFile, { force: true });
+    await fs.rm(exitedCount, { force: true });
+    if (output.includes('OpenAI tunnel-client ready')) throw new Error(`exited-client scenario observed a ready tunnel: ${output.slice(-2000)}`);
+    if (code !== 1) throw new Error(`exited-client start did not fail (exit ${code}): ${output.slice(-2000)}`);
+    if (!output.includes('OpenAI tunnel-client exited before it became ready')) throw new Error(`client-exit evidence missing: ${output.slice(-2000)}`);
+    if (!output.includes('one-time Platform setup')) throw new Error(`configuration guidance missing for a client that exited before ready: ${output.slice(-2000)}`);
+    if (output.includes('dependency probes failed')) throw new Error(`early client exit mislabeled as readiness-class: ${output.slice(-2000)}`);
+  } finally {
+    // Failure-path settle mirroring the suite's other launcher scenarios: a
+    // graceful quit first, then a hard kill for a launcher wedged past both.
+    // Swallowed so neither can mask the original rejection; on the normal
+    // path the launcher already exited and both steps no-op.
+    try { await settleFixtureLauncher(probe); } catch {}
+    try { if (probe.exitCode === null && probe.signalCode === null) probe.kill('SIGKILL'); } catch {}
   }
 }
 

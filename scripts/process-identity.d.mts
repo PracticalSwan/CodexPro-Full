@@ -4,3 +4,5 @@ export function recordedProcessState(pid: number, startKey: string | null | unde
 export function processIsGone(pid: number): boolean;
 export function captureStartIdentity(pid: number | undefined, state: { identity?: string | null }, attempts?: number, intervalMs?: number): void;
 export function waitForRecordedProcessExit(pid: number, startKey: string | null | undefined, timeoutMs?: number): boolean;
+export function warmSelfStartIdentityInBackground(): void;
+export function selfIdentityCached(): boolean;

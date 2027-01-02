@@ -33,7 +33,7 @@ import { ActivityRegistry } from "./activity/registry.js";
 import { JobStore } from "./jobs/store.js";
 import { diagnosticsSnapshot } from "./diagnosticsOps.js";
 import { redactConfigPaths } from "./pathLabels.js";
-import { processStartIdentity } from "./processIdentity.js";
+import { processStartIdentity, warmSelfStartIdentityInBackground } from "./processIdentity.js";
 import { WorkspaceManager, WorkspaceRegistry } from "./guard.js";
 import { WorkspacePolicyRegistry, toolRulesForPolicy, type PolicySnapshotStatus } from "./policyOps.js";
 import { evaluatePolicyRules } from "./policyRules.js";
@@ -2315,17 +2315,6 @@ async function main(): Promise<void> {
 
   assertNoPackageUpdate();
   const config = loadConfig();
-  // Warm the own-process start identity in the background: requestShutdown
-  // arms the watchdog from the cached key, so the capture must not sit on the
-  // startup or shutdown path (a synchronous PowerShell probe could delay the
-  // bind-refusal exit or block teardown for up to ~30 s). A capture that has
-  // not completed before a shutdown leaves the watchdog unarmed — fail-safe,
-  // never a probe on the hot path.
-  void Promise.resolve()
-    .then(() => processStartIdentity(process.pid))
-    .then((key) => {
-      if (!key) console.error("[CodexPro Full] own process start identity is unavailable; the detached shutdown watchdog will stay unarmed until the identity can be read.");
-    }, () => {});
   if (config.requireHttpToken && !config.authToken) {
     throw new Error(
       "CODEXPRO_HTTP_TOKEN is required for this HTTP binding. " +
@@ -2333,6 +2322,17 @@ async function main(): Promise<void> {
         "or set CODEXPRO_ALLOW_NO_HTTP_TOKEN=1 only for a trusted local-only setup."
     );
   }
+  // Warm the own-process start identity in the background: requestShutdown
+  // arms the watchdog from the cached key, so the capture must not sit on the
+  // startup or shutdown path (a synchronous PowerShell probe could delay the
+  // bind-refusal exit or block teardown for up to ~30 s). The capture runs on
+  // a one-shot worker thread so it can never occupy this event loop between
+  // bind and the first served response — the observed first-start hang, where
+  // the kernel accepted connections nothing answered yet. A capture that has
+  // not completed before a shutdown leaves the watchdog unarmed — fail-safe,
+  // never a probe on the hot path. Placed after the config refusal so a
+  // refused start does not spawn the probe worker.
+  warmSelfStartIdentityInBackground();
 
   const app = express();
   const telemetry = new TelemetryRegistry({ maxEvents: 128 });

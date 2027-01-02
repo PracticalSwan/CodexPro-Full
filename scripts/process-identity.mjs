@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { Worker, isMainThread, workerData, parentPort } from "node:worker_threads";
 
 // One implementation of process identity, shared by the launcher, the server
 // and the detached shutdown watchdog, so a key written by one of them is read
@@ -36,10 +37,66 @@ function selfProcessStartIdentity() {
   return null;
 }
 
+// Inside the one-shot probe worker (warmSelfStartIdentityInBackground): run
+// the capture on the worker's own event loop and hand the key back for the
+// main thread's cache. Function declarations hoist, so this can sit before
+// their definitions.
+if (!isMainThread && workerData?.codexproSelfIdentityProbe === true) {
+  parentPort.postMessage(selfProcessStartIdentity());
+}
+
 export function processStartIdentity(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (pid === process.pid) return selfProcessStartIdentity();
   return probeProcessStartIdentity(pid)?.identity ?? null;
+}
+
+let selfWarmupStarted = false;
+
+/**
+ * Warm the own-process start identity without occupying the main event loop.
+ * The capture is a bounded PowerShell/ps probe; run synchronously right after
+ * the HTTP server binds, it left a window where connections were accepted but
+ * never answered (the observed first-start hang). A one-shot worker runs the
+ * identical capture on its own loop and installs the key into this thread's
+ * cache; until it lands the synchronous path still works unchanged, and a
+ * shutdown arming before the capture completes leaves the watchdog unarmed —
+ * fail-safe, never a probe on the hot path.
+ */
+export function warmSelfStartIdentityInBackground() {
+  // isMainThread comes from node:worker_threads: process.isMainThread is not a
+  // Node.js core property (it is undefined on supported engines), and a truthy
+  // check on it silently disabled the whole warmup on every platform.
+  if (selfWarmupStarted || selfStartIdentity !== undefined || !isMainThread) return;
+  selfWarmupStarted = true;
+  let worker;
+  try {
+    worker = new Worker(new URL(import.meta.url), { workerData: { codexproSelfIdentityProbe: true } });
+  } catch {
+    // Constructor failure (rare resource exhaustion): allow a later call to
+    // retry instead of latching a permanently skipped warmup.
+    selfWarmupStarted = false;
+    return;
+  }
+  worker.unref();
+  let probeReported = false;
+  worker.on("message", value => {
+    probeReported = true;
+    if (typeof value === "string" && value) selfStartIdentity = value;
+    else console.error("[CodexPro Full] own process start identity is unavailable; the detached shutdown watchdog will stay unarmed until the identity can be read.");
+  });
+  worker.on("error", () => {});
+  // An error-terminated or exited-without-reporting worker is indistinguishable
+  // from "still warming" unless the exit says so once; the sync fallback at the
+  // consumers stays the behavior of record either way (fail-safe).
+  worker.on("exit", () => {
+    if (!probeReported) console.error("[CodexPro Full] own process start identity warmup ended without reporting; the detached shutdown watchdog will stay unarmed until the identity can be read.");
+  });
+}
+
+/** Whether the own start identity is already installed in this thread's cache. */
+export function selfIdentityCached() {
+  return selfStartIdentity !== undefined;
 }
 
 function readLinuxProcStat(pid) {

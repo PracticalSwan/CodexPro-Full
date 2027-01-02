@@ -38,9 +38,11 @@
 //      and (e) on every platform.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { processIsGone, processStartIdentity, recordedProcessState, captureStartIdentity, waitForRecordedProcessExit } from "./process-identity.mjs";
+import { Worker } from "node:worker_threads";
+import { processIsGone, processStartIdentity, recordedProcessState, captureStartIdentity, waitForRecordedProcessExit, warmSelfStartIdentityInBackground, selfIdentityCached } from "./process-identity.mjs";
 import { runWatchdog, spawnShutdownWatchdog, WATCHDOG_REFUSED_EXIT_CODE } from "./shutdown-watchdog.mjs";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -210,9 +212,56 @@ try {
   }
 
   // (g) self, malformed and impossible inputs
+  // The background warmup must actually spawn its worker and install the
+  // capture into this thread's cache. No synchronous self capture has run in
+  // this process yet, so before the worker reports, the only code that can
+  // install the cache is the warmup's message handler — selfIdentityCached()
+  // turning true is direct evidence of the worker round trip, and a broken
+  // worker or handler fails here instead of silently falling back to the
+  // synchronous probe (up to ~30s worst case across its retry attempts — the
+  // event-loop occupancy that caused the first-start hang). The bound exceeds
+  // the module's own worst-case capture (3 × 10s probes plus retry waits) so
+  // a transient hosted-runner probe outage fails the suite, not the module's
+  // fail-safe tolerance.
+  // The whole block is order-dependent: the warmup early-returns when the
+  // cache is already installed, so a future self capture above this point
+  // would turn the poll below into a vacuous pass. Enforce the precondition.
+  assert.ok(!selfIdentityCached(), "precondition: no synchronous self capture may have run before the warmup");
+  warmSelfStartIdentityInBackground();
+  const cacheDeadline = Date.now() + 45000;
+  while (!selfIdentityCached() && Date.now() < cacheDeadline) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(selfIdentityCached(), "the warmup worker must install the own start identity into this thread's cache within 45s");
+  // With the worker-installed cache proven above, a capture now provably
+  // answers from it: require the sub-150ms cache-hit bound the request
+  // handlers rely on (the synchronous fallback cannot answer that fast on
+  // Windows/macOS; on Linux even a cold /proc probe is cheap, so this assert
+  // carries its weight only off Linux — on Linux it stays a cheap invariant).
+  const cacheHitStarted = performance.now();
+  const warmedKey = processStartIdentity(process.pid);
+  const cacheHitMs = performance.now() - cacheHitStarted;
+  assert.ok(cacheHitMs < 150, `a cache-hit capture must answer sub-150ms (took ${cacheHitMs}ms)`);
+  assert.ok(typeof warmedKey === "string" && warmedKey.length > 0, "the caller's own start identity must be readable");
+  assert.equal(recordedProcessState(process.pid, warmedKey), "live");
   const selfKey = processStartIdentity(process.pid);
-  assert.ok(typeof selfKey === "string" && selfKey.length > 0, "the caller's own start identity must be readable");
-  assert.equal(recordedProcessState(process.pid, selfKey), "live");
+  assert.equal(selfKey, warmedKey, "the cached identity must be stable across calls");
+  // The wiring must stay live end to end: the server boots through the worker
+  // warmup, not the synchronous microtask that caused the first-start hang.
+  const httpServerSource = await fs.promises.readFile(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "http.ts"), "utf8");
+  assert.match(httpServerSource, /warmSelfStartIdentityInBackground\(\)/, "src/http.ts must boot through the background identity warmup");
+  assert.doesNotMatch(httpServerSource, /Promise\.resolve\(\)\s*\n?\s*\.then\(\(\) => processStartIdentity/, "src/http.ts must not return to the synchronous boot-time capture");
+  // The worker round-trip: the same capture the warmup's message handler
+  // consumes, verifying the guard and postMessage contract independently of
+  // the cache latch.
+  const workerKey = await new Promise((resolve, reject) => {
+    const probeWorker = new Worker(new URL("./process-identity.mjs", import.meta.url), { workerData: { codexproSelfIdentityProbe: true } });
+    const timer = setTimeout(() => { probeWorker.terminate(); reject(new Error("the probe worker did not report an identity within 45s")); }, 45000);
+    probeWorker.unref();
+    probeWorker.on("message", value => { clearTimeout(timer); resolve(value); });
+    probeWorker.on("error", error => { clearTimeout(timer); reject(error); });
+  });
+  assert.ok(typeof workerKey === "string" && workerKey.length > 0, "the probe worker must report the own start identity");
+  assert.match(workerKey, /^(win|linux|darwin):/);
+  assert.equal(workerKey, selfKey, "the worker's capture must equal the main thread's identity for the same process");
   assert.equal(recordedProcessState(process.pid, ""), "unknown");
   assert.equal(recordedProcessState(process.pid, null), "unknown");
   assert.equal(recordedProcessState(0, "linux:1"), "unknown");

@@ -6,5 +6,7 @@ export {
   processStartIdentity,
   recordedProcessState,
   waitForRecordedProcessExit,
+  warmSelfStartIdentityInBackground,
+  selfIdentityCached,
   type RecordedProcessState,
 } from "../scripts/process-identity.mjs";

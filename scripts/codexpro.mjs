@@ -2038,12 +2038,25 @@ function waitForTunnelStartup(child, label, timeoutMs = 1000) {
   });
 }
 
+// Readiness-class failures mean the tunnel client is up but its dependency
+// probes failed (local MCP reachability, OAuth discovery) — not a tunnel or
+// key configuration problem, which is already validated before spawn. They
+// get guidance that matches reality instead of the one-time-setup hint.
+function tunnelReadinessError(message) {
+  const error = new Error(message);
+  error.codexproTunnelReadiness = true;
+  return error;
+}
+
 async function waitForOpenAiTunnelReady(healthUrlFile, child, timeoutMs = 30000) {
   const started = Date.now();
   let lastError = 'health URL file not written yet';
   while (Date.now() - started < timeoutMs) {
     if (child.exitCode !== null || child.signalCode !== null || child.codexproSpawnError) {
       const tail = typeof child.codexproLogTail === 'function' ? child.codexproLogTail() : '';
+      // Deliberately NOT a readiness-class error: an early client exit is a
+      // binary/binding problem, and neither hint below fits — the raw message
+      // plus the client's own output carry the evidence.
       throw new Error(`OpenAI tunnel-client exited before it became ready, code=${child.exitCode} signal=${child.signalCode}${tail ? `\n\nRecent tunnel-client output:\n${tail}` : ''}`);
     }
     try {
@@ -2078,7 +2091,7 @@ async function waitForOpenAiTunnelReady(healthUrlFile, child, timeoutMs = 30000)
     await sleep(100);
   }
   const tail = typeof child.codexproLogTail === 'function' ? child.codexproLogTail() : '';
-  throw new Error(`Timed out waiting for OpenAI tunnel-client /readyz: ${lastError}${tail ? `\n\nRecent tunnel-client output:\n${tail}` : ''}`);
+  throw tunnelReadinessError(`Timed out waiting for OpenAI tunnel-client /readyz: ${lastError}${tail ? `\n\nRecent tunnel-client output:\n${tail}` : ''}`);
 }
 
 
@@ -2094,8 +2107,32 @@ async function probeOpenAiTunnelReady(healthBase, timeoutMs = 5000) {
   timer.unref();
   try {
     const response = await fetch(`${healthBase}/readyz`, { signal: controller.signal, redirect:'error' });
+    if (!response.ok) {
+      // The tunnel client's own dependency-probe state is the one thing this
+      // error was missing; surface a bounded prefix instead of discarding it.
+      // The body is the client's output, so it goes through the same
+      // line-buffered credential redaction as the client's stdout/stderr
+      // before any of it reaches the operator terminal.
+      let detail = '';
+      try {
+        const reader = response.body?.getReader();
+        if (reader) {
+          const chunks = []; let bytes = 0;
+          while (bytes < 4096) {
+            const { done, value } = await reader.read();
+            if (done || !value) break;
+            bytes += value.byteLength;
+            chunks.push(Buffer.from(value));
+          }
+          await reader.cancel().catch(() => {}); reader.releaseLock();
+          const decoded = new TextDecoder('utf-8',{fatal:false}).decode(Buffer.concat(chunks));
+          const bodyRedactor = createLineBufferedRedactor();
+          detail = [...bodyRedactor.write(decoded), ...bodyRedactor.flush()].join('\n').trim().slice(0,512);
+        }
+      } catch { /* body unreadable — keep the status-only error */ }
+      throw new Error(`/readyz returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+    }
     await response.body?.cancel();
-    if (!response.ok) throw new Error(`/readyz returned HTTP ${response.status}`);
   } finally {
     clearTimeout(timer);
   }
@@ -5455,7 +5492,9 @@ function waitForUnexpectedRuntimeExit(server, cleanup = cleanupChildren, label =
 }
 
 function holdRuntime(server, details, cleanup, headless, root, runningAccess) {
-  return headless ? waitForUnexpectedRuntimeExit(server, cleanup) : runControlPanel({...details, runningAccess}, cleanup, root, server.codexproApprovalInbox);
+  return headless
+    ? (server.codexproRuntimeLoss ?? waitForUnexpectedRuntimeExit(server, cleanup))
+    : runControlPanel({...details, runningAccess}, cleanup, root, server.codexproApprovalInbox);
 }
 
 async function main() {
@@ -5901,6 +5940,16 @@ async function main() {
     }
   });
   server.once('exit', () => approvalInbox.clear());
+  // Supervise unexpected runtime loss from the spawn tick itself. Between the
+  // spawn and holdRuntime the launcher's remaining handles are transient
+  // (health-poll timers, in-flight fetches), so a runtime killed mid-startup
+  // could let the event loop drain and the launcher exit 0 before any
+  // supervision attached — observed once the fast-binding server let the
+  // health wait resolve at kill time. The loss promise exists from the spawn
+  // tick and races the health wait below, so every death is a non-zero exit.
+  const runtimeLoss = waitForUnexpectedRuntimeExit(server, cleanup);
+  runtimeLoss.catch(() => {});
+  server.codexproRuntimeLoss = runtimeLoss;
   let cloudflared;
   const serverStartKey = server.pid ? processStartIdentity(server.pid) : null;
   if (!server.pid || !serverStartKey) throw new Error('Cannot establish MCP server process identity.');
@@ -5908,7 +5957,7 @@ async function main() {
     ...current, runtimePid:server.pid, runtimePidStartKey:serverStartKey, updatedAt:new Date().toISOString()
   }))) throw new Error('Runtime ownership changed during server startup.');
   const expectedHealth = {generation:runtimeGenerationId,pid:server.pid,root,build:buildIdentity()};
-  const runningAccess = await waitForHealth(`${localBase}/healthz`, token, 15000, expectedHealth, server);
+  const runningAccess = await Promise.race([waitForHealth(`${localBase}/healthz`, token, 15000, expectedHealth, server), runtimeLoss]);
   if (localApprovalEnabled) {
     const {startLocalApprovalOpener}=await import('./local-project-settings.mjs');
     const opener=await startLocalApprovalOpener(root,runningAccess,approvalInbox.list);
@@ -5939,6 +5988,35 @@ async function main() {
     statusLine('ok','Pending approvals: run codexpro approvals in a local terminal for this launcher workspace (or press a in the interactive launcher).');
   }
   statusLine('ok', `Local MCP ready at ${localBase}/mcp`);
+  // Warm the /mcp admission path before any tunnel transport spawns: every
+  // connector's first probe carries a fixed short deadline (the OpenAI tunnel
+  // client's initialize probe 2 s), and on a cold first start after an install
+  // the first request can pay for tool registration and cold caches. A
+  // sessionless initialize is exactly the probe shape the tunnel client sends,
+  // and the launcher has no deadline pressure, so the cold touch happens here.
+  // Deliberately unconditional across transports — the remote end of every
+  // tunnel probes /mcp the same way — but skipped for connection tests, whose
+  // contract is minimal reachability. Best-effort: a failure only warns, and
+  // the warm-up session is an idle slot the normal eviction and TTL rules
+  // retire.
+  if (!connectionTest) {
+    statusLine('wait', 'Warming the local MCP admission path for tunnel probes...');
+    try {
+      const warmResponse = await fetch(`${localBase}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codexpro-launcher-warmup', version: '0.0.0' } } }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(20000)
+      });
+      await warmResponse.body?.cancel();
+      if (warmResponse.ok) {
+        if (verboseLogs) statusLine('ok', 'MCP warm-up initialize accepted');
+      } else statusLine('warn', `MCP warm-up returned HTTP ${warmResponse.status}; continuing — the tunnel client will still probe the server.`);
+    } catch (error) {
+      statusLine('warn', `MCP warm-up did not complete (${error instanceof Error ? error.message : String(error)}); continuing — the tunnel client will still probe the server.`);
+    }
+  }
   const runtimeOptions = {
     localBase,
     tunnel,
@@ -6077,7 +6155,11 @@ async function main() {
     try {
       tunnelReady = await startOpenAiTunnel();
     } catch (error) {
-      const hint = [
+      const hint = error?.codexproTunnelReadiness ? [
+        '',
+        'The tunnel client started but its dependency probes failed — most often the local MCP server was still warming up on a first start. The tunnel ID and saved key are already validated; retrying `codexpro start` usually succeeds. The error above carries the client probe\'s own report when it produced one.',
+        ''
+      ].join('\n') : [
         '',
         'OpenAI Secure MCP Tunnel needs one-time Platform setup:',
         '  1. Create a tunnel scoped to the ChatGPT workspace in OpenAI Platform -> Tunnels.',
