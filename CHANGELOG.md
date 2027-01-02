@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.38.9 (Unreleased)
+## 0.38.9 (2027-01-02)
 
 - Runtime record names and workspace basenames escape control and bidirectional-format characters before bounded display in the auto-update census's blocker labels, so metadata cannot forge terminal status text.
 - Fix the first-start tunnel failure reported on Windows: the HTTP server's own-process identity capture ran synchronously on the event loop right after the port bound, leaving a window where connections were accepted but never answered — the OpenAI tunnel client's fixed-deadline probes (MCP initialize, OAuth discovery) all timed out, its `/readyz` stayed at 503 for that client instance, and the launcher tore the start down. The capture now runs on a one-shot worker thread (same implementation, same fail-safe watchdog semantics), and the launcher warms the `/mcp` admission path itself with a sessionless initialize before spawning the tunnel client, so the fixed-deadline probes normally meet a server whose admission path is already warm (the warm-up is best-effort: a failure only warns, and the client's own probes still run).
