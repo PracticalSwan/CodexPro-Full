@@ -703,6 +703,128 @@ await fs.writeFile(unhealthyTriggerFile, 'unhealthy');
   }
 }
 
+// A runtime that dies after the local health wait — during the warm-up or the
+// tunnel bring-up window — must fail promptly with the truthful loss evidence,
+// not stall the tunnel readiness window and mislabel a dead server as a
+// "retrying usually succeeds" probe failure.
+{
+  await fs.writeFile(unhealthyTriggerFile, 'unhealthy');
+  const lossPort = await getFreePort();
+  const probe = spawn(process.execPath, ['scripts/codexpro.mjs', 'start', '--root', root, '--tunnel', 'openai',
+    '--openai-tunnel-id', tunnelId, '--tunnel-client', fakeTunnelClient, '--port', String(lossPort),
+    '--token', token, '--no-copy-url', '--auto-update', 'off'], {
+    cwd: path.resolve('.'), env: { ...env, CONTROL_PLANE_API_KEY: '', OPENAI_API_KEY: '',
+      CODEXPRO_FAKE_TUNNEL_ARGS: argsFile, CODEXPRO_FAKE_TUNNEL_ENV: envFile,
+      CODEXPRO_FAKE_TUNNEL_UNHEALTHY_TRIGGER: unhealthyTriggerFile, CODEXPRO_LOG_REQUESTS: '1', NO_COLOR: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
+  });
+  let output = ''; probe.stdout.on('data', d => output += d); probe.stderr.on('data', d => output += d);
+  probe.stdin.on('error', () => {});
+  let killedServerPid = null;
+  try {
+    const lossRecordPath = await runtimeStatusPath(root, home);
+    // Attach the close wait before polling: a launcher that exits early must
+    // resolve this, never strand the scenario behind a listener attached too
+    // late.
+    const closed = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`runtime-loss launcher did not exit within 60s; output tail: ${output.slice(-1200)}`)), 60000);
+      probe.once('close', c => { clearTimeout(timer); resolve(c); });
+    });
+    // Kill the local runtime once this launcher reports the local MCP ready:
+    // everything after that point (warm-up, tunnel spawn, readiness wait) is
+    // the post-health window the spawn-tick supervisor must cover. The record
+    // predicate pins this exact launcher, so a stale record can never steer
+    // the kill.
+    const killDeadline = Date.now() + 30000;
+    while (Date.now() < killDeadline) {
+      if (output.includes('Local MCP ready at') && killedServerPid === null) {
+        try {
+          const record = JSON.parse(await fs.readFile(lossRecordPath, 'utf8'));
+          if (record.pid === probe.pid && Number.isInteger(record.runtimePid)) {
+            killedServerPid = record.runtimePid;
+            if (process.platform === 'win32') {
+              const kill = spawnSync('taskkill.exe', ['/PID', String(killedServerPid), '/T', '/F'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+              if (kill.status !== 0) output += `\n[scenario] taskkill ${killedServerPid} failed: ${(kill.stderr || '').trim()}`;
+            } else { try { process.kill(-killedServerPid, 'SIGKILL'); } catch {} try { process.kill(killedServerPid, 'SIGKILL'); } catch {} }
+          }
+        } catch {}
+      }
+      if (probe.exitCode !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const code = await closed;
+    await fs.rm(unhealthyTriggerFile, { force: true });
+    if (killedServerPid === null) throw new Error(`runtime-loss scenario never killed the fixture server: ${output.slice(-2000)}`);
+    if (output.includes('OpenAI tunnel-client ready')) throw new Error(`runtime-loss scenario observed a ready tunnel: ${output.slice(-2000)}`);
+    if (code !== 1) throw new Error(`runtime-loss start did not fail (exit ${code}): ${output.slice(-2000)}`);
+    if (!output.includes('exited unexpectedly')) throw new Error(`loss evidence missing from the runtime-loss failure: ${output.slice(-2000)}`);
+    if (output.includes('dependency probes failed')) throw new Error(`dead runtime mislabeled as readiness-class: ${output.slice(-2000)}`);
+  } finally {
+    // Failure-path settle mirroring the suite's other launcher scenarios: a
+    // graceful quit first, then a hard kill for a launcher wedged past both.
+    // Swallowed so neither can mask the original rejection; on the normal
+    // path the launcher already exited and both steps no-op.
+    try { await settleFixtureLauncher(probe); } catch {}
+    try { if (probe.exitCode === null && probe.signalCode === null) probe.kill('SIGKILL'); } catch {}
+    await fs.rm(unhealthyTriggerFile, { force: true });
+  }
+}
+
+// A runtime that dies while the launcher is HOLDING a healthy interactive
+// runtime must still be supervised: the hold path adopts the spawn-tick loss
+// promise, so the launcher exits non-zero with the truthful loss error
+// instead of holding (and tunnel-restarting) against a dead server forever.
+{
+  const holdPort = await getFreePort();
+  const probe = spawn(process.execPath, ['scripts/codexpro.mjs', 'start', '--root', root, '--tunnel', 'openai',
+    '--openai-tunnel-id', tunnelId, '--tunnel-client', fakeTunnelClient, '--port', String(holdPort),
+    '--token', token, '--no-copy-url', '--auto-update', 'off'], {
+    cwd: path.resolve('.'), env: { ...env, CONTROL_PLANE_API_KEY: '', OPENAI_API_KEY: '',
+      CODEXPRO_FAKE_TUNNEL_ARGS: argsFile, CODEXPRO_FAKE_TUNNEL_ENV: envFile, NO_COLOR: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
+  });
+  let output = ''; probe.stdout.on('data', d => output += d); probe.stderr.on('data', d => output += d);
+  probe.stdin.on('error', () => {});
+  let killedServerPid = null;
+  try {
+    const holdRecordPath = await runtimeStatusPath(root, home);
+    // Wait until the tunnel is ready (the launcher is inside holdRuntime),
+    // then kill the recorded server and require a prompt, truthful exit.
+    const readyDeadline = Date.now() + 30000;
+    while (Date.now() < readyDeadline && !output.includes('OpenAI tunnel-client ready')) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (!output.includes('OpenAI tunnel-client ready')) throw new Error(`hold scenario never reached a ready tunnel: ${output.slice(-2000)}`);
+    const killDeadline = Date.now() + 10000;
+    while (Date.now() < killDeadline && killedServerPid === null) {
+      try {
+        const record = JSON.parse(await fs.readFile(holdRecordPath, 'utf8'));
+        if (record.pid === probe.pid && Number.isInteger(record.runtimePid)) {
+          killedServerPid = record.runtimePid;
+          if (process.platform === 'win32') spawnSync('taskkill.exe', ['/PID', String(killedServerPid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+          else { try { process.kill(-killedServerPid, 'SIGKILL'); } catch {} try { process.kill(killedServerPid, 'SIGKILL'); } catch {} }
+        }
+      } catch {}
+      if (killedServerPid === null) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // Arm the exit bound only once the kill landed: bring-up time must not
+    // consume the post-loss budget, and an early throw must not leave a
+    // pending un-awaited timer rejection behind.
+    const code = probe.exitCode !== null ? probe.exitCode : await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`held launcher did not exit within 30s of the runtime loss; output tail: ${output.slice(-1200)}`)), 30000);
+      probe.once('close', c => { clearTimeout(timer); resolve(c); });
+    });
+    if (killedServerPid === null) throw new Error(`hold scenario never killed the fixture server: ${output.slice(-2000)}`);
+    if (code !== 1) throw new Error(`held launcher did not fail after the runtime loss (exit ${code}): ${output.slice(-2000)}`);
+    if (!output.includes('exited unexpectedly')) throw new Error(`loss evidence missing from the hold-window failure: ${output.slice(-2000)}`);
+    if (output.includes('tunnel recovery failed')) throw new Error(`hold supervisor looped tunnel restarts against a dead runtime: ${output.slice(-2000)}`);
+  } finally {
+    try { await settleFixtureLauncher(probe); } catch {}
+    try { if (probe.exitCode === null && probe.signalCode === null) probe.kill('SIGKILL'); } catch {}
+    await fs.rm(unhealthyTriggerFile, { force: true });
+  }
+}
+
 const fallbackProfile = await readProfile(root, home);
 if (fallbackProfile.ngrokFallbackHostname !== fallbackHost) {
   throw new Error(`ngrok fallback metadata disappeared: ${JSON.stringify(fallbackProfile)}`);

@@ -12,7 +12,11 @@ const SECRET_FIELD_PATTERN = /(["']?[A-Za-z0-9_]{0,64}(?:API[_-]?KEY|TOKEN|SECRE
 // credential-shaped. This detects credential-shaped data; it does not validate
 // the token or its claims.
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?/g;
-const SECRET_PATTERNS = [OPENAI_SECRET_PATTERN, COMMON_TOKEN_PATTERN, BEARER_TOKEN_PATTERN, CLI_TOKEN_PATTERN, QUERY_TOKEN_PATTERN, CODEXPRO_TOKEN_ASSIGNMENT_PATTERN, CODEXPRO_TOKEN_FIELD_PATTERN, SECRET_ASSIGNMENT_PATTERN, SECRET_FIELD_PATTERN, JWT_PATTERN];
+// Cloud access-key literals whose NAME carries no keyword: the key itself is
+// the secret (AWS access key ids are fixed-shape AKIA/ASIA/ABIA/ACCA + 16
+// chars; secret keys ride the SECRET keyword patterns).
+const CLOUD_KEY_LITERAL_PATTERN = /\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/g;
+const SECRET_PATTERNS = [OPENAI_SECRET_PATTERN, COMMON_TOKEN_PATTERN, BEARER_TOKEN_PATTERN, CLI_TOKEN_PATTERN, QUERY_TOKEN_PATTERN, CODEXPRO_TOKEN_ASSIGNMENT_PATTERN, CODEXPRO_TOKEN_FIELD_PATTERN, SECRET_ASSIGNMENT_PATTERN, SECRET_FIELD_PATTERN, CLOUD_KEY_LITERAL_PATTERN, JWT_PATTERN];
 const PRIVATE_METADATA_PATTERNS = [
   /\d{6,20}:[A-Za-z0-9_-]{20,}/i,
   /https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]{20,}/i,
@@ -51,9 +55,12 @@ function canonicalSecretIdentity(rule: number, match: RegExpExecArray): string {
 }
 
 function secretMatches(text: string): Array<SecretFinding & { value: string; rule: number }> {
+  // Index-aligned with SECRET_PATTERNS: inserting a pattern without extending
+  // this array silently shifts every later rule's category (undefined at the
+  // tail), and no type check catches it.
   const categories: SecretFinding["category"][] = [
     "token", "token", "authorization", "credential", "token",
-    "credential", "credential", "credential", "credential", "token"
+    "credential", "credential", "credential", "credential", "credential", "token"
   ];
   const findings: Array<SecretFinding & { value: string; rule: number }> = [];
   for (let rule = 0; rule < SECRET_PATTERNS.length; rule++) {
@@ -117,7 +124,8 @@ export function redactSensitiveText(text: string): string {
     .replace(BEARER_TOKEN_PATTERN, (_match, prefix) => `${prefix}[REDACTED_SECRET]`)
     .replace(QUERY_TOKEN_PATTERN, (_match, prefix) => `${prefix}[REDACTED_SECRET]`)
     .replace(OPENAI_SECRET_PATTERN, (match) => isPlaceholderSecret(match) ? match : "[REDACTED_SECRET]")
-    .replace(COMMON_TOKEN_PATTERN, (match) => isPlaceholderSecret(match) ? match : "[REDACTED_SECRET]");
+    .replace(COMMON_TOKEN_PATTERN, (match) => isPlaceholderSecret(match) ? match : "[REDACTED_SECRET]")
+    .replace(CLOUD_KEY_LITERAL_PATTERN, "[REDACTED_SECRET]");
 }
 
 export function redactStructured<T>(value: T, depth = 0): T {

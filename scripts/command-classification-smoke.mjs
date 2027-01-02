@@ -102,6 +102,11 @@ expectApproval(full, 'rm -r build', 'directory_cleanup');
 expectApproval(full, 'rm -fr scratch', 'directory_cleanup');
 expectApproval(full, 'rm --recursive scratch', 'directory_cleanup');
 expectApproval(full, 'rm --recursive=x scratch', 'directory_cleanup');
+// GNU getopt_long resolves any unambiguous long-option prefix, so short
+// spellings are --recursive in the rm that runs them (audit 2027-01-02 P1).
+expectApproval(full, 'rm --rec build', 'directory_cleanup');
+expectApproval(full, 'rm --r build', 'directory_cleanup');
+expectApproval(full, 'rm --recurs=x build', 'directory_cleanup');
 expectApproval(full, 'rmdir -p a/b', 'unresolved_target');
 expectApproval(full, 'rm *.log', 'unresolved_target');
 expectApproval(full, 'rm "$target"', 'unresolved_target');
@@ -111,6 +116,41 @@ expectApproval(full, 'rm --', 'unresolved_target');
 expectAllowAdvisory(full, 'rm -- -literal-dash-name.txt', 'file_removal'); // literal operand after -- stays allowed with its advisory
 expectApproval(full, 'xargs rm build/output.log', 'unresolved_target');
 expectApproval(full, 'xargs -I ITEM rm ITEM', 'unresolved_target');
+// find -exec rm is a nested removal: the depth>0 deny site hard-denies it as
+// an unenumerable target (the {} placeholder is never a literal target).
+// The analyzeRemoval {} check below the safety inspector stays as defense in
+// depth for any non-nested reach (audit 2027-01-02 P1 premise correction:
+// the gate already denies; the claimed allow is not reachable).
+expectHardDeny(full, 'find . -name "*.tmp" -exec rm {} \\;', 'unresolved_target');
+expectHardDeny(full, 'find . -name "*.tmp" -execdir rm {} +', 'unresolved_target');
+// Package managers without a rule previously slipped to the generic allow.
+expectApproval(full, 'winget uninstall Some.App', 'system_administration');
+expectApproval(full, 'choco uninstall nodejs', 'system_administration');
+expectApproval(full, 'scoop uninstall nodejs', 'system_administration');
+expectApproval(full, 'snap remove app', 'system_administration');
+expectApproval(full, 'zypper remove package', 'system_administration');
+expectApproval(full, 'dpkg -r package', 'system_administration');
+expectApproval(full, 'rpm -e package', 'system_administration');
+expectApproval(full, 'apk del package', 'system_administration');
+expectApproval(full, 'msiexec /x {11111111-2222-3333-4444-555555555555}', 'system_administration');
+expectApproval(full, 'dd if=/dev/zero of=/dev/sda', 'storage_destruction');
+expectApproval(full, 'dd if=zero.img of=D:', 'storage_destruction');
+expectAllow(full, 'dd if=a.img of=b.img');
+// Round-2 adversarial closures: verb anchoring and case, combined short
+// flags, dd's last-of= override and slash-normalized device paths, remote
+// sc verbs, and quoted elevation payloads that hide the whole command line.
+expectApproval(full, 'dpkg --remove package', 'system_administration');
+expectApproval(full, 'dpkg -P package', 'system_administration');
+expectApproval(full, 'zypper --non-interactive remove vim', 'system_administration');
+expectApproval(full, 'winget UNINSTALL Some.App', 'system_administration');
+expectApproval(full, 'rpm -evh package', 'system_administration');
+expectApproval(full, 'dd if=a of=b of=/dev/sda', 'storage_destruction');
+expectApproval(full, 'dd if=a of=//dev/sda', 'storage_destruction');
+expectApproval(full, 'msiexec -x fixture.msi', 'system_administration');
+expectApproval(full, 'sc \\\\remote create MySvc binpath= C:\\x.exe', 'system_administration');
+expectApproval(full, 'runas /user:admin "rm -rf build"', 'system_administration');
+expectAllow(full, 'zypper search vim');
+expectAllow(full, 'rpm -ivh fixture.rpm');
 expectApproval(full, 'find . -name "*.tmp" -delete', 'unresolved_target');
 expectHardDeny(full, 'bash -c "rm build/output.log"', 'unresolved_target');
 expectHardDeny(full, "printf '%s' \"$(rm build/output.log)\"", 'unresolved_target');
@@ -135,6 +175,11 @@ expectApproval(full, 'bash -c "shutdown /r /t 0"', 'system_administration');
 // direction: the command errors before anything executes.
 expectAllowAdvisory(full, 'powershell -Command:Clear-RecycleBin', 'shell_wrapper');
 expectApproval(full, 'sudo xargs rm build/output.log', 'unresolved_target');
+// Elevation wrappers must not hide the destructive head from inspection
+// (audit 2027-01-02: runas/doas/pkexec previously bypassed the chain).
+expectApproval(full, 'doas rm -rf build', 'directory_cleanup');
+expectApproval(full, 'pkexec rm -rf build', 'directory_cleanup');
+expectApproval(full, 'runas /user:admin rm -rf build', 'directory_cleanup');
 // Wrapped-but-bounded forms stay allowed with their stated advisory.
 expectAllowAdvisory(full, 'command rm build/output.log', 'file_removal');
 expectAllowAdvisory(full, 'sudo rm build/output.log', 'file_removal');
@@ -351,6 +396,13 @@ expectWarn(full, 'sc stop spooler', 'system_administration');
 expectApproval(full, 'sc stop WinDefend', 'security_state');
 expectApproval(full, 'sc delete spooler', 'system_administration');
 expectApproval(full, 'sc sdset spooler "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)"', 'system_administration');
+// Service registration and security-evidence destruction ask like the other
+// persistent-state and security-state mutations (audit 2027-01-02).
+expectApproval(full, 'sc create EvilSvc binpath= C:\\windows\\temp\\x.exe', 'system_administration');
+expectApproval(full, 'wevtutil cl Security', 'security_state');
+expectApproval(full, 'wevtutil clear-log System', 'security_state');
+expectApproval(psFull, 'Clear-EventLog -LogName Security', 'security_state');
+expectApproval(psFull, 'New-Service -Name EvilSvc -BinaryPathName C:\\x.exe', 'system_administration');
 expectWarn(full, 'net pause spooler', 'system_administration');
 expectApproval(full, 'net pause WinDefend', 'security_state');
 expectWarn(full, 'systemctl stop nginx.service', 'system_administration');

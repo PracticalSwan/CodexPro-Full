@@ -30,6 +30,21 @@ assert(hasSecretValue(fixtureJwt),'raw JWT-shaped credential must be detected');
 const fixtureJwtUnsigned = [Buffer.from(JSON.stringify({alg:'none'})).toString('base64url'),Buffer.from(JSON.stringify({sub:'fixture',exp:1})).toString('base64url')].join('.');
 assert(!redactSensitiveText(`bearer ${fixtureJwtUnsigned}`).includes(fixtureJwtUnsigned),'two-segment alg:none JWT-shaped credential was returned without redaction');
 assert(hasSecretValue(fixtureJwtUnsigned),'unsigned JWT-shaped credential must be detected');
+// JWT findings must carry a defined category: the category array is
+// index-aligned with SECRET_PATTERNS, and an insertion without extending it
+// shifted the JWT rule past the array tail (undefined categories reached
+// user-facing block messages before this pin existed).
+assert.equal(introducedSecretFindings('', `const t = '${fixtureJwt}';\n`)[0]?.category, 'token',
+  'JWT findings must carry a defined token category');
+// Fixed-shape cloud access-key literals carry no secret keyword in their
+// field name — the literal itself is the credential — so detection,
+// category and display redaction must all agree.
+const fakeCloudKey = 'AKIA' + 'ZQ'.repeat(8);
+assert(hasSecretValue(`aws_access_key_id=${fakeCloudKey}`), 'cloud access-key literal must be detected without a secret-keyword field name');
+const cloudIntroduced = introducedSecretFindings('let id = 1;\n', `let id = 1;\nlet cloud = '${fakeCloudKey}';\n`);
+assert.equal(cloudIntroduced.length, 1, 'introduced cloud access-key literal must be blocked');
+assert.equal(cloudIntroduced[0].category, 'credential', 'cloud access-key findings must carry the credential category');
+assert(!redactSensitiveText(`id=${fakeCloudKey}`).includes(fakeCloudKey), 'cloud access-key literal must redact in display text');
 const longPayload = Buffer.from(JSON.stringify({note:'X'.repeat(1200)})).toString('base64url');
 const longJwt = [fixtureJwt.split('.')[0], longPayload, 'fixture-only-not-a-signature'].join('.');
 for (const form of [longJwt, 'access_token='+longJwt, JSON.stringify({accessToken:longJwt})]) {

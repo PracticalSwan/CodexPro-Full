@@ -393,6 +393,19 @@ function printSavedProfileHint(profile) {
   ]);
 }
 
+// Bare-word subcommands typed with a leading `--` fall into parseArgs's
+// value-taking branch and used to fail with a false "Missing value" hint for
+// a flag that takes no value. Name the documented form instead. Excluded:
+// 'stable' and 'install-cloudflared' have boolean branches below; 'ngrok' and
+// 'tailscale' are genuine value-taking flags (--ngrok <bin path>).
+const SUBCOMMAND_WORDS = new Set([
+  'version', 'approvals', 'status', 'profiles', 'stop', 'labs', 'inspect', 'review',
+  'stable-help', 'setup', 'onboard', 'openai-key', 'trust', 'hooks', 'policy',
+  'settings', 'config', 'execute-handoff', 'execute', 'run-handoff', 'watch-handoff',
+  'watch', 'loop-handoff', 'loop', 'pro-bundle', 'bundle', 'pro-apply', 'apply',
+  'doctor', 'openai', 'connection-test', 'start', 'connect'
+]);
+
 function parseArgs(argv) {
   const out = { allowRoots: [] };
   for (let i = 0; i < argv.length; i += 1) {
@@ -457,7 +470,10 @@ function parseArgs(argv) {
     else {
       const next = argv[i + 1];
       const value = inlineValue ?? next;
-      if (value === undefined || (inlineValue === undefined && value.startsWith('--'))) throw new Error(`Missing value for --${key}`);
+      if (value === undefined || (inlineValue === undefined && value.startsWith('--'))) {
+        if (SUBCOMMAND_WORDS.has(key)) throw new Error(`--${key} is a subcommand, not a flag. Run: codexpro ${key}. See codexpro --help.`);
+        throw new Error(`Missing value for --${key}`);
+      }
       if (inlineValue === undefined) i += 1;
       if (['root','allow-root','project'].includes(key) && !value.trim()) throw new Error(`--${key} requires an explicit directory.`);
       if (key === 'allow-root' || key === 'project') out.allowRoots.push(value);
@@ -2121,8 +2137,12 @@ async function probeOpenAiTunnelReady(healthBase, timeoutMs = 5000) {
           while (bytes < 4096) {
             const { done, value } = await reader.read();
             if (done || !value) break;
-            bytes += value.byteLength;
-            chunks.push(Buffer.from(value));
+            // Cap the retained BYTES, not the read count: a single chunk can
+            // carry ~64KB, so reading whole chunks would decode up to ~16x
+            // this bound before the loop notices.
+            const bounded = value.byteLength > 4096 - bytes ? value.subarray(0, 4096 - bytes) : value;
+            bytes += bounded.byteLength;
+            chunks.push(Buffer.from(bounded));
           }
           await reader.cancel().catch(() => {}); reader.releaseLock();
           const decoded = new TextDecoder('utf-8',{fatal:false}).decode(Buffer.concat(chunks));
@@ -3153,7 +3173,19 @@ async function runWatchHandoff(argv) {
       continue;
     }
 
-    const request = loadHandoffExecution({ ...args, root, contextDir });
+    // A plan writer can stream a large file past the size bound, or
+    // delete/recreate it inside the stability→read window. The watcher's
+    // whole purpose is unattended execution, so a transient read failure
+    // warns and retries on the next poll instead of killing the watcher.
+    let request;
+    try {
+      request = loadHandoffExecution({ ...args, root, contextDir });
+    } catch (error) {
+      if (args.once) throw error;
+      statusLine('warn', `Handoff plan read failed (${error instanceof Error ? error.message : String(error)}); retrying on the next poll.`);
+      await sleep(pollIntervalMs);
+      continue;
+    }
     const currentHash = planHash(request.planText);
     if (isScaffoldedHandoffPlan(request.planText)) {
       if (lastSkippedHash !== currentHash) statusLine('wait', 'Ignoring scaffolded empty handoff plan.');
@@ -5475,12 +5507,21 @@ function runControlPanel(details, cleanup = cleanupChildren, root, approvalInbox
 
 function waitForUnexpectedRuntimeExit(server, cleanup = cleanupChildren, label = 'CodexPro Full HTTP runtime') {
   return new Promise((_, reject) => {
-    const fail = async (code, signal, error) => {
-      await cleanup();
+    const fail = (code, signal, error) => {
       const detail = error
         ? error instanceof Error ? error.message : String(error)
         : `code=${code ?? 'null'} signal=${signal ?? 'null'}`;
-      reject(new Error(`${label} exited unexpectedly (${detail}).`));
+      const message = `${label} exited unexpectedly (${detail}).`;
+      // The truthful cause must surface immediately. Rejecting behind the
+      // teardown await let the cleanup's own child teardown kill a tunnel
+      // client that was mid-bring-up, and that exit error then won the race
+      // against the delayed loss signal — hiding the dead runtime behind a
+      // "retrying usually succeeds" hint. Teardown still runs exactly once
+      // (memoized), starting alongside the rejection; a cleanup rejection
+      // must never become an unhandled rejection that crashes the launcher.
+      server.codexproRuntimeLossMessage = message;
+      reject(new Error(message));
+      try { void cleanup()?.catch(() => {}); } catch {}
     };
     if (server.exitCode !== null || server.signalCode !== null) {
       fail(server.exitCode, server.signalCode);
@@ -5492,9 +5533,14 @@ function waitForUnexpectedRuntimeExit(server, cleanup = cleanupChildren, label =
 }
 
 function holdRuntime(server, details, cleanup, headless, root, runningAccess) {
-  return headless
-    ? (server.codexproRuntimeLoss ?? waitForUnexpectedRuntimeExit(server, cleanup))
-    : runControlPanel({...details, runningAccess}, cleanup, root, server.codexproApprovalInbox);
+  // Both hold paths adopt the spawn-tick loss promise: a runtime death during
+  // the hold must exit the launcher with the truthful loss error instead of
+  // leaving the panel — and any tunnel supervisor — running against a dead
+  // server. The interactive panel promise never settles on its own, so the
+  // race resolves exactly when the runtime is lost (or never, while healthy).
+  const loss = server.codexproRuntimeLoss ?? waitForUnexpectedRuntimeExit(server, cleanup);
+  const panel = headless ? loss : runControlPanel({...details, runningAccess}, cleanup, root, server.codexproApprovalInbox);
+  return Promise.race([panel, loss]);
 }
 
 async function main() {
@@ -5878,6 +5924,12 @@ async function main() {
   const cleanup = () => cleaning ??= (async () => {
     runtimeStopping = true;
     closeLocalApprovalOpener();
+    // The openai branch repurposes this hook as the supervisor stop flag, so
+    // it MUST fire before the children are torn down: setting it after
+    // cleanupChildren let the tunnel client's exit resolve the supervisor
+    // into a false "unhealthy; restarting" alarm on every clean stop. File
+    // removal that must wait for released handles moves to the
+    // cleanupAfterChildren hook instead (cloudflare quick tunnel below).
     cleanupTunnelCredentials();
     const stopped = await cleanupChildren();
     if (!stopped) {
@@ -5948,7 +6000,8 @@ async function main() {
   // health wait resolve at kill time. The loss promise exists from the spawn
   // tick and races the health wait below, so every death is a non-zero exit.
   const runtimeLoss = waitForUnexpectedRuntimeExit(server, cleanup);
-  runtimeLoss.catch(() => {});
+  let lossError;
+  runtimeLoss.catch(error => { lossError = error; });
   server.codexproRuntimeLoss = runtimeLoss;
   let cloudflared;
   const serverStartKey = server.pid ? processStartIdentity(server.pid) : null;
@@ -6001,21 +6054,27 @@ async function main() {
   // retire.
   if (!connectionTest) {
     statusLine('wait', 'Warming the local MCP admission path for tunnel probes...');
-    try {
-      const warmResponse = await fetch(`${localBase}/mcp`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codexpro-launcher-warmup', version: '0.0.0' } } }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(20000)
-      });
-      await warmResponse.body?.cancel();
-      if (warmResponse.ok) {
-        if (verboseLogs) statusLine('ok', 'MCP warm-up initialize accepted');
-      } else statusLine('warn', `MCP warm-up returned HTTP ${warmResponse.status}; continuing — the tunnel client will still probe the server.`);
-    } catch (error) {
-      statusLine('warn', `MCP warm-up did not complete (${error instanceof Error ? error.message : String(error)}); continuing — the tunnel client will still probe the server.`);
-    }
+    const warmAttempt = async () => {
+      try {
+        const warmResponse = await fetch(`${localBase}/mcp`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codexpro-launcher-warmup', version: '0.0.0' } } }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(20000)
+        });
+        await warmResponse.body?.cancel();
+        if (warmResponse.ok) {
+          if (verboseLogs) statusLine('ok', 'MCP warm-up initialize accepted');
+        } else statusLine('warn', `MCP warm-up returned HTTP ${warmResponse.status}; continuing — the tunnel client will still probe the server.`);
+      } catch (error) {
+        statusLine('warn', `MCP warm-up did not complete (${error instanceof Error ? error.message : String(error)}); continuing — the tunnel client will still probe the server.`);
+      }
+    };
+    // A warm-up failure only warns, but a runtime death during warm-up must
+    // fail the launch with the truthful loss error instead of warning and
+    // then stalling the tunnel readiness wait against a dead server.
+    await Promise.race([warmAttempt(), runtimeLoss]);
   }
   const runtimeOptions = {
     localBase,
@@ -6153,8 +6212,14 @@ async function main() {
     statusLine('wait', `Starting OpenAI Secure MCP Tunnel ${openaiTunnelId}`);
     let tunnelReady;
     try {
-      tunnelReady = await startOpenAiTunnel();
+      // The readiness wait can outlive the local runtime it probes. A death
+      // during bring-up must surface as the loss error itself, not as a
+      // readiness or configuration failure advising a retry against a dead
+      // server. The supervisor's synchronous marker covers scheduling orders
+      // where the client's own teardown exit rejects first.
+      tunnelReady = await Promise.race([startOpenAiTunnel(), runtimeLoss]);
     } catch (error) {
+      if (server.codexproRuntimeLossMessage) throw lossError ?? new Error(server.codexproRuntimeLossMessage);
       const hint = error?.codexproTunnelReadiness ? [
         '',
         'The tunnel client started but its dependency probes failed — most often the local MCP server was still warming up on a first start. The tunnel ID and saved key are already validated; retrying `codexpro start` usually succeeds. The error above carries the client probe\'s own report when it produced one.',
@@ -6333,12 +6398,36 @@ async function main() {
     if (proxyUrl) {
       const quickTunnel = requestQuickTunnelViaCurl(proxyUrl);
       const { tmpRoot, credentialsPath } = writeQuickTunnelCredentials(quickTunnel);
-      const removeCredentials = () => fs.rmSync(tmpRoot, { recursive: true, force: true });
-      cleanupTunnelCredentials = removeCredentials;
+      const removeCredentials = () => {
+        // Fresh files fail rm with transient EBUSY/EPERM while a writer's
+        // handle lingers (AV scanning); retry briefly like the settings and
+        // key stores instead of crashing the cleanup path. Runs only after
+        // the owning child is torn down (cleanupAfterChildren), so the
+        // normal case sees no handle race at all.
+        const retryWait = new Int32Array(new SharedArrayBuffer(4));
+        for (let attempt = 0; ; attempt += 1) {
+          try { fs.rmSync(tmpRoot, { recursive: true, force: true }); return; }
+          catch (error) {
+            if (attempt >= 4 || !['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES'].includes(error?.code ?? '')) throw error;
+            Atomics.wait(retryWait, 0, 0, Math.min(250, 50 * (attempt + 1)));
+          }
+        }
+      };
+      cleanupTunnelCredentials = () => {};
+      const previousAfterChildren = cleanupAfterChildren;
+      cleanupAfterChildren = async () => {
+        let credentialsRemoved = true;
+        try { removeCredentials(); }
+        catch (error) {
+          credentialsRemoved = false;
+          statusLine('warn', `Could not remove the quick-tunnel credentials at ${tmpRoot}; delete them manually (${error instanceof Error ? error.message : String(error)}).`);
+        }
+        return (await previousAfterChildren()) && credentialsRemoved;
+      };
       try {
         cloudflared = spawnLogged('cloudflared', cloudflaredPath, ['tunnel', '--url', localBase, '--credentials-file', credentialsPath, 'run', quickTunnel.id], { cwd: root, env: process.env, verbose: verboseLogs });
       } catch (error) {
-        removeCredentials();
+        try { removeCredentials(); } catch { statusLine('warn', `Could not remove the quick-tunnel credentials at ${tmpRoot}; delete them manually.`); }
         throw error;
       }
       cloudflared.once('exit', removeCredentials);

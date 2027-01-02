@@ -97,6 +97,22 @@ function assertNoFragment(lines, secrets) {
   assert(lines.length === 1 && lines[0].includes('[REDACTED_SECRET]'), 'truncated fragment must be redacted');
 }
 
+// 1e-2. Truncated non-JWT credentials at flush: a child killed mid-token must
+// not leak a usable prefix of sk-/ghp_/npm_/cloud-key credentials, while
+// ordinary hyphenated words with no boundary-before-prefix survive.
+{
+  const redacted = (text) => {
+    const redactor = createLineBufferedRedactor();
+    redactor.write(text);
+    return redactor.flush().join('\n');
+  };
+  assert(redacted('token sk-abcdef1234567890').includes('[REDACTED_SECRET]'), 'truncated sk- fragment must be flush-redacted');
+  assert(redacted('key ghp_abcdefghij').includes('[REDACTED_SECRET]'), 'truncated ghp_ fragment must be flush-redacted');
+  assert(redacted('id npm_abcdefghij12').includes('[REDACTED_SECRET]'), 'truncated npm_ fragment must be flush-redacted');
+  assert(redacted('id AKIAIOSFODNN7EXAM').includes('[REDACTED_SECRET]'), 'truncated cloud-key fragment must be flush-redacted');
+  assert(!redacted('branch task-123456\n').includes('[REDACTED_SECRET]'), 'ordinary hyphenated words must not flush-redact');
+}
+
 // 1f. A chatty child that never emits a newline stays bounded.
 {
   const redactor = createLineBufferedRedactor();

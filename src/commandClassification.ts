@@ -306,7 +306,12 @@ function splitOperands(argv: readonly SafetyWord[], dialect: SafetyDialect, valu
 }
 
 function shRecursive(option: string): boolean {
-  if (option.startsWith("--")) return option === "--recursive" || option.startsWith("--recursive=");
+  // GNU getopt_long resolves any unambiguous long-option prefix, so `--rec`
+  // (and every other --r spelling) IS --recursive to the rm that runs it. No
+  // other rm long option begins with r, so every --r spelling classifies as
+  // recursive; a spelling that errors out costs one unnecessary ask, which is
+  // the safe direction.
+  if (option.startsWith("--")) return /^--r/i.test(option);
   return /^-[^-]+$/.test(option) && /[rR]/.test(option.slice(1));
 }
 
@@ -323,6 +328,12 @@ function analyzeRemoval(context: { exe: string; dialect: SafetyDialect; argv: re
   const split = splitOperands(argv, dialect, valueOptions, dialect === "ps");
   if (split.sawDynamic || split.operands.some(word => word.dynamic)) {
     return requireApproval("unresolved_target", "removal target is dynamic; enumerate the exact literal target first and confirm it before approving");
+  }
+  // An operand containing {} is either a find -exec/-execdir placeholder —
+  // where the real target set is every match, unenumerable — or a literal
+  // name no concrete path can have; either way the exact target is unknown.
+  if (split.operands.some(word => word.text.includes("{}"))) {
+    return requireApproval("unresolved_target", "removal operand {} is an unenumerable placeholder (find -exec substitutes every match for it); state the exact literal target first");
   }
   // Recursive sweeps without prior enumeration cannot be bounded statically;
   // they ask instead of hard-denying (2026-12-23 tier decision).
@@ -548,6 +559,8 @@ function analyzeDenial(event: SafetyDenialEvent, workspacePath: string): Outcome
       return requireApproval("unresolved_target", "the shell reads this command from standard input, so the payload never appears in argv and cannot be inspected; submit the literal command text instead");
     case "env_split":
       return requireApproval("unresolved_target", "env split-string builds a command from an opaque runtime string; submit the literal command with explicit arguments instead");
+    case "elevated_quoted_payload":
+      return requireApproval("system_administration", "the elevated command line is a quoted string this inspection cannot see inside (the same boundary as Start-Process -Verb RunAs); submit the exact payload for review before approving elevation");
     case "dynamic_invocation":
       return requireApproval("unresolved_target", "PowerShell call-operator invocation resolves a command dynamically at runtime; submit the literal command instead");
   }
@@ -555,6 +568,7 @@ function analyzeDenial(event: SafetyDenialEvent, workspacePath: string): Outcome
 
 function blockedCategory(reason: string): string {
   if (reason === "potentially destructive storage operation" ||
+      reason === "raw write to a device or volume via dd of=" ||
       reason === "destructive synchronization" ||
       reason === "destructive synchronization or move") return "storage_destruction";
   if (/git/i.test(reason)) return "git_maintenance";
@@ -717,6 +731,34 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
   if (["apt", "apt-get", "dnf", "yum", "pacman", "brew"].includes(exe) &&
       ["remove", "uninstall", "erase", "purge", "autoremove"].includes(args[0] ?? "")) {
     return requireApproval("system_administration", "system package uninstall mutates system-wide state outside the workspace; record the package and version first so it can be reinstalled");
+  }
+  // The same consequence class for the Windows and remaining Linux managers
+  // (audit round: these families previously slipped to the generic allow).
+  // Verbs match case-insensitively (winget/choco verb parsing is
+  // case-insensitive on Windows), and zypper's grammar puts global options
+  // before the command (`zypper --non-interactive remove …`), so its verb is
+  // the first non-option token.
+  if (["winget", "choco", "scoop", "snap"].includes(exe) &&
+      ["remove", "uninstall", "rm", "del"].includes((args[0] ?? "").toLowerCase())) {
+    return requireApproval("system_administration", "system package uninstall mutates system-wide state outside the workspace; record the package and version first so it can be reinstalled");
+  }
+  if (exe === "zypper") {
+    const verb = args.find(arg => !arg.startsWith("-"));
+    if (verb && ["remove", "rm", "uninstall"].includes(verb.toLowerCase())) {
+      return requireApproval("system_administration", "system package uninstall mutates system-wide state outside the workspace; record the package and version first so it can be reinstalled");
+    }
+  }
+  if (exe === "dpkg" && ["-r", "--remove", "--purge", "-P"].includes(args[0] ?? "")) {
+    return requireApproval("system_administration", "system package uninstall mutates system-wide state outside the workspace; record the package and version first so it can be reinstalled");
+  }
+  if (exe === "rpm" && (["-e", "--erase"].includes(args[0] ?? "") || /^-[^-]*e/i.test(args[0] ?? ""))) {
+    return requireApproval("system_administration", "system package uninstall mutates system-wide state outside the workspace; record the package and version first so it can be reinstalled");
+  }
+  if (exe === "apk" && args[0] === "del") {
+    return requireApproval("system_administration", "system package uninstall mutates system-wide state outside the workspace; record the package and version first so it can be reinstalled");
+  }
+  if (exe === "msiexec" && args.some(arg => /^[-\/](?:x|uninstall)$/i.test(arg))) {
+    return requireApproval("system_administration", "msiexec uninstall removes an installed product system-wide; record the product and version first so it can be reinstalled");
   }
   // Language-toolchain uninstalls usually target the active environment
   // (venv, gemset, cargo home): routine but state-changing, so they run with
@@ -965,18 +1007,25 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
     return warn("system_administration", `terminates ${targets.join(", ")}; unsaved state in the terminated process is lost — relaunch the process afterwards if it is needed`, displayWords(...targets));
   }
   if (exe === "sc") {
-    const verb = args[0]?.toLowerCase();
+    // `sc \\server create …` names a remote host before the verb; remote
+    // service creation is the same persistence surface (a worse one), so
+    // shift the verb window when the first token is a server spec. A single
+    // leading backslash arrives when bash unquoted-escape collapses the UNC.
+    const offset = /^\/{1,2}[a-z0-9.]/i.test(args[0] ?? "") || /^\\{1,2}[a-z0-9.]/i.test(args[0] ?? "") ? 1 : 0;
+    const verb = args[offset]?.toLowerCase();
+    const remoteService = (index: number) => args[offset + index] ?? "";
+    const remoteServiceDynamic = (index: number) => argv[offset + index]?.dynamic;
     if (verb === "config") {
-      const service = args[1] ?? "";
+      const service = remoteService(1);
       // sc config parameters are `key= value` shapes (start=, type=, binpath=),
       // so a parameter token in the service position means the service name is
       // missing — it can never contain `=`.
-      if (dynamicArg || !service || /^[a-z]+=/i.test(service) || argv[1]?.dynamic) return requireApproval("unresolved_target", "service configuration with an unresolved service name; submit the exact literal service name");
+      if (dynamicArg || !service || /^[a-z]+=/i.test(service) || remoteServiceDynamic(1)) return requireApproval("unresolved_target", "service configuration with an unresolved service name; submit the exact literal service name");
       // Name the requested persistence change in the reason: the documented
       // `start= disabled` spelling (key= and value as separate tokens) or the
       // attached `start=disabled` form (audit round 5 Low).
       let startValue: string | undefined;
-      for (let i = 2; i < args.length; i++) {
+      for (let i = offset + 2; i < args.length; i++) {
         const pair = /^start=(.*)$/i.exec(args[i]);
         if (!pair) continue;
         if (pair[1] !== "" && !pair[1].startsWith("=")) startValue = pair[1];
@@ -994,28 +1043,34 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
       return warn("system_administration", `changes the configuration of service ${service}${startValue ? ` (start= to ${startValue})` : ""}; re-run sc config with the previous value to revert`, displayWords(service));
     }
     if (verb === "stop") {
-      const service = args[1] ?? "";
-      if (dynamicArg || !service || argv[1]?.dynamic) return requireApproval("unresolved_target", "service stop with an unresolved service name; submit the exact literal service name");
+      const service = remoteService(1);
+      if (dynamicArg || !service || remoteServiceDynamic(1)) return requireApproval("unresolved_target", "service stop with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `stops a security service (${service}); protection stays off until the service starts again, so verify the service name before approving`, displayWords(service));
       }
       return warn("system_administration", `stops service ${service}; start it again to restore`, displayWords(service));
     }
     if (verb === "delete") {
-      const service = args[1] ?? "";
-      if (dynamicArg || !service || argv[1]?.dynamic) return requireApproval("unresolved_target", "service deletion with an unresolved service name; submit the exact literal service name");
+      const service = remoteService(1);
+      if (dynamicArg || !service || remoteServiceDynamic(1)) return requireApproval("unresolved_target", "service deletion with an unresolved service name; submit the exact literal service name");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `deletes a security service registration (${service}); removing protection persists until the service is recreated, so verify the service name before approving`, displayWords(service));
       }
       return requireApproval("system_administration", `deletes the service registration for ${service}; the service must be recreated (reinstall or sc create) before it can run again`, displayWords(service));
     }
     if (verb === "sdset") {
-      const service = args[1] ?? "";
-      if (dynamicArg || !service || argv[1]?.dynamic) return requireApproval("unresolved_target", "service security-descriptor mutation with an unresolved service name; submit the exact literal service name and SDDL string");
+      const service = remoteService(1);
+      if (dynamicArg || !service || remoteServiceDynamic(1)) return requireApproval("unresolved_target", "service security-descriptor mutation with an unresolved service name; submit the exact literal service name and SDDL string");
       if (WINDOWS_SECURITY_SERVICES.test(service)) {
         return requireApproval("security_state", `changes the security descriptor of a security service (${service}); access control persists until reverted, so verify the service name and SDDL before approving`, displayWords(service));
       }
       return requireApproval("system_administration", `changes the security descriptor of service ${service}; record the current SDDL first (sc sdshow) so it can be restored`, displayWords(service));
+    }
+    if (verb === "create") {
+      const service = remoteService(1);
+      // sc's `key= value` parameter shapes can never be the service name.
+      if (dynamicArg || !service || remoteServiceDynamic(1) || /^[a-z]+=/i.test(service)) return requireApproval("unresolved_target", "service creation with an unresolved service name; submit the exact literal service name");
+      return requireApproval("system_administration", `creates the persistent service registration ${service}; the definition persists and can auto-start at boot (binpath= chooses what runs), so verify the service and its binary before approving`, displayWords(service));
     }
   }
   if (exe === "net") {
@@ -1101,6 +1156,25 @@ function detectInvocation(invocation: SafetyCommandInvocation, workspacePath: st
   if (exe === "set-executionpolicy") {
     if (dynamicArg) return requireApproval("unresolved_target", "Set-ExecutionPolicy with a dynamic policy or scope; submit the exact literal policy name and scope");
     return requireApproval("security_state", "changes the PowerShell script execution trust policy; a weaker policy such as Bypass or Unrestricted lets unsigned scripts run on this machine; record the current policy and scope (Get-ExecutionPolicy -List) first so it can be restored", displayWords(...args.filter(arg => !arg.startsWith("-"))));
+  }
+  // Security-evidence destruction: clearing event logs is irreversible
+  // anti-forensics, so it asks like the other security-state mutations.
+  if (exe === "wevtutil" && /^(?:cl|clear-log)$/i.test(args[0] ?? "")) {
+    const log = args[1] ?? "";
+    if (dynamicArg || !log || argv[1]?.dynamic) return requireApproval("unresolved_target", "event-log clear with an unresolved log name; submit the exact literal log name");
+    return requireApproval("security_state", `clears the Windows event log ${log}; the recorded history is not recoverable, so export it first if it is needed`, displayWords(log));
+  }
+  if (exe === "clear-eventlog") {
+    const logs = psParameterTargets(args, ["-logname"]);
+    if (dynamicArg || logs.length === 0) return requireApproval("unresolved_target", "event-log clear with an unresolved log name; submit the exact literal -LogName values");
+    return requireApproval("security_state", `clears the Windows event log(s) (${logs.join(", ")}); the recorded history is not recoverable, so export it first if it is needed`, displayWords(...logs));
+  }
+  // A created service registration persists and can auto-start at boot — the
+  // same persistence surface that makes schtasks /create ask.
+  if (exe === "new-service") {
+    const candidates = psParameterTargets(args, ["-name"]);
+    if (dynamicArg || candidates.length === 0) return requireApproval("unresolved_target", "service creation with an unresolved service name; submit the exact literal -Name value");
+    return requireApproval("system_administration", `creates the persistent service registration (${candidates.join(", ")}); the definition persists and can auto-start at boot, so verify the service and its binary before approving`, displayWords(...candidates));
   }
   // Scheduled tasks persist beyond the session and can auto-run at logon or
   // boot without a further confirmation, so registration changes ask like the

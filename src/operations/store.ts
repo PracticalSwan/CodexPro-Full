@@ -57,8 +57,18 @@ function boundSummaryToBytes(summary: OperationSummary | undefined, maxBytes: nu
     const { [field]: dropped, ...rest } = current;
     current = { ...rest, note: markDropped(rest.note, `Hash ${field === "beforeHashes" ? "pre" : "post"}-image`) } as OperationSummary;
   }
+  let pathEntriesDropped = 0;
   while (sizeOf(current) > maxBytes && (current.paths?.length ?? 0) > 1) {
+    pathEntriesDropped += 1;
     current = { ...current, paths: current.paths!.slice(0, -1) };
+  }
+  // A shrunk path list is a PREFIX of the affected set — without the marker an
+  // operator reconciling the receipt reads it as complete (2027-01-02 audit).
+  if (pathEntriesDropped > 0) {
+    current = {
+      ...current,
+      note: markDropped(current.note, `${pathEntriesDropped} trailing path entr${pathEntriesDropped === 1 ? "y" : "ies"} of the affected list`)
+    } as OperationSummary;
   }
   if (sizeOf(current) > maxBytes && current.paths?.length) {
     const { paths, ...rest } = current;

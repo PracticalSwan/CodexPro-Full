@@ -3161,6 +3161,30 @@ async function main(): Promise<void> {
     next(error);
   });
 
+  // Terminal error boundary: anything not handled above reaches Express's
+  // default handler, which in a non-production NODE_ENV renders the error
+  // stack into the response body — an information leak to authenticated
+  // remote peers (absolute install paths, function names, line numbers).
+  // End the chain with static envelopes instead, log a bounded server-side
+  // diagnostic (the stack left the response but must not vanish from the
+  // operator's terminal), and honor a body-parser 4xx status so a client
+  // input fault is never misreported as an internal error.
+  app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(error);
+      return;
+    }
+    const rawStatus = Number((error as { status?: unknown } | null)?.status ?? (error as { statusCode?: unknown } | null)?.statusCode ?? 500);
+    const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 499 ? rawStatus : 500;
+    console.error(`[CodexPro Full] request error on ${req.method} ${req.path}: ${redactSensitiveText(String(error instanceof Error ? error.message : error)).replace(/\s+/g, " ").slice(0, 400)}`);
+    if (/^\/mcp\/?$/i.test(req.path)) {
+      if (status === 500) failure(res, "internal_error");
+      res.status(status).json({ jsonrpc: "2.0", error: { code: status === 500 ? -32603 : -32000, message: status === 500 ? "Internal error." : "Request rejected." }, id: null });
+      return;
+    }
+    jsonError(res, status, status === 500 ? "internal_error" : "bad_request", status === 500 ? "Internal error." : "Request rejected.");
+  });
+
   const httpServer = app.listen(config.port, config.host, () => {
     console.error(`[CodexPro Full] HTTP MCP listening on http://${config.host}:${config.port}/mcp`);
     console.error(`[CodexPro Full] defaultRoot=${config.defaultRoot}`);

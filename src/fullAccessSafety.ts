@@ -26,6 +26,7 @@ export type SafetyDenialContext =
   | { readonly kind: "encoded_command" }
   | { readonly kind: "stdin_command" }
   | { readonly kind: "env_split" }
+  | { readonly kind: "elevated_quoted_payload" }
   | { readonly kind: "dynamic_invocation" };
 export interface SafetyDenialEvent {
   readonly reason: string;
@@ -239,6 +240,19 @@ function inspectDestructiveUtility(exe: string, argv: Word[], findings: Set<Advi
     if (whatIfPreview) findings.add("preview_dry_run");
     else denyOrRecord("potentially destructive storage operation", { kind: "storage_destruction", exe });
   }
+  // dd writing to a device/volume is raw primary-storage destruction in the
+  // same class as wipefs/mkfs; dd to a regular file stays an ordinary copy.
+  // The LAST of= wins (dd processes operands left-to-right, so a second of=
+  // overrides the first), and device paths survive slash-normalized
+  // spellings (`//dev/sda`, `//./PhysicalDrive0`) that Win32 and POSIX both
+  // fold back to the device namespace.
+  if (exe === "dd") {
+    const output = [...args].reverse().find(arg => /^of=/.test(arg))?.slice(3).replace(/^"(.*)"$/, "$1") ?? "";
+    const variants = [output, output.replace(/^\/+/, "/"), output.replace(/\//g, "\\")];
+    if (variants.some(value => /^\/dev\/|^\\\\\.\\|^\\\\\?\\|^[a-z]:\\?$/i.test(value))) {
+      denyOrRecord("raw write to a device or volume via dd of=", { kind: "storage_destruction", exe });
+    }
+  }
 }
 // Tier decision (2026-12-23 operator directive): hard deny() is reserved for
 // STRUCTURAL/transport refusals the command classifier cannot map — parse and
@@ -344,10 +358,16 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
   if (depth > 12) deny("nested command limit exceeded");
   let i = 0;
   const wrapperChain: string[] = [];
-  const skipOptions = (operands: Set<string>) => {
-    while (i < words.length && words[i].text.startsWith("-")) {
+  const skipOptions = (operands: Set<string>, slashStems = false) => {
+    while (i < words.length && (words[i].text.startsWith("-") || (slashStems && /^\/{1,2}[a-z]/i.test(words[i].text)))) {
       const option = words[i++].text;
       if (option === "--") break;
+      // runas options are cmd-style attached forms (/user:admin, //user via
+      // Git Bash path mangling): the value never rides in a separate token,
+      // so each slash token is consumed whole and the next word is the
+      // payload head — skipping a follower here would eat the payload's own
+      // flags instead.
+      if (slashStems) continue;
       if (operands.has(option)) i++;
     }
   };
@@ -362,15 +382,19 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     if (prefixes.has(exe) || (dialect === "cmd" && exe === "call")) { i++; continue; }
     if (exe === "command" && ["-v", "-V"].includes(words[i + 1]?.text)) return;
     if (exe === "env" && words.slice(i + 1).some(w => /^(?:-S|--split-string)(?:$|=|[^-])/.test(w.text))) denyOrRecord("opaque env split-string wrapper", { kind: "env_split" });
-    if (["command", "exec", "builtin", "nohup", "time", "env", "sudo", "timeout", "nice", "xargs", "busybox"].includes(exe)) {
+    if (["command", "exec", "builtin", "nohup", "time", "env", "sudo", "runas", "doas", "pkexec", "timeout", "nice", "xargs", "busybox"].includes(exe)) {
       findings.add("shell_wrapper");
-      if (exe === "sudo") findings.add("system_utility");
+      if (["sudo", "runas", "doas", "pkexec"].includes(exe)) findings.add("system_utility");
       wrapperChain.push(exe);
       i++;
       skipOptions(new Set(exe === "env" ? ["-u", "--unset", "-C", "--chdir"] :
         exe === "sudo" ? ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-r", "-t", "--user", "--group", "--chdir"] :
+        exe === "runas" ? ["/user", "/profile", "/noprofile", "/env", "/savecred", "/showtrustlevels", "/trustlevel"] :
+        exe === "doas" ? ["-u", "--user"] :
+        exe === "pkexec" ? ["-u", "--user", "--disable-internal-agent"] :
         exe === "xargs" ? ["-I", "-i", "-L", "-l", "-n", "-P", "-s", "-d", "-E", "-e", "-a", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars", "--delimiter", "--eof", "--arg-file"] :
-        exe === "timeout" ? ["-s", "--signal", "-k", "--kill-after"] : exe === "nice" ? ["-n", "--adjustment"] : exe === "exec" ? ["-a"] : []));
+        exe === "timeout" ? ["-s", "--signal", "-k", "--kill-after"] : exe === "nice" ? ["-n", "--adjustment"] : exe === "exec" ? ["-a"] : []),
+        exe === "runas");
       if (exe === "timeout") i++;
       continue;
     }
@@ -384,6 +408,14 @@ function inspectWords(findings: Set<AdvisoryCategory>, words: Word[], depth: num
     return; // PowerShell variable expressions do not invoke a command without a call operator.
   }
   if (invocationRecorder) invocationRecorder({ exe, head: head.text, dialect, argv, nested: nestedInspection > 0, wrappers: [...wrapperChain] });
+  // An elevation wrapper whose payload is a single quoted string puts the
+  // whole command line outside static inspection — the canonical runas form
+  // (`runas /user:admin "rd /s /q dir"`) is exactly this shape, and quoting
+  // defeats every family rule behind the wrapper. Ask instead of losing the
+  // payload; this covers the shared sudo mechanism too.
+  if (head.quoted && wrapperChain.some(word => ["sudo", "runas", "doas", "pkexec"].includes(word))) {
+    denyOrRecord("elevated wrapper payload is a quoted command string the inspection cannot see inside", { kind: "elevated_quoted_payload" });
+  }
   if (head.dynamic) deny("dynamic command position");
   if (argv.some(word => word.dynamic)) findings.add("dynamic_arguments");
   if (/^(?:node|nodejs|python(?:[23](?:\.\d+)?)?|py|ruby|perl|deno|bun|tsx)$/.test(exe) ||

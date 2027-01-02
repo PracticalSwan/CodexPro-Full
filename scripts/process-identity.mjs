@@ -72,14 +72,23 @@ export function warmSelfStartIdentityInBackground() {
   let worker;
   try {
     worker = new Worker(new URL(import.meta.url), { workerData: { codexproSelfIdentityProbe: true } });
-  } catch {
+  } catch (error) {
     // Constructor failure (rare resource exhaustion): allow a later call to
-    // retry instead of latching a permanently skipped warmup.
+    // retry instead of latching a permanently skipped warmup. The sync
+    // fallback stays the behavior of record; say why the watchdog is unarmed
+    // instead of failing silently like the other warmup failure modes.
     selfWarmupStarted = false;
+    console.error(`[CodexPro Full] own process start identity warmup could not start (${error instanceof Error ? error.message : String(error)}); the detached shutdown watchdog will stay unarmed until the identity can be read.`);
     return;
   }
   worker.unref();
   let probeReported = false;
+  worker.on("messageerror", () => {
+    // A structured-clone failure on delivery is the one worker event with no
+    // default guard; left unlistened it crashes the parent as uncaught.
+    probeReported = true;
+    console.error("[CodexPro Full] own process start identity report could not be delivered; the detached shutdown watchdog will stay unarmed until the identity can be read.");
+  });
   worker.on("message", value => {
     probeReported = true;
     if (typeof value === "string" && value) selfStartIdentity = value;

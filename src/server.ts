@@ -185,8 +185,15 @@ function effectiveBashTranscript(mode: BashTranscriptMode, result: Awaited<Retur
 
 function bashTextResult(mode: "compact" | "full", result: Awaited<ReturnType<typeof runBash>>): string {
   const advisoryText = result.safetyAdvisories?.length ? `\nSafety advisories (not an authorization grant): ${result.safetyAdvisories.map(finding => finding.category).join(", ")}. See structured findings.` : "";
+  // Exit 127 is the shell's own command-not-found verdict. The command was
+  // admitted and executed, so say so: without the note a missing executable
+  // reads like a policy refusal. Timeouts, signals and cancelled runs keep
+  // their own explanations.
+  const commandNotFoundHint = result.exitCode === 127 && !result.signal && result.terminationReason === "normal"
+    ? `Note: exit 127 means the active shell (${result.bashRuntime}) could not find the executable. The command was admitted and executed; the failure is environmental (absent or not on this shell's PATH), not a policy refusal.`
+    : "";
   if (mode === "full") {
-    return `# Bash\n\n\`\`\`bash\n$ ${result.command}\n\`\`\`\n\nCWD: ${result.cwd}\nExit: ${result.exitCode}${result.signal ? ` (${result.signal})` : ""}\nDuration: ${result.durationMs} ms\nTermination: ${result.terminationReason}${result.truncated ? " (output truncated)" : ""}${advisoryText}\n\n## stdout\n\n\`\`\`text\n${result.stdout || ""}\n\`\`\`\n\n## stderr\n\n\`\`\`text\n${result.stderr || ""}\n\`\`\``;
+    return `# Bash\n\n\`\`\`bash\n$ ${result.command}\n\`\`\`\n\nCWD: ${result.cwd}\nExit: ${result.exitCode}${result.signal ? ` (${result.signal})` : ""}\nDuration: ${result.durationMs} ms\nTermination: ${result.terminationReason}${result.truncated ? " (output truncated)" : ""}${commandNotFoundHint ? `\n\n${commandNotFoundHint}` : ""}${advisoryText}\n\n## stdout\n\n\`\`\`text\n${result.stdout || ""}\n\`\`\`\n\n## stderr\n\n\`\`\`text\n${result.stderr || ""}\n\`\`\``;
   }
 
   const stdoutLines = countTextLines(result.stdout);
@@ -200,6 +207,7 @@ function bashTextResult(mode: "compact" | "full", result: Awaited<ReturnType<typ
     `Exit: ${result.exitCode}${result.signal ? ` (${result.signal})` : ""}`,
     `Duration: ${result.durationMs} ms`,
     `Termination: ${result.terminationReason}${result.truncated ? " (output truncated)" : ""}`,
+    ...(commandNotFoundHint ? [commandNotFoundHint] : []),
     ...(advisoryText ? [advisoryText.trim()] : []),
     `Output: stdout ${stdoutLines} line${stdoutLines === 1 ? "" : "s"}, stderr ${stderrLines} line${stderrLines === 1 ? "" : "s"}.`,
     "",

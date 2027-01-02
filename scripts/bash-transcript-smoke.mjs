@@ -967,6 +967,29 @@ try {
   await test(undefined,[[success,undefined,'compact',0],[failure,undefined,'full',7],[success,'full','full',0],[failure,'compact','compact',7],[success,'auto','compact',0]]);
   await test('compact',[[failure,undefined,'compact',7],[failure,'auto','full',7],[success,'full','full',0]]);
   await test('full',[[success,undefined,'full',0],[success,'auto','compact',0],[failure,'compact','compact',7]]);
+  // Exit 127 must carry the environmental hint in every effective transcript
+  // mode: the command was admitted and executed; the executable is absent
+  // from the active shell. Ordinary non-zero exits get no such note.
+  {
+    const absent='codexpro-fixture-absent-executable-7f3a';
+    const client=new Client({name:'bash-127-hint-fixture',version:'1'});
+    try {
+      await client.connect(new StdioClientTransport({command:process.execPath,args:['dist/stdio.js','--root',scratch.root,'--allow-root',scratch.root,'--tool-mode','full','--bash','full','--write','off'],env:isolatedEnv}));
+      const call=(name,args={})=>client.callTool({name,arguments:args});
+      const auto=await call('bash',{command:absent});
+      assert.equal(auto.structuredContent.exitCode,127);
+      assert.equal(auto.structuredContent.transcript_effective,'full');
+      assert.match(auto.content[0].text,/exit 127 means the active shell/);
+      assert.match(auto.content[0].text,/not a policy refusal/);
+      const compact=await call('bash',{command:absent,transcript:'compact'});
+      assert.equal(compact.structuredContent.exitCode,127);
+      assert.match(compact.content[0].text,/exit 127 means the active shell/);
+      assert.ok(!compact.content[0].text.includes('## stdout'),'compact transcript must stay compact');
+      const exitTwo=await call('bash',{command:"printf 'fixture-exit-two' >&2; exit 2"});
+      assert.equal(exitTwo.structuredContent.exitCode,2);
+      assert.ok(!exitTwo.content[0].text.includes('not a policy refusal'),'ordinary non-zero exits must not carry the 127 hint');
+    } finally { await client.close(); }
+  }
   assert.equal(loadConfig(['--root',scratch.root,'--bash-transcript','auto']).bashTranscript,'auto');
   console.log('bash transcript MCP smoke passed');
 } finally { await removeScratch(scratch); }

@@ -33,6 +33,28 @@ try {
       throw new Error(`codexpro ${args.join(' ')} did not print version ${packageJson.version}\nstdout:\n${version.stdout}\nstderr:\n${version.stderr}`);
     }
   }
+  // Bare subcommand words typed with a leading -- must fail with the truthful
+  // subcommand error, never the false "Missing value" hint, and never leak a
+  // stack; genuine value-taking flags keep the Missing value error.
+  for (const bareArgs of [['--connection-test'], ['--doctor'], ['--status'], ['--once', '--version']]) {
+    const bare = spawnSync(process.execPath, ['scripts/codexpro.mjs', ...bareArgs], {
+      cwd: path.resolve('.'),
+      env: { ...process.env, CODEXPRO_HOME: home, CODEXPRO_DEBUG: '' },
+      encoding: 'utf8'
+    });
+    if (bare.status !== 1 || !bare.stderr.includes('is a subcommand, not a flag') || bare.stderr.includes('\n    at ')) {
+      throw new Error(`codexpro ${bareArgs.join(' ')} did not fail with the truthful subcommand error\nexit: ${bare.status}\nstdout:\n${bare.stdout}\nstderr:\n${bare.stderr}`);
+    }
+  }
+  const bareValueFlag = spawnSync(process.execPath, ['scripts/codexpro.mjs', '--ngrok'], {
+    cwd: path.resolve('.'),
+    env: { ...process.env, CODEXPRO_HOME: home, CODEXPRO_DEBUG: '' },
+    encoding: 'utf8'
+  });
+  if (bareValueFlag.status !== 1 || !bareValueFlag.stderr.includes('Missing value for --ngrok')) {
+    throw new Error(`bare value-taking --ngrok must keep the Missing value error\nexit: ${bareValueFlag.status}\nstdout:\n${bareValueFlag.stdout}\nstderr:\n${bareValueFlag.stderr}`);
+  }
+
   const result = spawnSync(process.execPath, [
     'scripts/codexpro.mjs',
     'doctor',
